@@ -17,6 +17,8 @@ pub const NEEDS_USER: [&str; 3] = ["Backlog", "In review", "Blocked"];
 pub struct Task {
     pub id: String,
     pub num: u64,
+    /// The [board] issues repo: the Issue is `issues#num` (where the decision view reads its comments).
+    pub issues: String,
     pub title: String,
     pub status: String,
     pub stage: String,
@@ -168,6 +170,7 @@ fn tasks(items: &[Value], issues: &str) -> Vec<Task> {
         let run = read_json(&state(&format!("runs/{id}.json")));
         result.push(Task {
             num,
+            issues: issues.to_string(),
             title: text(content, "title"),
             status: canonical(&field("status")),
             stage: text(&run, "stage"),
