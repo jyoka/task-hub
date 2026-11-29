@@ -245,6 +245,9 @@ flowchart LR
     metrics[("metrics.jsonl")] --> stats["task stats"]
     events -- "ci-rerun の落ちたテスト" --> stats
     metrics --> mod
+    events --> digest["task digest<br/>task watch の毎日のまとめ"]
+    metrics --> digest
+    digest -. "[digest] at" .-> ntfy["ntfy"]
     metrics --> budget["over_budget<br/>(起動が終わるたび)"]
     records[("エージェントの CLI の記録<br/>~/.claude、~/.pi、kiro-cli")] --> budget
     budget --> setstatus
