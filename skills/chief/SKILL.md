@@ -28,7 +28,7 @@ If `task` is not on PATH, use `~/.local/lib/task-hub/bin/task`.
      prints as the cursor `<n>`. Then start this with the Monitor, with the longest timeout it allows:
 
      ```sh
-     n=<n>; while :; do o=$(task events --next --after $n --only "In review,Blocked,replan,Done,slow" --digest 2>&1) || { printf 'watch stopped: %s\n' "$o"; exit 1; }; printf '%s\n' "$o"; n=$(printf '%s\n' "$o" | sed -n 's/^next: .*--after \([0-9]*\).*/\1/p'); done
+     n=<n>; while :; do o=$(task events --next --after $n --only "In review,Blocked,replan,Done,slow,conflict" --digest 2>&1) || { printf 'watch stopped: %s\n' "$o"; exit 1; }; printf '%s\n' "$o"; n=$(printf '%s\n' "$o" | sed -n 's/^next: .*--after \([0-9]*\).*/\1/p'); done
      ```
 
      Each batch of events arrives as one notification: the events with their digest, then a
@@ -46,7 +46,7 @@ If `task` is not on PATH, use `~/.local/lib/task-hub/bin/task`.
      or the run stops, tell the user in one line and check at each reply instead (below). But if its last message
      says watching moved to a newer /chief chat, say so in one line and do not watch in this chat any more.
    - A background command that wakes you when it exits: run
-     `task events --next --digest --only "In review,Blocked,replan,Done,slow"` in the background. It waits for
+     `task events --next --digest --only "In review,Blocked,replan,Done,slow,conflict"` in the background. It waits for
      the next event, prints it with its digest, and exits.
 
 ## Keep watching
@@ -94,12 +94,43 @@ you need (a `digest: none` line, or an In review with neither `review:` nor `rep
 - **slow**: a run is taking much longer than usual for its agent (its `reason` says how long it has run and how
   long it usually takes). One line: the task, both times, and that if they want to stop it, Ctrl-C in that task's
   herdr tab (its work so far is pushed and the card goes Blocked). Do not stop it yourself.
+- **conflict**: an In review PR now conflicts with its base (only with `[merge] queue = on`). One line: the task
+  and its PR, and that `task merge <id>` queues it, after which task-hub resolves the conflict and merges it once
+  its checks pass. Do not queue it yourself: queuing approves the merge, and only the user decides that.
 - Anything else (Backlog, Ready, In progress, if they reach you): end your turn without writing
   anything. Do not explain that you are staying quiet, or mention these rules.
 
 When several events arrive together, send one message, most urgent first.
 
+## Architecture Brief first
+
+Before you split work into tasks, do this when either holds:
+
+- The user starts a new product or project: a new repository, or a new app or service that will be deployed (not a
+  change to one that already runs).
+- The repository a task would change has no `docs/architecture.md`. Check it, read only, with
+  `gh api repos/<owner/name>/contents/docs/architecture.md --silent`: exit 0 means it is there, a 404 means it is not.
+
+The Brief records that the seven architecture gates were thought through before anyone builds screens: 0 base
+resources, 1 IaC, 2 packaging, 3 run and orchestration, 4 CI/CD, 5 config and secrets, 6 observability. Not every
+gate needs building; every gate needs a decision, or "not now" with the reason and when it will be needed.
+
+1. Read the template and the table of what each stage (POC, beta, production) needs at least, in task-hub's
+   `docs/architecture-brief.md` (from this skill's folder `../../docs/architecture-brief.md`; usually
+   `~/.local/lib/task-hub/docs/architecture-brief.md`).
+2. Draft the Brief from what the user said: the stage, and for each gate the decision or "not now", the reason, what
+   would make them look again, and the route and its cost (free or open source, or a paid managed service and why it
+   is worth paying for). Mark what you guessed. Do not invent prices: write that the pricing page must be checked.
+3. Show the draft and ask the user to confirm or correct it. Propose no tasks until they answer.
+4. Propose the Brief as the first task: one that writes `docs/architecture.md` in the repository with the confirmed
+   text in its Goal. Pass `--blocked-by` it to the tasks that build on its decisions (deploy, data stores, secrets),
+   not to the rest. Then go on below.
+5. If the user does not want a Brief now, go on below, and do not ask again for that repository in this conversation.
+
 ## When the user describes work
+
+When the work is a new product, or its repository has no `docs/architecture.md`, do "Architecture Brief first"
+(above) before this.
 
 One task is one concern the user can review, merge, and revert on its own: a pull request they can
 review in 10 to 15 minutes (a few hundred changed lines, not counting generated files).
@@ -129,6 +160,9 @@ review in 10 to 15 minutes (a few hundred changed lines, not counting generated 
    and `task start <id>`. Register the tasks others need first, so their ids exist for `--blocked-by`.
    Starting a waiting task is fine: it stays Ready and starts by itself once what it waits for is done.
    If the user wants them registered but not started, skip `task start`.
+   Once a card exists, recommend `task check <id>` before it goes to Ready: agents that know only its Goal and the
+   code say GO or NO-GO, with wording to add for a NO-GO (and with `[runner] readiness = require` a card without a
+   GO for its current Goal does not start). Run it only on the user's yes, and leave the card where it is.
 
 Tasks registered from this pane open as tabs in this herdr workspace, and each tab closes itself
 when its run reaches In review.

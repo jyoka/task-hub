@@ -91,6 +91,8 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
    - テキスト欄 **Target repo**、**Agent**、**Base branch** を追加します(Target repo は作業先リポジトリ `owner/name`、
      Agent は使うエージェント名、Base branch は作業を始めるブランチで、Agent と Base branch は空でも構いません。
      `Repo` という名前は GitHub の予約語なので使えません)
+   - 単一選択の欄 **Readiness**(`task check` の判定)と **Review**(自動レビューの判定)は、足さなくて構いません。
+     task-hub が初めて使うときに作ります
    - Board 表示にして、列を Status でグループ化します。**Sort は付けません**(View の設定の Sort by を「No sorting」に)。
      task-hub はカードを動かすたびに列のいちばん上に置くので、最後に動いたカードが上に来ます。Sort を付けた表示では
      GitHub がこの並びを使いません。Sort の設定は API から変えられないので、画面で外します
@@ -101,6 +103,12 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
 
    足りないものがあると、`task` がそれを名前で教えてくれます。
 
+   作業先のリポジトリでは、Settings の General にある **Automatically delete head branches**(マージしたら head の
+   ブランチを消す)をオンにしておくとよいです。必須ではありません。task-hub は、カードを Done にするときにマージ済みの
+   PR の `task/<番号>` を GitHub から消します([operations.md](operations.md#マージしたあとのブランチ))。オンにしておくと、
+   task-hub を通さずにマージしたほかのブランチも残りません。オフのリポジトリは、`task` が 1 日に 1 回
+   `settings: <repo> keeps merged branches ...` の 1 行で知らせます。
+
 3. **設定ファイル** `~/.config/task-hub/config.ini` を作ります:
 
    ```ini
@@ -110,12 +118,19 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
 
    [runner]
    agent = claude             ; このマシンのデフォルトエージェント
-   reviewer = agent           ; 任意: 実装後の自動レビュー。agent = タスクと同じエージェント、名前で固定も可
+   reviewer = agent           ; 実装後の自動レビュー。省略すると agent(既定)。名前で固定も可。off で外す
    replanner = agent          ; 任意: エージェントが Blocked で止まったときの仕分け(コメントだけ)
    ```
 
-   `reviewer` を空にするか省略すると、自動レビューは行いません。有効にすると、エージェントの作業後、PR を出す前に
-   reviewer が差分を読み、必要なら 1 回だけ実装エージェントに差し戻します。
+   自動レビューは既定で入っています。`reviewer` を省略すると `agent`(タスクと同じエージェントを新しいコンテキストで)
+   になり、エージェントの作業後、PR を出す前に reviewer が差分を読み、必要なら実装エージェントに差し戻します。
+   回数は `review_retries` で決め、既定は 2 回です。差し戻しのあとの blocking の指摘が 3 件以下なら、差し戻さずに
+   人に回します(止まる条件の正式な定義は [task-format.md](task-format.md#自動レビューの差し戻し))。
+   外すときは `reviewer = off` と書きます。`reviewer =` と空で書いても外れます(0.15.0 までと同じ)。
+
+   0.15.0 までは、`reviewer` を省略すると自動レビューをしませんでした。省略したまま更新すると、レビューが入ります。
+   その最初の開始のとき、`task` と `task watch` の出力に `note: the automated review is on by default now` の 1 行が
+   1 回だけ出ます。今までどおりレビューなしにしたいなら、`reviewer = off` を書きます。
 
    テストに API キーなどが要るリポジトリは、`[env]` に書いたファイルを実行のたびに worktree のルートへコピーできます
    (task-hub は自分用の clone で作業するので、手元のチェックアウトの `.env` はそのままでは届きません):
@@ -124,7 +139,7 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
    [env]
    ; 作業先リポジトリ = コピーするファイル(複数ならカンマ区切り)
    ; そのまま書くと worktree のルートに同じ名前で、「-> 場所」を付けるとその場所に置きます
-   jyoka/aica_ra_a2a_poc = ~/AIprogramming PJ/ai-CA_RA-A2A-PoC/.env, ~/AIprogramming PJ/ai-CA_RA-A2A-PoC/voice-agent/.env -> voice-agent/.env
+   you/app = ~/code/app/.env, ~/code/app/voice/.env -> voice/.env
    ```
 
    置き場所は worktree の中の相対パスで、外を指すもの(`../`、絶対パス)や、同じ場所を 2 回書いたものは止めます。
@@ -136,8 +151,8 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
    ```ini
    [setup]
    ; uv は 2 回目から、仮想環境 1 つを 1 秒未満で作り、ディスクもほとんど使いません(brew install uv)
-   jyoka/aica_ra_a2a_poc = uv venv -q voice-resume/.venv
-     uv pip install -q -r voice-resume/requirements.txt --python voice-resume/.venv/bin/python
+   you/app = uv venv -q api/.venv
+     uv pip install -q -r api/requirements.txt --python api/.venv/bin/python
    ```
 
    準備で作ったファイルは、git が無視するものでなければなりません。リポジトリのファイルを書き換えてもいけません
@@ -154,7 +169,7 @@ task-hub 自体を開発するときは、別の場所に clone します。手�
 
    ```ini
    [notify]
-   events = In review, Blocked   ; 既定は In review, Blocked, replan, Done, slow, update。空にすると通知しない
+   events = In review, Blocked   ; 既定は In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget。空にすると通知しない
    ```
 
    IDE でタスクの worktree を開きたいときは、`[ide]` に開くコマンドを書きます。`task open <番号>` がそのタスクの
