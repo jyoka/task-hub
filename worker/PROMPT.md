@@ -80,9 +80,13 @@ Use exactly these headings. task-hub copies them into the pull request and the t
 
 ### Summary
 
-- What you did: the outcome, in one line
-- The result of your checks, in one line
 - What the human must decide, in one line (only if there is something)
+- What changes, for whom, in one line
+- The result of your checks, in one line
+
+### How to check it yourself
+
+1. A step a non-engineer can follow without reading code: the expected result
 
 ### Details
 
@@ -104,10 +108,26 @@ made on their behalf, risks. Be specific. "Review the changes" is not acceptable
 ```
 
 The Summary is what a human reads to decide: 3 to 5 short bullets, the conclusion first. It is the first
-thing a person reads, and a research task's digest and notification show it. Keep commands, commit hashes,
-and line numbers out of it: they go under Details. For a research task, the Summary is the answer to the
-Goal's question, and Details hold the findings and their evidence. Use `### Summary` and `### Details`
-exactly, as the only headings inside the Report (`Comments:`, when asked for, goes under Details).
+thing a person reads, and a research task's digest and notification show it. The reader may be a product
+manager, not an engineer: write it from the user's side (what changes for whom), in plain words. When the
+human must decide something, that bullet comes first. Keep file paths, function names, jargon, commands,
+commit hashes, and line numbers out of it: they go under Details.
+For a research task, the Summary is the answer to the Goal's question, and Details hold the findings and their
+evidence.
+
+- Good: `- Decide: should an empty name block saving? Today it does.` /
+  `- People filling in the signup form now see which field is missing before they send it.`
+- Bad: `- Added validate_required() to forms/signup.py and updated test_forms.py (12 passed).`
+
+How to check it yourself lets that person check the result faster than reading the report: 1 to 3 numbered
+steps they can follow without reading code, each ending with what they should see ("Open the signup page,
+leave the name empty and press Send: a red line under Name says it is required"). Its first step goes into the
+notification. When no such check is possible (an internal refactor, a CI-only change), write one line that says
+why, and what stands in for it (which tests passed). For a research task, say where in the report the answer is
+and how to judge it. Keep it short: it replaces reading, it does not add to it.
+
+Use `### Summary`, `### How to check it yourself` and `### Details` exactly, in that order, as the only
+headings inside the Report (`Comments:`, when asked for, goes under Details).
 
 The learning route helps the human understand the change by searching the code themselves.
 Write exactly one, for the most important behavior you changed, as the **last** item of

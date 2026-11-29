@@ -79,8 +79,8 @@ thing to check, `reason: ...`, `question: ...`. Tell the user from these lines; 
 event; read the full text only when the user asks for it. When the digest is missing or does not say what
 you need (a `digest: none` line, or an In review with neither `review:` nor `report:`), run `task show <id> --digest` once.
 
-- **In review**: tell the user the title, the automated review `verdict`, the `review` items they must check,
-  and the PR link. No more than five lines. A research task has no PR: give its `report` in a few lines
+- **In review**: tell the user the title, the automated review `verdict`, the `check` step (how to check the
+  result themselves) when there is one, the `review` items they must check, and the PR link. No more than five lines. A research task has no PR: give its `report` in a few lines
   instead, and say they can close it with `task done <id>`, or ask you to.
 - **Blocked**: give the `reason` in one line and say what would unblock it.
 - **replan**: give the `decision` and its `question`, `answer`, or `goal_change`. Fold it into the Blocked
