@@ -5616,6 +5616,108 @@ class TaskTest(unittest.TestCase):
         self.assertNotIn("Written by task-hub", review)
         self.assertNotIn("Comment", self.gh()["issues"][tid]["body"])  # the Goal is left as the human wrote it
 
+    # --- the human review loop: task comment and task send-back ---
+
+    def task_input(self, *args, stdin="", code=0):
+        """`task` with text on stdin, as `task comment <id> -` reads it."""
+        r = subprocess.run([str(BIN), *args], env=self.env, capture_output=True, input=stdin.encode(), timeout=60)
+        out, err = r.stdout.decode(), r.stderr.decode()
+        self.stderr.append(err)
+        self.assertEqual(r.returncode, code, f"{out}{err}")
+        return out
+
+    def test_comment_records_the_text_as_yours_and_changes_nothing_else(self):
+        tid = self.new("ok")
+        status = self.status(tid)
+        out = self.task("comment", tid, "Use a capital H.")
+        self.assertIn(f"comment:\n  id: {tid}\n  status: {status}\n", out)
+        note = self.root / "note.md"
+        note.write_text("一行目: 挨拶を「こんにちは」に。\n\n- second line\n", encoding="utf-8")
+        self.task("comment", tid, "--file", str(note))
+        self.task_input("comment", tid, "-", stdin="標準入力から。\nline two\n")
+        bodies = self.comments(tid)
+        self.assertEqual([b.strip() for b in bodies[-3:]], ["Use a capital H.",
+                                                            "一行目: 挨拶を「こんにちは」に。\n\n- second line",
+                                                            "標準入力から。\nline two"])
+        self.assertFalse([b for b in bodies if b.startswith("<!-- task-hub")])  # human_comments() sees them as yours
+        self.assertEqual(self.status(tid), status)
+        self.assertEqual(self.agent_calls(), [])  # nothing started
+        # an empty text, or two texts, is an error before anything is posted
+        self.assertIn("the comment is empty", self.task("comment", tid, "  ", code=2))
+        self.assertIn("the comment is empty", self.task_input("comment", tid, "-", stdin="\n\n", code=2))
+        self.assertIn("not both", self.task("comment", tid, "x", "--file", str(note), code=2))
+        self.assertIn("the comment text is missing", self.task("comment", tid, code=2))
+        self.assertIn("cannot read --file", self.task("comment", tid, "--file", str(self.root / "none.md"), code=2))
+        self.assertIn("must not start", self.task("comment", tid, "<!-- task-hub report -->", code=2))
+        self.assertEqual(len(self.comments(tid)), len(bodies))
+
+    def test_send_back_from_in_review_reruns_with_the_comment_on_the_same_pr(self):
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        url = self.pr(tid)["url"]
+        out = self.task_input("send-back", tid, "-", stdin="挨拶を大文字に。\nAlso say goodbye.\n")
+        self.assertIn(f"send-back:\n  id: {tid}\n", out)
+        self.assertIn("  from: In review\n", out)
+        self.assertIn("  left_queue: no\n", out)
+        self.assertRegex(out, r"started\[1\]")
+        self.assertEqual(self.wait(tid), "In review", self.comments(tid)[-1])
+        second = self.agent_calls()[1]["prompt"]
+        comments = second.split("# Comments since the earlier run", 1)[1]
+        self.assertRegex(comments, r"## Comment 1: Issue comment, by @\S+ at .*\n\n> 挨拶を大文字に。\n> Also say goodbye\.")
+        self.assertNotIn("## Comment 2", comments)
+        self.assertEqual(len(self.gh()["prs"]), 1)  # the same PR, updated: no new one
+        self.assertEqual((self.pr(tid)["url"], self.pr(tid)["state"]), (url, "OPEN"))
+        calls = self.gh()["gh_calls"]
+        self.assertEqual(calls.count("pr create"), 1)
+        self.assertIn("pr edit", calls)
+        self.assertEqual([e["event"] for e in self.events_of(tid)][-3:], ["Ready", "In progress", "In review"])
+        self.assertEqual(self.unexpected_moves(), [])
+
+    def test_send_back_from_blocked_reruns_like_task_start(self):
+        tid = self.new("blocked")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        note = self.root / "answer.md"
+        note.write_text("The test key is in the vault.\n鍵は金庫に。\n", encoding="utf-8")
+        self.assertIn("  from: Blocked\n", self.task("send-back", tid, "--file", str(note)))
+        self.wait(tid)
+        second = self.agent_calls()[1]["prompt"]
+        self.assertIn("> The test key is in the vault.\n> 鍵は金庫に。", second)
+        self.assertIn("An earlier run of this task stopped", second)
+
+    def test_send_back_takes_a_queued_pr_out_of_the_merge_queue(self):
+        self.queue_on()
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.task("merge", tid)
+        queue = self.root / ".local/state/task-hub/merge-queue.json"
+        self.assertEqual([e["id"] for e in json.loads(queue.read_text())["queue"]], [tid])
+        out = self.task("send-back", tid, "Rename the file first.")
+        self.assertIn("  left_queue: yes\n", out)
+        self.assertEqual(json.loads(queue.read_text())["queue"], [])
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(self.pr(tid)["state"], "OPEN")  # never merged while it was being redone
+        self.assertNotIn("pr merge", self.gh()["gh_calls"])
+        self.assertIn("> Rename the file first.", self.agent_calls()[1]["prompt"])
+
+    def test_send_back_refuses_cards_that_have_no_result_to_send_back(self):
+        tid = self.new("ok")
+        before = len(self.comments(tid))
+        for status, why in (("Backlog", "`task start` it"), ("Ready", "about to start"),
+                            ("In progress", "`task comment`"), ("Done", "`task new`")):
+            self.move(tid, status)
+            out = self.task("send-back", tid, "Please change it.", code=1)
+            self.assertIn(f"error: task {tid} is {status}; only In review, wait for merge or Blocked tasks can be "
+                          "sent back", out)
+            self.assertIn(why, out)
+        self.assertEqual(len(self.comments(tid)), before)  # refused before the comment
+        self.assertEqual(self.agent_calls(), [])
+
     def test_rerun_without_new_comments_sends_the_prompts_of_before(self):
         self.write_config(reviewer=True)
         tid = self.new("blocked")

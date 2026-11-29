@@ -339,6 +339,7 @@ class StatusLifecycle:
     optional = {WAIT_FOR_MERGE}
     startable_by_human = {BACKLOG, BLOCKED}
     startable_explicitly = {BACKLOG, BLOCKED, READY}
+    sendable_back = {IN_REVIEW, WAIT_FOR_MERGE, BLOCKED}  # cmd_send_back: a result a human read and wants changed
     watched_for_merge = {IN_REVIEW, WAIT_FOR_MERGE}
     needs_user = {BACKLOG, IN_REVIEW, BLOCKED}
     # (from, to) of every move task-hub itself makes; None = not on the board yet. A human's drag on GitHub and
@@ -346,6 +347,7 @@ class StatusLifecycle:
     transitions = {
         (None, BACKLOG),  # cmd_new
         *{(s, READY) for s in startable_explicitly},  # cmd_start; Ready -> Ready changes only the Agent field
+        *{(s, READY) for s in sendable_back},  # cmd_send_back: the PR stays open, the re-run updates it
         (READY, IN_PROGRESS),  # launch
         (BLOCKED, IN_PROGRESS),  # sync: the usage limit a run stopped at reset (limit_relaunch)
         (READY, BLOCKED), (IN_PROGRESS, BLOCKED),  # sync: launch failed; cmd_run: setup failed, finish raised; pid gone
@@ -8290,6 +8292,81 @@ def cmd_start(a):
         *([f"  waits_for: {t['waits_for']} (it starts by itself once they are done)"] if t["waits_for"] else []), *lines)
 
 
+def comment_text(a, name):
+    """The text of `task comment` and `task send-back`: the argument, `--file path`, or `-` (or `--file -`) for
+    stdin; UTF-8 (or UTF-16 with its BOM, as PowerShell 5.1 writes it). Empty is an error, before anything changes."""
+    if a["file"] is not None and a.get("text") is not None:
+        fail("give the text or --file, not both", f"usage: {COMMANDS[name][3]}", 2)
+    src = a["file"] if a["file"] is not None else a.get("text")
+    if src is None:
+        fail("the comment text is missing", f"usage: {COMMANDS[name][3]}", 2)
+    if src == "-":
+        text = agent_text(sys.stdin.buffer.read())
+    elif a["file"] is not None:
+        try:
+            text = read_agent_file(Path(src))
+        except OSError as e:
+            fail(f"cannot read --file {src}: {e.strerror or e}", code=2)
+    else:
+        text = src
+    text = text.strip()
+    if not text:
+        fail("the comment is empty", f"usage: {COMMANDS[name][3]}", 2)
+    if text.startswith("<!-- task-hub"):  # human_comments() would take it for task-hub's own and never pass it on
+        fail('a comment must not start with "<!-- task-hub" (task-hub\'s own comments do)', code=2)
+    return text
+
+
+def human_comment(t, text):
+    """Post text on the task's Issue as the person signed in to gh, with no task-hub marker: human_comments() gives it
+    to the next run. Returns the comment's URL as gh prints it ("" when it prints none)."""
+    f = DATA / f"human-comment-{t['id']}-{os.getpid()}.md"  # never comment()'s file: a run may be reporting right now
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text + "\n", encoding="utf-8")
+    try:
+        printed = gh("issue", "comment", t["id"], "--repo", board()["issues"], "--body-file", f)
+    finally:
+        f.unlink(missing_ok=True)
+    return next((line.strip() for line in reversed(printed.splitlines()) if line.strip().startswith("http")), "")
+
+
+def cmd_comment(a):
+    """A note on the task's Issue, recorded as yours; nothing else changes."""
+    text = comment_text(a, "comment")
+    t = get(a["id"])
+    url = human_comment(t, text)
+    out("comment:", f"  id: {t['id']}", f"  status: {t['status']}", *([f"  url: {url}"] if url else []),
+        f"  lines: {len(text.splitlines())}")
+
+
+def cmd_send_back(a):
+    """The comment, then the card runs again with it on the same branch and PR: from In review, wait for merge, or
+    Blocked. A PR in the merge queue leaves it first."""
+    text = comment_text(a, "send-back")
+    t = get(a["id"])
+    if t["status"] not in StatusLifecycle.sendable_back:
+        why = {BACKLOG: "it has not run yet: `task start` it", READY: "it is about to start already",
+               IN_PROGRESS: "its run is still going: comment with `task comment`, then send it back once it ends",
+               DONE: "it is closed: make a new task with `task new`"}.get(t["status"], "")
+        fail(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks can be sent back",
+             why or None)
+    if t["running"]:  # a replanner after Blocked, or the merge queue's conflict fix in its worktree
+        fail(f"task {t['id']} is still running ({t.get('stage') or 'starting'})", "send it back once it has finished")
+    parallel()  # a bad config stops before anything changes
+    before = t["status"]
+    url = human_comment(t, text)  # first: the comment is on the Issue whatever fails next
+    queued = any(e["id"] == t["id"] for e in read_queue())
+    if queued:
+        queue_drop(t["id"])  # as `task merge --cancel`: the merge queue must never merge what is being redone
+    set_status(t, READY)
+    lines, board_ = sync(started_here=True)
+    t = next((card for card in board_ if card["id"] == t["id"]), t)
+    out("send-back:", f"  id: {t['id']}", f"  title: {q(t['title'])}", f"  from: {before}", f"  status: {t['status']}",
+        *([f"  url: {url}"] if url else []), f"  left_queue: {'yes' if queued else 'no'}",
+        *([f"  pr: {t['pr']}"] if t.get("pr") else []),
+        *([f"  waits_for: {t['waits_for']} (it starts by itself once they are done)"] if t["waits_for"] else []), *lines)
+
+
 def cmd_done(a):
     t = get(a["id"])
     if t["status"] == DONE:
@@ -8445,6 +8522,13 @@ COMMANDS = {
                           "research": False, "blocked-by": True},
             'task new --title "..." --repo owner/name [--base branch] [--agent name] [--research] [--blocked-by 12,14] '
             '(--goal "..." | --goal-file path)'),
+    "comment": (cmd_comment, ["id", "text?"], {"file": True},
+                'task comment <id> ("text" | --file path | -)  # a comment on the task\'s Issue, as you: the next run '
+                "reads it; nothing else changes"),
+    "send-back": (cmd_send_back, ["id", "text?"], {"file": True},
+                  'task send-back <id> ("text" | --file path | -)  # the same comment, then the card runs again with it '
+                  f"(from In review, {WAIT_FOR_MERGE} or Blocked): same branch, same PR; a queued PR leaves the merge "
+                  "queue first"),
     "done": (cmd_done, ["id"], {}, "task done <id>  # close or cancel by hand (a merged PR closes it automatically)"),
     "merge": (cmd_merge, ["id?"], {"cancel": False, "resume": True},
               "task merge [<id>] [--cancel] [--resume <owner/name>]  # approve the task's PR for the merge queue "

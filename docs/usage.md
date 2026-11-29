@@ -251,6 +251,7 @@ In review で終わったタブは自動で閉じ、Blocked のタブは中身�
 worker      「Stripe のテスト用キーが要る」と書いて止まる                          Blocked
 replanner   answered(リポジトリにある答えを根拠付きで)/ human(あなたへの質問を 1 行に)/ goal-conflict
 あなた      Goal に答えを書き足すか Issue や PR にコメントして Ready に戻す → 同じブランチと PR で続きから(コメントも渡る)
+            (コメントと Ready に戻すのは `task send-back <番号> "答え"` の 1 回でもできる)
 ```
 
 ### スキルの呼び方、自動で始める、通知
@@ -282,6 +283,32 @@ worker のレポートの Please review には、確認すべき場所に加え�
 
 これは人の習慣で、task-hub は何も確かめません(状態も、マージの条件も増えません)。`rg` と `fzf` は手元で使う
 道具で、task-hub には要りません。エージェントは `fzf` を起動しません。
+
+### 差し戻す(task comment、task send-back)
+
+結果を読んで直してほしいところがあれば、GitHub の画面に行かずに、ターミナルから差し戻せます。
+
+```sh
+task comment 7 "メモ: 文言はあとで決める"      # Issue にコメントするだけ。カードは動かない
+task send-back 7 "見出しを大文字にしてください"  # コメントしてから、カードをもう一度動かす
+task send-back 7 --file review.md              # 何行もある文はファイルから
+pbpaste | task send-back 7 -                   # 標準入力から(- のとき)
+```
+
+- どちらも、あなたの `gh` のアカウントで Issue にコメントします。task-hub の印(`<!-- task-hub`)は付けないので、
+  次の実行はそれを人のコメントとして受け取り、レポートで 1 つずつ答えます([task-format.md](task-format.md))。
+  コメントはすべて Issue に残ります
+- `task send-back` は In review、wait for merge、Blocked のカードを Ready に戻し、その場で始めます(空きがなければ
+  `task watch` が空いたときに)。PR は開いたままで、同じブランチで続け、同じ PR を更新します。マージキューに入っている
+  PR は、先にキューから出します(マージされないように)
+- Backlog(`task start` で始める)、Ready、In progress(`task comment` で残し、終わってから差し戻す)、Done
+  (`task new` で新しく)は断ります。動いている実行(Blocked のあとの replanner、競合の解消)があるときも断ります
+- 文が空のとき、文と `--file` を両方渡したときはエラーで、何も書きません。`--` で始まる文は引数では渡せないので、
+  `--file` か `-` を使います
+- 出力はほかのコマンドと同じ `名前: 値` の形です(`send-back:` の下に `id`、`from`、`status`、`left_queue` など)
+
+GitHub に書いたコメントだけでは、カードは動きません(メモと指示を区別できないため)。動かしたいときは
+`task send-back` か、カードを Ready に戻します。
 
 ### 任意の列 wait for merge
 
