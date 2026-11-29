@@ -1,19 +1,34 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
+  <img alt="task-hub のバナー。左に 1 文「AI に任せて、離れていい。確かめてから届くから。」と英語の同じ文。右に 1 枚のカードの一生が 8 つの層で縦に並ぶ。Ready に移したカード、task-hub の runner、ブランチ task/12 の worktree、手元のエージェント、新しい文脈のレビュー(pass の印)、PR、マージの順番待ち、マージ。層の色は、あなた、task-hub のコード、エージェントのどれがするかを表す" src="assets/brand/banner-light.svg">
+</picture>
+
 # task-hub
 
 [English](README.md) | 日本語
 
-**GitHub Project のカードを Ready に移すと、手元のコーディングエージェントが実装して PR を出す。**
+**AI に任せて、離れていい。確かめてから届くから。**
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/media/list-dark.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/media/list-light.png">
+  <source type="image/avif" srcset="assets/media/flow.avif">
+  <img alt="左にターミナル、右に task-hub のボードが並ぶ 15 秒の動く画像。あなたがカード #12「Add a search box to the notes list」を Ready に移す。task-hub がブランチ task/12 で始め、エージェントが変更とレポートを書く。別のエージェントが、大文字と小文字を区別していると差し戻す。直した変更が 2 回目のレビューで pass になり、task-hub が PR を開き、マージキューがマージする" src="assets/media/flow.gif">
+</picture>
+
+1 枚のカードの一生を層に分けて見せる紹介ページ: [jyoka.github.io/task-hub](https://jyoka.github.io/task-hub/?lang=ja)
 
 [![windows](https://github.com/jyoka/task-hub/actions/workflows/windows.yml/badge.svg)](https://github.com/jyoka/task-hub/actions/workflows/windows.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-あなたが決めるのは 2 つだけです。
+頼みたいことを Goal に書いて渡すだけです。手元の AI エージェントが作ります。作っていない新しい目が Goal と
+突き合わせて確かめ、直してから届けます。あなたが決めるのは 2 つだけです。
 
-- **始めてよいか**: カードを Ready に移す
-- **入れてよいか**: PR をマージする
+- **何をやるか**: Goal を GitHub Project のカードに書き、Ready に移す
+- **出してよいか**: PR をマージする
 
-その間の実装、テスト、レビュー、PR、止まったときの仕分け、順番待ち、後片付けは、task-hub とエージェントが進めます。
-エージェントは Claude Code、Codex、Pi、Kiro など、非対話モードを持つ CLI なら何でも使えます。
+頼んだことから決めたことまで、全部が Issue と PR にあとからたどれます。エージェントは Claude Code、Codex、Pi、Kiro など、
+非対話モードを持つ CLI なら何でも使えます。届ける前の確かめは既定で入ります。`reviewer = off` で外すと、確かめずに届きます。
 
 > **Kiro IDE で使う人は [docs/kiro-quickstart.md](docs/kiro-quickstart.md)(Mac)か
 > [docs/windows-quickstart.md](docs/windows-quickstart.md)(Windows)へ。** このリポジトリを Kiro IDE で開き、
@@ -39,12 +54,41 @@ flowchart LR
 
 ## 特長
 
-- **1 タスク = 1 ブランチ = 1 worktree = 1 PR**。最大 5 つを並行で動かします
-- **PR の前に自動レビュー**: 新しいコンテキストのエージェントが受け入れ条件を 1 つずつ確かめ、必要なら 1 回差し戻します
-- **止まっても続きから**: Blocked の理由を仕分けて Issue にコメントします。Goal に答えを書くか、Issue や PR にコメントして Ready に戻すと、同じ PR で続きます(コメントもエージェントに渡ります)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/agents.md#自動レビュー"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/review-dark.png"><img width="400" alt="#12 の 1 回目のレビューは needs changes。milk で探すとメモ Buy Milk が見つからないので、両方を casefold() で比べ、テストを足すよう求めている。その下の task show 12 --digest では、最後の判定が pass で、PR へのリンクがある" src="assets/media/review-light.png"></picture></a><br>
+      <b>届ける前の確かめ</b><br>
+      既定で入る。PR の前に、新しい文脈のエージェントが受け入れ条件を 1 つずつ確かめて差し戻す。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/agents.md#blocked-の仕分けreplanner"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/claude-board-dark.png"><img width="400" alt="Claude Code のペインのボード。ドット絵の船が #14 の SOS の旗を揚げている。要対応に、どのサービスで同期するかを聞いて Blocked の #14 と、pass で PR #1 のある In review の #12。実行中に、普段 9 分のところ 2 分たった #13" src="assets/media/claude-board-light.png"></picture></a><br>
+      <b>Blocked の仕分け</b><br>
+      確かめに通らない作業は、届けずに止まる。止まった理由はボードに出る。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/kiro-ide.md#10-ボードをサイドバーとステータスバーに出す拡張"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/kiro-board-dark.png"><img width="400" alt="Kiro のサイドバーのボード。理由の付いた Blocked の #14、判定 pass と押して開ける PR #1 のある In review の #12、実行中の #13。ステータスバーに「実行中1 レビュー待ち1 止まり1」" src="assets/media/kiro-board-light.png"></picture></a><br>
+      <b>ボードを横に</b><br>
+      Claude Code のペイン、Kiro のサイドバー、<code>task list --watch</code> で、いつでも見える。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/usage.md#見え方と手元に残るもの"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/list-dark.png"><img width="400" alt="ターミナルの task list。#12 Add a search box to the notes list が In review で判定は pass、#13 が In progress でエージェントが実行中、#14 が Blocked、#15 が Backlog。4 枚とも you/notes-app のカード" src="assets/media/list-light.png"></picture></a><br>
+      <b>カードごとの作業場所</b><br>
+      カードごとに、ブランチ、worktree、PR が 1 つずつ。頼んだことと届いたものが並ぶ。
+    </td>
+  </tr>
+</table>
+
+どの画像も、task-hub が架空のボードで自分で撮ったものです([docs/media.md](docs/media.md))。
+
+- **Ready の前に Goal を確かめる**: `task check <番号>` で、Goal とコードしか知らないエージェント([Goldfish](https://egm.dev/))が GO / NO-GO を出します([詳しく](docs/task-format.md#ready-の前の確かめtask-check))
+- **止まっても続きから**: クラッシュや再起動で止まった実行は 1 回だけ再開し、利用の上限で止まった実行は上限が戻るのを待ちます([詳しく](docs/operations.md#利用の上限で止まった))
+- **通知**: 見張らなくても、In review、Blocked、予算超えを、LLM を使わずに OS かスマートフォンに知らせます([詳しく](docs/notifications.md))
+- **マージキュー**: `task merge` で承認した PR を、base に追いつかせ、チェックを待ってマージします。1 つのリポジトリで 1 度に 1 本です([詳しく](docs/operations.md#マージキュー))
 - **前後関係**: GitHub の「Blocked by」の待ち先が終わるまで、カードは始まりません
-- **知らせてくれる**: In review、Blocked、長引いている実行を、herdr か OS の通知で出します。設定すれば [ntfy](https://ntfy.sh) でスマートフォンにも届きます(LLM は使いません)
-- **ボードを横に**: Claude Code のペイン、Kiro のサイドバー、`task list --watch` で、いつでも見えます。Kiro と VS Code では、カードの Goal、変更、ログを読み取り専用のタブで開けます
+- **コードが残す記録**: git、PR、Issue へのコメントは、エージェントではなく task-hub のコードが行うので、どのエージェント CLI でも同じ形で残ります。`task stats` がトークンと費用を集計します([詳しく](docs/task-format.md#task-hub-のレポートコメント))
 - **軽い**: Python 標準ライブラリだけ。インストールするのは clone 1 つです
 
 ## はじめる
@@ -72,9 +116,13 @@ issues = <owner>/<Issue を置くリポジトリ>
 
 [runner]
 agent = claude
-reviewer = agent
 ```
 
+実行は PR の前に、同じエージェントが新しいコンテキストでレビューします。外すときは `[runner]` に `reviewer = off` を書きます。
+差し戻しの後のレビューは、前の指摘と、その後に変わった所だけを確かめます。`re_review = full` なら PR の全部を読み直します
+([詳しく](docs/task-format.md#差し戻しの後のレビューrunner-re_review))。
+文書だけを変えた PR は、Goal と差分だけを読む軽い確かめにします。`light_review = off` なら全部を読むレビューにします
+([詳しく](docs/task-format.md#docs-だけの変更の軽い確かめrunner-light_review))。
 GitHub Project の準備(列と欄)、スキルのインストール、常駐のさせ方は [docs/setup.md](docs/setup.md) にあります。
 
 ## 使い方
@@ -90,14 +138,15 @@ GitHub Project の準備(列と欄)、スキルのインストール、常駐の
 Ready のカードを自動で始めるには、`task watch` を動かしておきます(1 分ごとに確認)。
 設定に `[triggers]` を書くと、`task watch` は CI の失敗、あなたに割り当てられた Issue、繰り返しの目標のカードを
 自分で作ります。カードは Backlog に入り、承認するのはあなたです([docs/triggers.md](docs/triggers.md))。
+繰り返しの目標は drift report にもできます。文脈を持たないエージェントが、文書とコードの食い違いを一覧にします。
 
 例: 「ログインを直す」を頼んで、マージするまで。
 
 ```
-あなた      /task(または /chief に話す)            → Issue jyoka/tasks#12、Backlog
+あなた      /task(または /chief に話す)            → Issue you/tasks#12、Backlog
 あなた      カードを Ready に移す                    → task-hub が開始                 In progress
 worker      編集し、テストし、レポートを書く
-reviewer    受け入れ条件を PR 全体と照らし合わせる   → pass(needs changes なら 1 回差し戻し)
+reviewer    受け入れ条件を PR 全体と照らし合わせる   → pass(needs changes なら差し戻し。2 回まで)
 task-hub    task/12 を push し、PR を作り、レポートと判定を Issue にコメント   In review
 あなた      PR をレビューしてマージ                  → Issue が閉じる                  Done
 ```
@@ -126,12 +175,15 @@ Goal の書き方、タスクの分け方、前後関係、調べもののタス
 | `task new --title ... --repo owner/name --goal ...` | タスクを登録する(`--base`、`--agent`、`--research`、`--blocked-by 12,14`) |
 | `task start [<番号>] [--agent 名前]` | Backlog を承認する、Blocked を再実行する |
 | `task watch` | Ready のカードを自動で始める(1 分ごと) |
-| `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
+| `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする。In review の通知の Merge と Reject のボタンも受ける([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
+| `task check <番号> [--no-write]` | Ready の前に Goal を確かめる。GO / NO-GO を Issue と Project の Readiness 欄に書く(`[runner] readiness` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
+| `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
 | `task show <番号> [--full \| --digest]` | Issue と最新のレポート |
 | `task log <番号> [--full]` | このマシンでの実行の出力 |
 | `task open <番号>` | worktree を IDE で開く(`[ide] open`) |
 | `task events [--follow \| --next]` | 最近の出来事(列の移動、仕分け、長引いている実行) |
-| `task stats` | 実行の集計(レビュー、差し戻し、Blocked の理由、トークン数) |
+| `task stats [--flaky-days N]` | 実行の集計(レビュー、差し戻し、Blocked の理由、トークン数、費用)と、マージキューが CI を走らせ直したときに落ちたテスト([ときどき落ちるテスト](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |
+| `task digest [--since 24h]` | 終わったもの、レビュー待ち、Blocked、実行中のまとめ(`[digest] at` で毎日 ntfy に送る) |
 | `task merge [<番号>] [--cancel] [--resume <owner/name>]` | PR をマージキューに入れる(`[merge] queue = on`。既定はオフ)。`task watch` が base に追いつかせ、競合はエージェントが解き、チェックが通ったらリポジトリごとに 1 つずつマージする。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める(`--resume` で再開)([operations.md](docs/operations.md#マージキュー)) |
 | `task done <番号>` | 手で閉じる・取り消す |
 | `task share <番号> --to owner/name [--project owner/番号]` | 選んだタスクをチームの Issue と Project に出す。その後の Status と Report も写す |
@@ -148,9 +200,12 @@ Goal の書き方、タスクの分け方、前後関係、調べもののタス
 | [windows.md](docs/windows.md) Windows | [operations.md](docs/operations.md) 運用とトラブル | [architecture/lld.md](docs/architecture/lld.md) 詳細設計 | [architecture/feature-design.md](docs/architecture/feature-design.md) 機能の設計 |
 | [kiro-quickstart.md](docs/kiro-quickstart.md) Kiro IDE | [agents.md](docs/agents.md) エージェント | [design.md](docs/design.md) なぜこの作りか | [release.md](docs/release.md) リリース |
 | [kiro-ide.md](docs/kiro-ide.md) Kiro の中身 | [task-format.md](docs/task-format.md) Issue と PR の形式 | [lessons.md](docs/lessons.md) わかったこと | [SECURITY.md](SECURITY.md) 脆弱性の報告 |
-| [windows-quickstart.md](docs/windows-quickstart.md) Windows の Kiro IDE | [issue-tracker.md](docs/issue-tracker.md) ほかのスキルから登録 | | |
-| | [slack-triage.md](docs/slack-triage.md) Slack から登録 | | |
+| [windows-quickstart.md](docs/windows-quickstart.md) Windows の Kiro IDE | [issue-tracker.md](docs/issue-tracker.md) ほかのスキルから登録 | | [brand.md](docs/brand.md) 伝え方と見た目 |
+| | [slack-triage.md](docs/slack-triage.md) Slack から登録 | | [media.md](docs/media.md) 画像の撮り直し |
 | | [triggers.md](docs/triggers.md) task-hub が自分で作るカード | | |
+| | [autopilot.md](docs/autopilot.md) オートパイロット(選んだリポジトリの承認とマージを task-hub がする) | | |
+| | [sandbox.md](docs/sandbox.md) サンドボックス(Linux) | | |
+| | [architecture-brief.md](docs/architecture-brief.md) Architecture Brief(新しいプロダクトで決める 7 つの関門) | | |
 
 ## バグ報告と要望
 

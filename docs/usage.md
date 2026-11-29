@@ -14,12 +14,21 @@
 - **`### Ready conditions`**(任意): 開始前にそろっているべきこと。依存するタスクとそこから使うもの、決まっているべき
   仕様、`.env` のキーなど。エージェントは最初にこれを確かめ、足りなければ何も変えずに Blocked で止まります
 
+Ready に移す前に `task check <番号>` を動かすと、文脈を持たないエージェント(Goldfish)が Goal とコードだけを読み、
+実装に取りかかれるかを GO / NO-GO で判定します。NO-GO なら、Goal に足す文言案が Issue のコメントに付きます
+([task-format.md](task-format.md#ready-の前の確かめtask-check))。
+
 ### 大きさと分け方
 
 1 つのタスクは、単独でレビュー・マージ・取り消しができる 1 つの関心ごとにします(10〜15 分でレビューできる PR が
 目安)。性質の違う作業(機能、バグ、開発環境、ドキュメント)は分け、同じファイルを触る作業はまとめます(分けると
 PR 同士が競合します)。`/task` と `/chief` はこの基準で分け方を提案し、分けたタスクには「PR #23 follow-up (1/3): ...」
 のような共通の接頭辞を付けます。
+
+新しいプロダクトを作るときや、作業先リポジトリに `docs/architecture.md` がないとき、`/chief` はカードに分ける前に
+Architecture Brief の下書きを作って確かめます。Brief は、アーキテクチャの 7 つの関門(基盤リソース、IaC、パッケージング、
+実行と編成、CI/CD、設定と秘密情報、可観測性)をどう決めたか、今はやらないなら理由と見直すきっかけを書く文書です。
+Brief を書くこと自体を最初のカードにします([architecture-brief.md](architecture-brief.md))。
 
 ### 前後関係
 
@@ -54,21 +63,32 @@ task new --title "検索 API を使う画面" --repo owner/app --blocked-by 12 -
 ```ini
 [runner]
 agent = claude          ; このマシンのデフォルトの worker
-reviewer = agent        ; PR の前の自動レビュー。agent = worker と同じエージェントを新しいコンテキストで
+reviewer = agent        ; PR の前の自動レビュー。agent(既定。省略も同じ)= worker と同じエージェントを新しいコンテキストで。off で外す
 replanner = agent       ; worker 自身の Blocked を仕分けて Issue にコメントする
 parallel = 5            ; 同時に動かすタスクの数(既定 5)。性能の低い PC では 1 か 2 にする
+review_retries = 2      ; needs changes で worker に差し戻す回数(既定 2。レビューは最大 3 回。0 で差し戻さない)
+review_stop_blocking = 3 ; 差し戻しのあとの blocking がこの件数以下なら、差し戻さず人に回す(既定 3。0 で使わない)
+review_mode = agent     ; reviewer に渡すもの。agent(既定。レポートも)/ goldfish(Goal とコードだけ。2 つの視点)
+re_review = delta       ; 差し戻しの後のレビュー。delta(既定。前の指摘とその後の変更だけを 1 体で)/ full(PR の全部を読み直す)
+light_review = docs     ; 文書だけの PR のレビュー。docs(既定。Goal と差分だけを 1 体で)/ off(ほかの PR と同じく全部を読む)
+readiness = warn        ; Ready のカードを始める前に task check の GO を求めるか。off / warn(既定)/ require
+checker =               ; task check の Goldfish のエージェント。空か agent = カードの Agent 欄
+limit_resume = on       ; エージェントが利用の上限で止まったら、戻る時刻に再開する(既定 on。off で今までどおりの Blocked)
 
 [env]
 ; テストに要る .env などを、実行のたびに worktree にコピーする(コミットはしない)
-jyoka/app = ~/code/app/.env, ~/code/app/voice/.env -> voice/.env
+you/app = ~/code/app/.env, ~/code/app/voice/.env -> voice/.env
 
 [setup]
 ; worker の前に worktree で実行する準備(仮想環境など)。失敗したら Blocked
-jyoka/app = uv venv -q .venv && uv pip install -q -r requirements.txt --python .venv/bin/python
+you/app = uv venv -q .venv && uv pip install -q -r requirements.txt --python .venv/bin/python
 
 [notify]
-events = In review, Blocked, replan, Done, slow, update, conflict   ; 通知を出す出来事(これが既定)。空にすると出さない
+events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget   ; 通知を出す出来事(これが既定)。空にすると出さない
 ntfy =                    ; https://ntfy.sh/<トピック> を書くと、スマートフォンにも送る(既定は空)
+
+[digest]
+at =                      ; 08:00 のように書くと、task watch が毎日その時刻に ntfy でまとめを送る(既定は空)
 
 [intake]
 ; task intake: スマートフォンから ntfy で送った文を Backlog のカードにする(docs/operations.md)
@@ -78,26 +98,47 @@ repo =                    ; 文に owner/name: がないときの作業先
 
 [triggers]
 ; task watch が自分でカードを作る(Backlog に入る)。詳しくは docs/triggers.md
-ci = jyoka/app                  ; 既定のブランチの CI が失敗した
-issues = jyoka/app              ; あなたに割り当てられた Issue
-deps = weekly mon jyoka/app Bump the dependencies   ; 毎週の目標
+ci = you/app                    ; 既定のブランチの CI が失敗した
+issues = you/app                ; あなたに割り当てられた Issue
+deps = weekly mon you/app Bump the dependencies   ; 毎週の目標
+drift_report =                  ; 文書とコードの食い違いを調べる research カードにする繰り返しの目標の名前
 
 [merge]
 queue = off               ; on: 承認した PR(task merge、wait for merge の列)を base に追いつかせ、競合を解き、チェックが通ったらマージする
 prefix = off              ; on: キューにない In review の PR も、競合したら承認の前に解いておく(マージはしない)
 revert = on               ; キューのマージで base の CI が赤くなったら、revert の PR を作ってキューを止める
+rerun = 1                 ; キューで落ちたチェックを同じコミットで 1 回だけ走らせ直す(既定)。0: すぐ Blocked。落ちたテストは task stats に出る
+
+[autopilot]
+repos = you/app           ; このリポジトリのカードは、承認(Ready)とマージを task-hub がする。[merge] queue = on と reviewer が要る
+
+[resume]
+; 止まった実行を、エージェント自身の会話の続きから再開するコマンド。組み込みの claude と pi は書かなくてよい(docs/agents.md の「止まった実行の再開」)
+myagent = myagent --continue {prompt}
+
+[balance]
+; Goal の Budget に書いた有料 API の残高を、起動の前に確かめるコマンド。0 で終われば足りている(docs/operations.md の「予算と残高」)
+openai = python3 scripts/check_openai_balance.py
+
+[sandbox]
+mode = user             ; Linux だけ。エージェントを専用のユーザーで動かす(既定 off)
+user = task-agent       ; そのユーザー(これが既定)
 ```
 
 | 設定 | 有効にすると | 人が決めること |
 |---|---|---|
-| `reviewer` | 受け入れ条件を 1 つずつ根拠付きで確かめる。`needs changes` なら 1 回だけ差し戻し、それでも通らなければドラフト PR で Blocked | マージするかどうか |
+| `reviewer`(既定で有効) | 受け入れ条件を 1 つずつ根拠付きで確かめる。blocking の指摘があれば `review_retries` 回まで差し戻し、同じ指摘がまた出るか、変更が収束しないか、差し戻しのあとの blocking が `review_stop_blocking` 件以下なら早めに止める。通らなければドラフト PR で Blocked にし、次の実行への修正指示の下書きを Issue に書く。minor の指摘だけなら In review に進み、PR に「Known issues」として残す([task-format.md](task-format.md#自動レビューの差し戻し))。判定は Project の Review 欄にも入る。`review_mode = goldfish` では、レポートを読まない 2 つの視点が別々に見る([task-format.md](task-format.md#goldfish-のレビューrunner-review_mode))。差し戻しの後のレビューは、既定(`re_review = delta`)では前の指摘とその後の変更だけを読み、実装エージェントのレポートは渡さない(テストはレビュアーが自分で動かす)。変更が 300 行か 10 ファイルを超えるときと `re_review = full` では全部を読み直す。どちらで読んだかは、レビューの節の `Scope:` の行と `metrics.jsonl` に残る([task-format.md](task-format.md#差し戻しの後のレビューrunner-re_review))。文書だけを変えた PR は、既定(`light_review = docs`)では Goal と差分だけを読む軽い確かめにする。これも `Scope:` の行と `metrics.jsonl` に残る([task-format.md](task-format.md#docs-だけの変更の軽い確かめrunner-light_review)) | マージするかどうか。Blocked なら下書きを確かめて Ready に戻すかどうか |
+| `readiness`(既定は `warn`) | `warn`: 今の Goal への `task check` の GO がない Ready のカードも始めるが、`readiness` イベントと `task` の出力で知らせる。`require`: GO がなければ始めず(`waits_for` に理由)、オートパイロットも Ready に移さない。どちらも `task list` に `readiness` の列が付く。`--research` のカードは対象外([task-format.md](task-format.md#開始の門-runner-readiness)) | `task check` の NO-GO を見て Goal を直すか、Backlog に戻すか(task-hub はカードを動かさない) |
 | `replanner` | リポジトリから答えられるものは根拠付きで答え(task-hub が根拠を実物と照合)、答えられないものは質問を 1 行にまとめる。コメントするだけで、カードは動かさない | Ready に戻すかどうか |
 | `[env]` | 書いたリポジトリにだけ、ファイルをコピーで渡す | どのリポジトリに秘密情報を渡すか |
 | `[setup]` | 実行のたびに、worker の前に準備のコマンドを動かす。失敗や、コミットされてしまうファイルが残ったら Blocked | 何を準備するか |
-| `[triggers]` | `task watch` が CI の失敗、割り当てられた Issue、繰り返しの目標のカードを 1 回に 1 枚作る([triggers.md](triggers.md)) | Ready に移すかどうか(`ready` に書いた繰り返しの目標だけは Ready に入る) |
-| `[merge] queue` | 承認した PR を 1 つずつ base に追いつかせ(競合はエージェントが解く)、チェックが通ったらマージする。解けない競合と落ちたチェックは Blocked。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める([operations.md](operations.md#マージで-base-が赤くなったときrevert)) | どの PR をマージしてよいか(`task merge`)、revert の PR をマージするか |
+| `[sandbox]` | エージェントと、worktree への git を専用の Linux ユーザーで動かし、あなたの HOME(ほかのリポジトリ、鍵、`gh` のログイン)に届かせない([sandbox.md](sandbox.md)) | そのユーザーを用意し、GitHub のトークンをどこまで許すか |
+| `[triggers]` | `task watch` が CI の失敗、割り当てられた Issue、繰り返しの目標のカードを 1 回に 1 枚作る([triggers.md](triggers.md)) | Ready に移すかどうか(`ready` に書いた繰り返しの目標だけは Ready に入る)。`drift_report` に書いた目標は、文書とコードの食い違いを調べる research カードになる |
+| `[merge] queue` | 承認した PR を 1 つずつ base に追いつかせ(競合はエージェントが解く)、チェックが通ったらマージする。解けない競合と、走らせ直しても落ちたチェックは Blocked。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める([operations.md](operations.md#マージで-base-が赤くなったときrevert)) | どの PR をマージしてよいか(`task merge`)、revert の PR をマージするか |
+| `[autopilot]` | 書いたリポジトリの Backlog のカードを、待ち先が終わったら Ready に移す。自動レビューが `pass` の PR をマージキューに入れる([autopilot.md](autopilot.md)) | どのリポジトリを任せるか。任せたくないカードには Goal に `Autopilot: off` |
 
-`reviewer` と `replanner` には `codex` などのエージェント名も書けます。空か省略なら、その自動化は行いません。
+`reviewer` と `replanner` には `codex` などのエージェント名も書けます。`off` か空なら、その自動化は行いません。
+省略したときは、`reviewer` は `agent`(自動レビューをする)、`replanner` は空(しない)です。
 
 ## チームのボードに出す(task share)
 
@@ -163,7 +204,7 @@ task-hub が定義している役割は 5 つです。どれも Claude Code の 
 | 役割 | どこで動くか | 仕事 | 書いてよいもの | 指示書 |
 |---|---|---|---|---|
 | **worker** | task-hub が起動(タスクごと) | Goal を実装し、テストし、レポートを書く | worktree のファイル、`.task-report.md` | [worker/PROMPT.md](../worker/PROMPT.md) |
-| **reviewer**(任意) | task-hub が起動(worker の後、PR の前) | Goal の受け入れ条件を 1 つずつ、PR 全体と照らし合わせる | `.task-review.md` だけ | [worker/REVIEW.md](../worker/REVIEW.md) |
+| **reviewer**(既定で有効。`reviewer = off` で外す) | task-hub が起動(worker の後、PR の前) | Goal の受け入れ条件を 1 つずつ、PR 全体と照らし合わせる | `.task-review.md` だけ | [worker/REVIEW.md](../worker/REVIEW.md) |
 | **replanner**(任意) | task-hub が起動(worker が自分で Blocked と書いたとき) | 止まった理由を「リポジトリから答えられる / 人に聞く / Goal が矛盾」に仕分ける | 何も書けない(コメントの本文を返すだけ) | [worker/REPLAN.md](../worker/REPLAN.md) |
 | **/task** | あなたのエージェントの会話 | 今の会話を Backlog のタスクとして登録する | ボードへの登録だけ | [skills/task](../skills/task/SKILL.md) |
 | **/chief**(総指揮) | あなたのエージェントの会話(herdr のペイン) | ボードを見張って知らせる。作業を分けて提案し、「うん」で登録・開始する。名指しで頼まれたら開始・`task done`・マージを実行する | 登録・開始・`task done`・マージ(どれもあなたが頼んだときだけ。自分からはしない) | [skills/chief](../skills/chief/SKILL.md) |
@@ -194,8 +235,11 @@ In review で終わったタブは自動で閉じ、Blocked のタブは中身�
 | 内容 | 場所 |
 |---|---|
 | 実行のログ | `~/.local/state/task-hub/logs/<番号>.log`(`task log`) |
-| 起きたこと(列の移動、replanner の判定) | `~/.local/state/task-hub/events.jsonl`(`task events`、`/chief` が見張る。書くときに通知も出す) |
+| 起きたこと(列の移動、replanner の判定、マージキューが走らせ直したときに落ちたテスト) | `~/.local/state/task-hub/events.jsonl`(`task events`、`/chief` が見張る。書くときに通知も出す。落ちたテストは `task stats` の `flaky_tests`) |
 | 実行ごとの結果(レビューの判定、差し戻し、Blocked の理由、起動ごとの秒数とトークン数) | `~/.local/state/task-hub/metrics.jsonl`(`task stats`) |
+| `task check` ごとの判定と、起動ごとの秒数とトークン数 | `~/.local/state/task-hub/checks.jsonl`(`task stats` の `checks:` 行)。ログは `logs/<番号>-check.log` |
+| `task review --no-write` ごとの判定と、起動ごとの秒数とトークン数 | `~/.local/state/task-hub/review-trials.jsonl`。ログは `logs/<番号>-review-trial.log` |
+| 最後に読んだ各カードの判定(`[runner] readiness` が `off` 以外のとき) | `~/.local/state/task-hub/readiness.json` |
 | worktree とリポジトリの clone | `~/.local/share/task-hub/` |
 | task-hub の新しい版を確かめた結果(1 日 1 回まで) | `~/.local/state/task-hub/update.json` |
 
@@ -220,7 +264,7 @@ Ready のカードを自動で始めるには、herdr のペインで `task watc
 `task watch` は、GitHub のエラー、動いている間に壊れた設定ファイル、始められないカードでは止まりません。
 `error:` の行を出し(始められないカードは理由を書いて Blocked にし)、次の回にまた確かめます。
 
-In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の
+In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)、予算を超えた実行(`over budget`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の
 通知、なければ macOS の通知)。文面はタイトル、判定か理由、見てほしいこと、PR の URL で、LLM は使わないので
 費用はかかりません。知らせを受けるためだけに `/chief` を開いておく必要はなく、相談したいときに開けば足ります。
 
@@ -247,6 +291,50 @@ In review と Done の間に `wait for merge` の列を足せます。レビュ�
 `[merge] queue = on` にすると、この列はマージキューの入口になります。カードをここに動かす(または `task merge <番号>`)と
 承認したことになり、`task watch` が base に追いつかせて、チェックが通ったらマージします
 ([operations.md](operations.md#マージキュー))。
+
+### ときどき落ちるテスト(task stats の flaky_tests)
+
+マージキューは、落ちたチェックを同じコミットで 1 回だけ走らせ直します
+([operations.md](operations.md#落ちたチェックを走らせ直す))。2 回目で通るとそのまま進むので、何もしなければ
+ときどき落ちるテストは見えません。1 回落ちるたびに、CI 1 回分だけマージが遅れます。
+
+そこで走らせ直すときに、落ちたジョブのログから落ちたテストの名前を読み、`ci-rerun` の出来事に残します。
+`task stats` は、それを多い順に出します。
+
+```
+ci_reruns: 3 in the last 30 days (`--flaky-days`), 2 passed when run again, 1 named no failed test
+flaky_tests[2]{test,repo,failed,passed_again,last}:
+  test_task.TaskTest.test_watch_survives_a_crash,you/app,2,2,2026-10-29
+  tests/test_web.py::test_login,you/web,1,0,2026-10-21
+```
+
+| 欄 | 意味 |
+|---|---|
+| `failed` | 走らせ直したときに、そのテストが落ちていた回数 |
+| `passed_again` | そのうち、走らせ直して通った回数。`failed` と同じなら、ときどき落ちるテストの見込みが高い |
+| `last` | 最後に落ちた日(UTC) |
+| `named no failed test` | ログから名前を読めなかった走らせ直しの数 |
+
+- 見る期間の既定は **30 日** です。`task stats --flaky-days 7` のように変えられます。30 日にした理由は 2 つです
+  - 走らせ直しは少ない。2026-10-30 に調べた task-hub では、直近 200 回の CI で落ちたジョブは 20 本だった。
+    1 週間では 1 つのテストが 1、2 回しか出ず、どれが繰り返し落ちるのか比べられない
+  - 直したテストは、いずれ表から消えてほしい。期間を区切らないと、直す前の回数がいつまでも上に残る。
+    30 日なら、直してから 1 か月で消える
+- 表は上位 10 件です。並びは `failed` の多い順、同じなら新しい順です
+- 名前を読めるテストの出力は、`tests/run.py` の `failed: <id>`、unittest の `FAIL: name (id)` と `ERROR: ...`、
+  pytest の `FAILED <id>`、cargo test の `test <name> ... FAILED`、go test の `--- FAIL: <name>` です。
+  1 回の走らせ直しで残すのは 20 件までです。それより多く落ちたなら、ときどき落ちるテストではなく、変更が壊れています
+- 名前を読めなくても(ログが消えた、知らない形の出力、GitHub Actions でないチェック)、走らせ直しはいつもどおり動きます。
+  `named no failed test` に数えるだけです
+- `passed_again` は、走らせ直したチェックの結果です。結果が出なかった走らせ直しは `failed` にだけ数えます。
+  たとえば結果が出る前にブランチに新しいコミットが入ったときや、走らせ直したチェックは通ったが、別のチェックが
+  はじめて落ちて Blocked になったときです(同じ名前でも別の run のチェック、たとえば別の OS のジョブを含む)。
+  2 回目に落ちたテストが 1 回目と違っても、残す名前は 1 回目のものです
+- Blocked のカードを `task merge` でもう一度キューに入れると、同じコミットでもう 1 回走らせ直します。結果は、そのすぐ前の
+  走らせ直しの分として数えます
+- GitHub の呼び出しが増えるのは、チェックが落ちて走らせ直すときだけです。落ちたジョブ 1 本につき REST 1 回です
+  (どう読むかは [LLD の外部の呼び出し](architecture/lld.md#7-外部の呼び出し))
+- 数えるのは、このマシンの `events.jsonl` にある出来事だけです。ほかのマシンの task-hub が走らせ直した分は入りません
 
 ### 更新
 

@@ -78,8 +78,16 @@
    (`herdr worktree create` は親リポジトリ用に 2 つ目のワークスペースも開いてしまうため使っていません。)herdr が
    ない場合、実行はログ付きのバックグラウンドプロセスになります。task-hub は自分が作成したタブと workspace だけを
    閉じます。
-7. **停止した実行を検出します。** `task _run` は自分の pid を記録します。そのプロセスが消えているのに
-   カードがまだ In progress の場合、次の確認でログへの案内をコメントしてカードを Blocked にします。
+7. **予期せず止まった実行は、1 回だけ自動で再開します。2 回目は Blocked にします。** `task _run` は自分の pid を記録します。
+   そのプロセスが消えているのにカードがまだ In progress の場合(クラッシュ、kill、再起動、herdr のペインを閉じた)、
+   次の確認でカードを In progress のまま、記録の段階から `task _run` を起動し直します(`relaunch`)。エージェントだけが
+   外から kill されたときは、生きている `task _run` がその場で起動し直します。回数は定数の `MAX_RESUMES`(1)で、設定は
+   ありません(決定事項 19 と同じく、実績を見るまで線を引かない)。再開した実行が止まったとき、Ctrl-C で止めたとき、
+   worktree が変わっていた(消えた、HEAD が動いた)とき、続けるのに要る記録がないときは、今までどおりログへの案内と
+   理由をコメントして Blocked にします。知らせ方は Issue のレポートの「Resumed once at <段階>」の 1 行と出来事 `resumed`
+   で、既定の通知には入れません(終わったときの In review か Blocked の通知で足りるため)。ペインを閉じても止まらなく
+   なったので、実行を止めるのは Ctrl-C です。やめるなら、そのあと `task done` です(2026-10-25 の決めたこと 1、2、11。
+   [architecture/designs/durable-runs.md](architecture/designs/durable-runs.md))。
 8. **登録は明示的に行います。** `/task` スキルは、明示的な依頼があったときだけ実行するようすべてのエージェントに指示します。
    明示的な依頼は、`/task` と打つことと、「タスクにして」のように言葉で頼むことです。そのため、Claude Code でも
    `disable-model-invocation: true` は付けず(付けると `/task` と打ったときしか動かない)、skill の説明で約束します。
@@ -99,7 +107,7 @@
    ことを見て手元を片付けます。ただし task-hub も、In review と wait for merge のカードすべての PR を確認し、
    マージされていれば Issue を閉じてカードを Done にします。デフォルトブランチ以外へのマージでは GitHub が Issue を
    閉じないうえ(0.5)、デフォルトブランチへのマージでも、GitHub が Issue を閉じないことがあったからです
-   (jyoka/tasks#81。PR の本文は編集されておらず、原因は分かっていません)。初めは Base branch 付きのカードだけを
+   (PR の本文は編集されておらず、原因は分かっていません)。初めは Base branch 付きのカードだけを
    確認していました。この確認は GraphQL ではなく、上限が別枠の REST API で行います(カード 1 枚につき 1 分に 1 回)。REST の上限は
    1 時間 5000 回なので、In review と wait for merge が合わせて 80 枚近くたまると上限に届きます(`task watch` を
    動かすマシンの数だけ倍になります)。届いても、その回の確認が `github_errors` に出てカードが残るだけです。PR は手元の記録の URL で引き、記録に PR がなければ(別のマシンで
@@ -107,15 +115,16 @@
    そのブランチのいちばん新しい PR だけを見て、本文に `Closes <issues repo>#<番号>` があり、手元の最後の実行より後に
    マージされたものだけを数えます。同じブランチ名の古いマージ済み PR で、やり直し中のカードを閉じないためです
    (人が書いた本文で `Closes` がない PR は数えません)。
-11. **PR の前に、別のコンテキストでレビューします(0.6)。** `[runner] reviewer` を設定すると、実装エージェントのあとに
+11. **PR の前に、別のコンテキストでレビューします(0.6。既定で入れるのは決定事項 38)。** 実装エージェントのあとに
    reviewer が Goal と PR 全体の差分(`add -A` 後にベースからの分岐点と比較)を読み、`pass` / `needs changes` /
-   `blocked` を `.task-review.md` に書きます。`needs changes` なら 1 回だけ実装エージェントに差し戻します。
+   `blocked` を `.task-review.md` に書きます。`needs changes` なら実装エージェントに差し戻します(回数と止め方は
+   決定事項 32)。
    `reviewer = agent` はタスクと同じエージェントを新しいコンテキストで使います。見逃しの多く(自分の判断の正当化、
    確認の手抜き)は新しいコンテキストで防げ、ベンダーを変える必要はないためです。判定の読み取り、reviewer の
    書き換えの取り消しはコードで行います。マージの判断は人に残します。
 12. **エージェントの Blocked は、仕分けてコメントするだけです(0.6)。** `[runner] replanner` を設定すると、
    エージェント自身が `## Blocked` を書いた実行のあとに、replanner が `answered` / `human` / `goal-conflict` に
-   仕分けます。Blocked の実績(jyoka/tasks、2026-09-25 まで)では、リポジトリから答えられるものは 0 件だったので、
+   仕分けます。Blocked の実績(運営者のボード、2026-09-25 まで)では、リポジトリから答えられるものは 0 件だったので、
    第 1 段階はコメントだけにしました。カードを Ready に戻すのは人です。`answered` の根拠(`path:行番号` と引用)は
    task-hub が実物と照らし合わせ、合わなければ答えを捨てます。Goal の本文は書き換えず、タスクの作成や分割もしません。
 13. **作業ツリーのファイルはすべてコミットします。git の index は関係ありません。** エージェントとの約束事は「ファイルを
@@ -144,8 +153,9 @@
    ボード上の開いたカードの番号は、リンクがなくても開始を待たせます(安全側に倒すだけで、開始の許可には使わない)。
    ほかのスキルには [issue-tracker.md](issue-tracker.md) で `task new --blocked-by` から登録させ、入口によらず
    同じデータになるようにします。
-18. **エージェントの使用量は、エージェントの CLI が手元に残す記録を外から読みます。今は記録と表示だけです(0.6)。**
-   task-hub が抑えているのは 1 回の実行で起動する回数(実装は最大 2、reviewer は最大 2、replanner は 1)だけで、
+18. **エージェントの使用量は、エージェントの CLI が手元に残す記録を外から読みます。予算を超えたら知らせるだけで、止めません(0.6、予算はタスク 251)。**
+   task-hub が抑えているのは 1 回の実行で起動する回数(実装と reviewer は最大で `1 + [runner] review_retries`、既定で 3。
+   replanner は 1)だけで、
    1 回の起動の大きさ(トークン数、API 呼び出しの数、内側のサブエージェント、使ったモデル)は見えていませんでした。
    止める前にまず測ります。エージェントに自己申告させないのは、数え間違いも省略もありうるうえ、指示を増やすだけだからです。
    起動ごとに、Claude Code の記録(`~/.claude/projects/**/*.jsonl`、`CLAUDE_CONFIG_DIR` があればその下)のうち、
@@ -153,17 +163,20 @@
    時間の窓で分けられます。ディレクトリ名の符号化の規則には頼りません。今読めるのは Claude Code だけです。headless の
    `claude -p` が対話と同じ場所と形式で書くことは 2.1.283 で確かめました(サブエージェントは `<session>/subagents/` の
    別ファイルで、`isSidechain: true`)。Kiro(kiro-cli)はトークン数を残さず、リクエストごとのクレジットを残すので、
-   クレジット、リクエスト数、モデルを読みます(tasks#43)。保存先は版で違い、v1 の SQLite(2.2.0 の
+   クレジット、リクエスト数、モデルを読みます。保存先は版で違い、v1 の SQLite(2.2.0 の
    `--no-interactive` で実物を確認。`conversations_v2` の行の `key` と `created_at` / `updated_at`)と、v2 の
    `~/.kiro/sessions/cli/<id>.json`(新しい版。`cwd` とユーザーのターンの `end_timestamp`)の両方を読みます。SQLite は
    読み取り専用で開きます。使用量は stream-json からは読みません。公式のスキーマがなく、独自のコマンドでは出ないからです
    (組み込みのエージェントは途中経過のログのために JSON を出します。決定事項 20)。
-   Codex、Pi は記録の形式を実物で確かめてから足します。それまでは秒数だけを残します。記録にない欄(Kiro のトークン、
-   Claude Code のクレジット)は 0 ではなく「なし」にし、`task stats` はトークンを測れた実行とクレジットを測れた実行を
-   分けて数えます。処理の流れにエージェント名の分岐はなく、どの起動でも同じ読み取りを
-   試します(決定事項 4)。上限、警告、停止はまだしません。どこに線を引くかは `task stats` の実績を見て決めます。
+   Pi は `~/.pi/agent/sessions/` のセッション(1 行目の見出しの `cwd`、行ごとの `usage` と `cost.total`)を読みます
+   (タスク 251。pi 1.4.0 の `docs/session-format.md` と、このマシンの実物で確かめた)。トークンのほかに、pi が
+   モデルの価格から出した費用(USD)も残します。Codex は記録の形式を実物で確かめてから足します。それまでは秒数だけを
+   残します。記録にない欄(Kiro のトークン、Claude Code のクレジットと費用)は 0 ではなく「なし」にし、`task stats` は
+   トークン、クレジット、費用を測れた実行を分けて数えます。処理の流れにエージェント名の分岐はなく、どの起動でも同じ読み取りを
+   試します(決定事項 4)。予算を超えたら出来事 `over budget` を出します。止めるのは、出来事の数を見てから別に決めます
+   (下の「1 タスクあたりの時間とトークンの上限」)。
    読み取りの失敗(壊れた行、読めないファイル、ロックされたデータベース、形式の変化)は、`metrics.jsonl` への書き込みと同じく実行を止めません。
-19. **長引いている実行は知らせるだけで、止めるのは人です(0.6)。** 1 回の実行に時間の上限はなく、暴走した
+19. **長引いている実行は知らせるだけで、止めるのは人です(0.6)。ただし、黙って止まったコマンドは watchdog が止めます。** 1 回の実行に時間の上限はなく、暴走した
    エージェント(特に月単位のクレジットで動く Kiro)に誰も気づかないことがありました。`task` の同期(`task watch`)が、
    このマシンで生きている In progress の実行ごとに経過時間を見て、そのエージェントの終わった実行(`metrics.jsonl`)の
    所要時間の中央値の 3 倍(最低 15 分、実績が 3 件未満なら 30 分。開始や準備で失敗してエージェントが動かなかった実行は数えない)を超えたら、出来事 `slow` を 1 回だけ出します。
@@ -174,6 +187,19 @@
    Blocked になります。「1 回だけ」は `events.jsonl` にその実行の開始以降の `slow` があるかで判定し、`runs/<番号>.json`
    には書きません。そのファイルは実行中の `task _run` も書くので、同期からも書くと上書きし合うからです
    ([lessons.md](lessons.md)「1 つのファイルに書き込むのは 1 者だけ」)。
+   **黙って止まったコマンド**(テストの後片付けの `waitpid` など。lessons.md の「前景で待てる時間と、テストを待ってよい
+   時間は別です」)だけは、人を待たずに
+   `task _run` の watchdog(`Watchdog`)が止めます。長さではなく静けさで決めます。エージェントの出力が `SILENT_SECONDS`(45 分)
+   なく、かつエージェントの子孫が前の確認から CPU を使っていない(`ps -o time`)ときだけ、子孫(エージェント自身ではない)に
+   SIGTERM、10 秒後に SIGKILL を送り、ログに `== watchdog: ...` を書きます。エージェントはコマンドの失敗を受け取って続けます。
+   45 分は、claude の Bash が前景で 30 分まで黙って待ちうるためです。CPU の条件は、出力なしで進む長いテストやビルドを止めない
+   ためです(lessons.md「ログが静かなだけでハングとは決めず、プロセスで確かめる」)。子孫を止めてから(止めるものがなければ 45 分から)さらに `SILENT_GRACE`(10 分)黙っていて、
+   子孫も CPU を使っていなければ、エージェントのグループを止め、`runs/<番号>.json` の `interrupted` に `silent` を書きます。
+   そのエージェントは、外から kill されたときと同じく、その場で 1 回だけ再開します(決定事項 7、31)。再開したエージェントも
+   止められてレポートがなければ、「the watchdog stopped the agent」で Blocked になります。値は今までどおり設定なしの定数です(テストだけ環境変数
+   `TASK_SILENT_SECONDS`、`TASK_SILENT_GRACE_SECONDS` で短くする)。`ps` のない Windows(と `ps` が失敗したとき)は
+   子孫が CPU を使っているか分からないので、watchdog は何も止めません。静けさだけでは止めないためです
+   (2026-10-25 の決定。設計メモの「決めたこと」8)。
 20. **claude の実行は、途中の手順を 1 行ずつログに出します。** `claude -p` は最後の結果の文しか出さないので、
    40 分かかった実行のログが起動の 2 行のままで、`slow` が届いても進んでいるのか固まったのかを判断できませんでした
    (タスク 169)。組み込みの claude に `--output-format stream-json --verbose` を付け、`agent_process` が JSON の行を
@@ -199,6 +225,72 @@
     winget の GitHub CLI を消すのに UAC が要った)。入れたものは記録し、アンインストールはそれだけを消します。
     Windows の実機を毎回借りなくてよいように、CI が標準のユーザーでもインストーラを通し、版を出す前に本物のボードで
     1 枚を PR まで進めます([windows-easy-setup.md](architecture/designs/windows-easy-setup.md))。
+28. **Linux では、エージェントを専用の Linux ユーザーで動かせます(`[sandbox] mode = user`)。既定は off です。**
+    誰も見ていない実行でも、エージェントはあなたの権限で HOME 全体(ほかのリポジトリ、`~/.ssh`、`gh` のログイン、
+    デスクトップ)に届いていました。`mode = user` では、エージェント(実装、reviewer、replanner)を権限の低いユーザー
+    `task-agent` で動かします(`sudo -n -u task-agent -H -D <worktree>`)。あなたの HOME には、Unix の権限で届きません。
+    検討した選択肢です(2026-10)。
+
+    | 選択肢 | エージェント CLI のログイン | git push と PR | `[env]` | ネットワーク | 判定 |
+    |---|---|---|---|---|---|
+    | 専用の Linux ユーザー | そのユーザーで一度ログイン。記録はそのユーザーの HOME に残る | そのユーザーが自分の GitHub のトークンで commit と push。PR はあなたの `gh` で API だけ | 共有のフォルダにコピー | 絞れない | **採用**。root での用意が要るが、外で動く git の抜け道を、動かす主体を分けて閉じられる |
+    | bubblewrap(`bwrap`) | 同じパスに bind するだけ | 外のあなたの git が、エージェントの書いた worktree で commit と push | worktree にコピー | そのまま | 実装したが取りやめ(下記) |
+    | rootless podman | イメージかマウントで渡す。ログインの更新が外に残るよう工夫が要る | bwrap と同じ問題か、中に資格情報を入れる | 届く | `--network` で絞れる | 不採用。言語とエージェント CLI 入りのイメージを保つ手間。ネットワークを絞る段階で再検討 |
+    | エージェント自身のサンドボックス(Claude Code の `/sandbox`、Codex の `-s`) | 要らない | そのまま | 届く | Claude Code は許可リスト | 不採用(決定事項 4: ベンダーごとに設定が違う)。併用はできる |
+    | `systemd-run --user` の `ProtectHome` など | bind で渡す | bwrap と同じ問題 | 届く | 絞れる | 不採用。ユーザーのサービスでは多くの項目が使えない |
+
+    **bwrap をやめた理由(2026-10-17、人が選択)。** 最初は bwrap で、エージェントに worktree だけを見せ、commit と push は
+    決定事項 3 のとおり task-hub が外で行う作りにしました。ところが、外のあなたの git が、エージェントの書いた
+    ファイルの上で動きます。git は worktree の `.git`、`commondir`、clone の config、入れ子のリポジトリの config を読み、
+    `core.fsmonitor`、hook、`filter.*.clean`、`diff.*.textconv` などのコマンドを動かします。`.git` の向け替えを
+    読むだけの bind と `-c core.fsmonitor= -c core.hooksPath=/dev/null` で塞ぐと、次は入れ子のリポジトリの
+    `filter.*.clean` が見つかり、コマンドを動かす設定の種類は `-c` では尽くせませんでした。根の問題は、**あなたの
+    ユーザーが、エージェントの握るファイルの上でコードを動かしうる git を動かす**ことです。
+
+    そこで、次の約束にしました(2026-10-17、人が選択)。
+
+    - **あなたのユーザーは、エージェントの握るファイルの上で git を動かさない。** clone と worktree への git
+      (clone、fetch、worktree、`add`、`commit`、`diff`、reviewer の後の `restore`、`cleanup`)は、すべて `task-agent` で
+      動かします(`git_shared`)。エージェントの仕込んだ hook や filter が動いても、`task-agent` の権限です。
+      そこのファイルの読み書き(レポート、Rules、`[env]` のコピー、`.git/info/exclude`)も `task-agent` で行います
+      (`shared_read`、`shared_write`)。エージェントの置いたリンクが、あなたのファイルに届かないようにするためです。
+      `[check]` と `[setup]` も `task-agent` で動きます。
+    - **commit と push は `task-agent` が自分のトークンで行う。** トークンは、タスクのリポジトリの contents と
+      pull requests だけの fine-grained にします。あなたの `gh` は、PR を開くこと、Issue とカードだけに使い、
+      push した結果(先に進んでいるか、PR の大きさ)は GitHub の API(`compare`)から読みます。決定事項 3 の
+      「エージェントは commit しない」は、エージェントの実行の中では変わりません。commit するのは、エージェントが
+      終わったあとの task-hub で、それを `task-agent` の権限で行うだけです。
+    - **task-hub 自身のプロセスは worktree の外で動く。** herdr のペインと `task _run` の作業フォルダは
+      `~/.local/share/task-hub` です。git を見るシェルのプロンプトが、worktree の中であなたの git を動かさないためです。
+
+    代償です。ユーザー、共有のフォルダ(グループと ACL)、NOPASSWD の sudo を、人がマシンごとに一度 root で
+    用意します(workenv_setting の `setup_agent_user.sh`)。エージェント CLI にも `task-agent` で一度ログインします。
+    使用量の記録は `task-agent` の HOME に残るので、`task stats` はトークンを読めません(フォローアップ)。
+    エージェントは、共有のフォルダにあるほかのタスクの worktree にも届きます。ネットワークは絞りません。
+    `user` から `off` に戻すときは、`setup_agent_user.sh uninstall` でセットアップを戻し、そのうえで `repos` と
+    `worktrees` を消します。`off` では task-hub があなたのユーザーで git を動かすので、エージェントが clone に
+    仕込んだ設定や hook があれば、あなたの権限で動くからです。uninstall は ACL を外すだけで、仕込まれたものは
+    残ります。`off` の task-hub は、`repos` と `worktrees` の実際の ACL(access と default)に `task-agent` か
+    `task-agents` のエントリーが残る間と、`user` が動いた印(`share/sandbox-used`)があって両方のどちらかが
+    まだある間は、開始と後片付けを断ります。空にしただけでは足りません。既定の ACL や残ったプロセスから、
+    次の clone もエージェントが書けるからです。印は、開始のときにモードを決めるところ(`check_sandbox`)で、
+    `user` のときと、`off` で ACL を見つけたときにだけ作るので、印ができる前に `user` を使ったマシンも ACL から
+    拾えます。断るメッセージの手順(uninstall、プロセスを止める、フォルダを消す)は人がするもので、task-hub は
+    どれも動かしません。
+    task-hub のボードの画面のうち、task-rs の diff の欄と `g`、Kiro の拡張の inspect の画面は、まだあなたの
+    ユーザーで worktree に git を動かします。`user` の間はエージェントの worktree で使わないよう sandbox.md に
+    書き、直すのは別のタスクにしました。
+    詳しくは [sandbox.md](sandbox.md)。
+29. **タスクごとの決まりは、Goal の `Rules` に書き、Claude Code には権限の設定として渡します。** OpenAI の「dots」の
+    Custom Rules(ひとりでしてよい、承認が要る、禁止)と同じ 3 段階を、`can:` / `ask:` / `never:` の行で書きます。
+    カードのラベルにしなかったのは、規則には中身(どのコマンドか、どのドメインか)があり、ラベルでは書けないからです。
+    task-hub は開始のたびに worktree の `.claude/settings.local.json` に allow / ask / deny として書き、コミットから
+    除外します。deny は `--dangerously-skip-permissions` でも効き、ask は誰も答えない `-p` の実行では断られます
+    (どちらも code.claude.com の permissions と permission-modes の文書で確認し、deny は 2026-10-17 に Claude Code
+    2.1.302 で確認)。書くファイルはエージェント名で分けません(決定事項 4)。ほかのエージェントには Goal の文章として
+    届き、指示書([worker/PROMPT.md](../worker/PROMPT.md))が従うよう求めます。Codex の `-c` や Kiro の
+    `--trust-tools` への変換は、それぞれの形式を実物で確かめてから足します。
+
 22. **スマートフォンからの登録(`task intake`)は、LLM を使わず、合言葉で受け付け、Backlog にだけ置きます。** 外出先から
     「Y で X をして」と送れるように、ntfy のトピックを購読して文をカードにします。通知(決定事項 19 のあとの ntfy)と
     同じサーバーとトークンを使い、返事もそこに出します。文の形は `<合言葉> [owner/name:] ゴール` だけです。タイトルは
@@ -255,7 +347,169 @@
     マージの確認(REST)の `mergeable_state` から分かるので、呼び出しを増やさずに `conflict` で 1 回知らせます(PR の
     コミットごとに 1 回)。`[merge] prefix = on` なら承認の前に解いておきますが、マージはしません
     ([operations.md](operations.md#マージキュー))。
-27. **キューのマージで base の CI が赤くなったら、revert の PR を作ってキューを止めます(`[merge] revert`、既定はオン)。**
+27. **スマートフォンからの承認は、In review の通知のボタンで、PR とコミットごとの使い捨てのトークンで受け付けます。**
+    マシンが 1 日中開発を続けても、マージを決めるのは人のままにしたいからです。それまでは /chief の会話か GitHub の画面が
+    要りました。ntfy の通知に Merge(マージキューに入れる)、Reject、View PR のボタンを付け、Merge と Reject は
+    `[intake] topic` に文を送り、`task intake` が受けます(決定事項 22 の入口を使い、常駐を増やさない)。トピックは
+    誰でも書けるので、ボタンには合言葉を入れず、する事、カード、リポジトリ、PR、PR の先頭のコミットの HMAC を付けます。
+    鍵はこのマシンだけにある `state/action.key` で、通知のトピックを読める人にも作れません。受けたら `gh pr view` で
+    今の先頭のコミットと比べ、違えば断ります: 新しい push のあとに、見ていないコミットを古い承認でマージしないためです。
+    実行したトークンは `state/intake-actions.json` に記録して 2 度は使わせません(`task merge --cancel` のあとに同じ
+    ボタンでまた入れられないように)。合わないトークンは記録だけして返事をしません(決定事項 22 と同じ)。Reject は PR を
+    閉じてカードを Blocked にします。Done にしないのは、PR が要らないことと、タスクが要らないことは別だからです。直して
+    再実行するか、`task done` でやめるかは人が選びます
+    ([operations.md](operations.md#スマートフォンから-pr-を承認するボタン))。
+30. **`[autopilot]` に書いたリポジトリでは、人の 2 つの判断(決定事項 2)を task-hub がします。既定は空です。**
+    大きなプロジェクトでは、人が承認とマージをする間だけ開発が止まり、終わった PR と始められるカードがたまっていました。
+    そこで、書いたリポジトリの Backlog のカードは待ち先が終わったら Ready に移し、自動レビュー(reviewer)が `pass` の
+    In review の PR はマージキュー(決定事項 26)に入れます。マージはキューだけが行うので、base への追いつき、競合の解決、
+    チェック待ちは人が承認したときと同じです。レビューなしでマージしないよう、`[merge] queue = on` と `[runner] reviewer` が
+    ないときは何もせずに止めます。Blocked の答えは決めません(replanner のまま)。Ready に移すのは一度も Backlog から
+    出ていないカードだけ、キューに入れるのはレビューごとに 1 回だけで、前に動いたカード、人が Backlog に戻したカード、
+    キューから外した PR はもう動かしません。止める手段を人に残すためです。マージするのはレビューした中身だけです:
+    カードの最後の Status がその In review で、PR の先頭のコミットが実行の push したもの、draft でない(違えば `skip` を
+    出して人に任せる)。「1 回」は `events.jsonl` の出来事(`autopilot`、`In review` の digest、`queued`)で決め、新しいファイルと
+    毎分の GitHub への問い合わせを足しません(`watch_conflict` と同じ。キューに入れる前の `gh pr view` だけ、レビューごとに 1 回)。カードごとに外すのは Goal の `Autopilot: off` の行です。
+    ラベルにしなかったのは、ラベルを読むと毎分のボードの読み取り(ITEMS_QUERY)が重くなり、本文はすでに読んでいるからです。
+    チェックもブランチの保護もないリポジトリ(無料のプランの private)では、マージを止めるのはレビューの判定だけです。
+    この弱さは [autopilot.md](autopilot.md) に書き、守りを足すなら GitHub Actions のテストを足すよう案内します
+    ([architecture/designs/autopilot.md](architecture/designs/autopilot.md))。
+31. **再開は task-hub が起こし、段階から続け、会話はエージェントに任せます。** 止まった実行を最初からやり直すと、
+    それまでの調べものと試したことを捨て、人が気づくまで止まったままでした。そこで、再開を起こすのはエージェントでなく
+    task-hub(同期と `task _run`)にし、どこから続けるかは今の `stage` の記録で決めます(`resume_stage`。`review` は
+    `snap` で reviewer の書き換えを戻してから、`retry` は保存した差し戻しのプロンプトで、`finishing` は保存した
+    レビューの結果で)。会話の続きはエージェントの CLI の仕事にして、task-hub は `[resume] <名前>` のコマンドを使うだけです
+    (なければ `[agents]` の新しいセッション)。どちらでも、元のプロンプトに「# Resumed」の節(`worker/PROMPT.md`)を
+    足すので、会話が残っていなくても worktree から続けられます。エージェントの名前で分ける処理はありません(決定事項 4)。
+    同じ worktree で 2 つのエージェントが書かないよう、再開の前に残ったエージェントのプロセスグループを止めます。
+    pi と claude はツールのコマンドをさらに自分のプロセスグループで動かすので、task-hub はそれを `worker/group-shell` に
+    通して記録し、次のエージェントを起動する前に止めます(タスク 238。pi は `-e pi/task-groups.ts`、claude は
+    `CLAUDE_CODE_SHELL_PREFIX`。どちらも利用者の設定ファイルは変えない)。比べた実験で、長いテストが 2 つ同時に動いたのは
+    このためでした([durable-runs-comparison.md](durable-runs-comparison.md))。
+    会話の ID は `{session}` で渡します。task-hub が起動ごとに UUID を決めて `runs/<id>.json` に残し、再開で同じ値を
+    渡すので、CLI の出力から ID を拾う処理は要りません。組み込みの `pi`(`--session-id`)と `claude`(`--session-id`、
+    `--resume`)は既定の `[resume]` を持ち、`[agents]` が組み込みのままのときだけ使います。Pi Durable の実行役(B)は
+    別のタスクで足し、どちらを本採用するかは比べてから人が決めます
+    ([architecture/designs/durable-runs.md](architecture/designs/durable-runs.md))。
+32. **自動レビューの差し戻しは回数を設定でき、進まなくなったら早めに止め、止めたら次の指示の下書きを残します(タスク 249)。**
+    差し戻しが 1 回だけだった頃、運営者のボードの連続した 120 件の Issue では、Blocked を経験した 33 枚のうち 27 枚の理由が
+    `automated review did not pass` でした。調べると、指摘の約 9 割は本物で(lessons.md の第 10 項)、
+    1 回では直りきらないものが多かったため、回数を `[runner] review_retries`(既定 2)にしました
+    (止める条件の正式な定義と、あとで足した件数の条件は決定事項 39)。
+    一方、4 枚のカードのように、直すたびに同じ所に別の穴が出て、差し戻しても終わらない形もありました。
+    そこで回数とは別に、差し戻した指摘がまた出たとき、最後の差し戻しが何も変えなかったとき、差し戻しの変更が前より
+    小さくならないときに止めます。「また出た」は reviewer の `(again)` の印と、文の一致で数えます。言い換えを
+    似ているかで比べないのは、同じ所への別の指摘を、同じ指摘と取り違えるからです。
+    指摘は blocking と minor に分け、minor だけなら In review に進めて PR に「Known issues」として残します。
+    止めたときは、最後の blocking の指摘から次の実行への修正指示の下書き(`## Suggested instructions`)を
+    コードで組み立て、Issue のレポートに書きます。LLM を使わないので費用は増えません。人は確かめて Ready に戻すだけです。
+    下書きには「レビューの直し方は手がかりとして扱い、原因を直す」と書きます。あるカードで、レビューの直し方を
+    そのまま指示に写したら、それが次の後退を生んだためです。
+33. **Ready の前に、Goal を文脈のない Goldfish に判定させます(`task check`、タスク 252)。開始の門の既定は `warn` です(決定事項 39)。**
+    自動レビューの不合格(決定事項 32)は実装のあとに見つかります。そのうち Goal の曖昧さが原因のものは、実装の前に
+    見つけられるはずです。Goal を書く側(人、`/chief`)は会話の文脈を持つので、抜けに気づきにくい。そこで
+    Elephant-Goldfish Model の `/egm-review` に倣い、Goal とコードしか持たないエージェントに 3 段(Comprehension、
+    3 視点の批評を同時に、Readiness)で読ませます。EGM のプラグインには頼らず、指示は `worker/READINESS.md` に置きます。
+    - 判定は Issue の印つきコメント(`Verdict:` と Goal のハッシュ)を正とし、Project の `Readiness` 欄は見るためのものです。
+      欄だけでは、判定のあとに Goal が編集されたかが分からないためです。
+    - 門(`[runner] readiness`)の既定は、はじめ `off` でしたが、決定事項 39 で `warn` にしました。`off` と書けば Issue を
+      読み足さず、門のない動きになります。`require` でも、task-hub はカードを Backlog に戻しません。NO-GO を Goal の直しで解くか、やめるかは人が決めます。
+    - `--research` のカードは門の対象外です。答えの見つけ方を決めるのも調べものの仕事のうちで、実装の Readiness の物差しが
+      合わないためです。
+    - 判定の記録は `checks.jsonl` に分け、`metrics.jsonl` に入れません。そこを読むもの(`task stats`、「いつもの時間」、
+      予算の中央値、mod の実績)は実行を数えるので、判定が混ざると数字がずれるためです。
+34. **文書とコードの食い違いは、週に 1 回の drift report で Goldfish に調べさせます(タスク 254)。新しいスケジューラは作りません。**
+    毎回のレビューは変えたところしか見ないので、変えていない文書に残った古い記述(README と
+    `roadmap-statecharts.md` の「1 回だけ差し戻す」)は拾えません。Elephant-Goldfish Model の `/egm-drift-report` に倣い、
+    `[triggers]` の繰り返しの目標を `drift_report` に書くと、その周期のカードを research にし、Goal を
+    `worker/DRIFT.md` の指示と対象の文書とコードにします([triggers.md](triggers.md#文書とコードの食い違いdrift-report))。
+    - 指示はカードを作るときに Issue に写します。プロンプトに足す別の仕組み(ラベルや手元のファイルの形式)を増やさずに済み、
+      エージェントが何を言われたかを Issue で読めます。別のリポジトリのカードでも同じに動きます
+    - 周期ごとに新しい Issue なので、エージェントは前の週のレポートを持ちません。git の履歴、PR、Issue も読ませません。
+      経緯を知ると、食い違いを説明して片付けてしまうためです
+    - 見つけた食い違いは直させません。どちらを直すか(文書かコードか)は人が決め、直すならカードを別に作ります
+    - EGM の AST スキャナは持ち込みません。`bin/task` は標準ライブラリだけで、文書の主張とコードの突き合わせは
+      エージェントが検索と読みで行います
+35. **実装後の自動レビューにも Goldfish の形を選べるようにします(`[runner] review_mode`、タスク 253)。既定は今までの `agent` です。**
+    今までの reviewer は新しいコンテキストで動きますが、実装エージェントのレポートを読みます。「テストを通した」のような
+    説明が先入観になりえます。`goldfish` では、レポートを渡さず、Goal とコードだけを読む視点(Goal Auditor、
+    Codebase Auditor)を別々のコンテキストで動かし、結果をコードで 1 つの判定にまとめます。
+    - まとめた判定は `ReviewResult` の形のまま `review_loop` に渡します。差し戻しの回数、止まる条件、修正指示の下書き
+      (決定事項 32)は変えません。カードも流れも 1 つのままです。
+    - 視点は同時に動かさず、実行の worktree で 1 体ずつ動かします。テストに要る `[setup]` と `[env]` がそこにしかないこと、
+      起動ごとの使った量を worktree と時刻で見分けていること(lld の 4 章)が理由です。時間は視点の数だけ延びます。
+    - 判定は Project の `Review` 欄と、レポートのコメントの機械が読む 1 行に残します。`Readiness` 欄(決定事項 33)と
+      同じく、欄は見るためのもので、`digest()` は 1 行のほうを読みます。欄は、ほかのマシンで動いたカードの判定も
+      `task list` に出すために使います。
+    - 既定をどちらにするかはユーザーが決めます。比べた結果は lessons.md にあります。
+36. **エージェントの利用の上限で止まった実行は、上限が戻る時刻に task-hub が段階から再開します(`[runner] limit_resume`、
+    タスク 316)。既定は on です。** 2026-10-28 06:11、あるカードの Goldfish のレビューの 2 つの視点が Claude Code の
+    `You've hit your session limit · resets 7:40am (Asia/Tokyo)` で止まり、Blocked になりました。人が 7:41 に `task start` で
+    戻すまで止まったままで、その間も autopilot は Ready のカードを始め、どれもすぐに止まりました。
+    - 戻る時刻はエージェントの出力から読みます。使った量を前もって数えて上限の前に止めることはしません(エージェントの
+      CLI と契約ごとに数え方が違い、外からは正確に分からないため)。読むのは失敗で終わった起動の最後の行だけです。
+      うまく終わった起動の文は、エージェントが作業で引用したものかもしれないためです
+    - カードは Blocked にします。In progress のままにすると、枠を使い、人には動いているように見えるためです。理由に
+      再開の時刻を書くので、通知を見た人は何もしなくてよいと分かります。出来事 `limit` は通知に入れません(Blocked で知らせるため)
+    - 再開は同期が起こし、決定事項 31 の段階の記録をそのまま使います。上限の待ちは `MAX_RESUMES` に数えません。予期しない
+      停止とは別のもので、待つだけで直るためです。それでも 1 つの実行が 3 回より多く待つなら、読み違いの恐れがあるので人に渡します
+    - 上限の間は、同じエージェントの Ready のカードを始めません(`waits_for` に入れる)。ほかのエージェントのカードは始めます
+    - 読む形は Claude Code のものだけです。ほかのエージェントの文は、読めなければ今までどおりの Blocked です
+37. **新しいプロダクトでは、アーキテクチャの 7 つの関門を Architecture Brief に先に書かせます(タスク 317)。止めるのは本番の欠けだけです。**
+    AI は画面からいきなり作りはじめ、落ちたときの対応や秘密情報の置き場所が決まらないまま残ります(運営者の別のプロダクトの Render の
+    単一サービスで、メモリ不足とダウンへの対応がどこにも書かれていなかった)。そこで、作業先リポジトリの
+    `docs/architecture.md` に、関門ごとの決定か「今はやらない理由と見直すきっかけ」を書かせます
+    ([architecture-brief.md](architecture-brief.md))。
+    - 書かせるのは `/chief` です。新しいプロダクトの話が出たとき、または作業先に Brief がないとき、カードに分ける前に
+      下書きを作ってユーザーに確かめ、Brief 自体を最初のカードにします。`/chief` は作業をしないので、ファイルは書きません。
+    - 確かめるのは `task check` の 4 つ目の批評 Architect です。新しいコマンドや設定は足さず、READINESS.md に見出しを
+      1 つ足すだけです。関門に触れないカードには何も言いません。
+    - blocking は「段階が本番なのに関門 3、5、6 の決定がない」だけです。Brief がない、Brief にない、払う理由がない、は
+      minor です。POC のカードまで NO-GO で止めると、Brief を書くまで何も進まなくなるためです。
+    - Goldfish は作業先の外を読まないので、関門の要点は READINESS.md の Architect にも書きます。2 か所を合わせて直します。
+
+38. **自動レビューは既定で入れます。外したい人だけが `[runner] reviewer = off` と書きます(タスク 402)。**
+    運営者は task-hub の 1 文を「AI に任せて、離れていい。確かめてから届くから。」に決めました(2026-10-29)。
+    `reviewer` の既定が空のままだと、「確かめてから届く」が設定した人にしか本当になりません。
+    - 省略したときは `agent`(タスクと同じエージェントを新しいコンテキストで)です。`review_mode` の既定も `agent` の
+      ままにします。lessons.md の「自動レビューの agent と goldfish を比べる」の 4 回で、goldfish は agent の見逃しを
+      見つけず、誤検出は goldfish にだけ出て、時間は約 4 倍、token は約 3 倍だったためです
+    - `reviewer =` と空で書いた人は、今までどおり外れます。空の行をわざわざ書くのは外すためなので、黙って
+      レビューを始めるほうが驚きます。`replanner =` の空とも合います
+    - 省略していた人には、レビューが入ります(それが決定の目的)。レビューが入った最初の開始で、`task` と
+      `task watch` の出力に `note:` の 1 行を 1 回だけ出し、`reviewer = off` で外せることを知らせます。知らせたことは
+      `state/update.json` に残します(`task doctor` のような設定の確かめのコマンドはないため)
+    - `[autopilot]` は、`reviewer` が `off` か空のときだけ止まります。省略は既定のレビューなので止まりません
+39. **ルールの正式な定義は 1 か所に置き、コードとほかの文書はそこに合わせます。自動レビューの差し戻しは最大 3 ラウンドで、
+    差し戻しのあとに blocking が 3 件以下なら人に回します。開始の門の既定は `warn` です(タスク 411)。**
+    利用者が Issue のコメントで決めたことが、文書とコードに入っていませんでした(2026-10-30 に見つかった)。
+    コメントにしかない決まりは、次に作業するエージェントにも reviewer にも見えないため、決まりごとに正式な置き場所を
+    1 つ決めます。
+
+    | 決まり | 正式な定義の置き場所 | 合わせるコード |
+    |---|---|---|
+    | 差し戻しを止める条件(回数、件数、進まないとき) | [task-format.md の「自動レビューの差し戻し」](task-format.md#自動レビューの差し戻し) | `review_stop`、`REVIEW_RETRIES`、`REVIEW_STOP_BLOCKING` |
+    | 開始の門(`[runner] readiness`)の既定値と振る舞い | [task-format.md の「開始の門」](task-format.md#開始の門-runner-readiness) | `READINESS_DEFAULT`、`readiness_mode`、`readiness_gate` |
+    | 止める条件の根拠にした EGM の実験の数字 | この決定事項 | なし |
+
+    - 止める条件は、利用者の決定(2026-10-27、タスク 252 と 253 のコメント)です。Goldfish の評価ループは最大 3 回
+      まで回し、Blocker が 0〜3 件まで減ったところで止めて人の判断に回す。上限と件数は設定で変えられるようにし、
+      止めた理由を出来事と判定のコメントに残す。タスク 253 のコメントのとおり、別の仕組みは作らず `review_loop` の上限と
+      止める条件(決定事項 32)に足しました。`task check` は 1 回の実行が 1 ラウンドで、自分では回らない(Goal を直して
+      もう一度確かめるのは人)ので、ここには入れません。
+    - 根拠の数字は、アルバイトの PRD の EGM の実験の 3 つのレビューのファイルによります。Blocker は 9→12→3、
+      指摘の総数は 24→42→36 でした。タスク 252 と 253 の決定のコメントは Blocker を「24→12→3」と書きましたが、
+      24 は 1 回目の指摘の総数で、Blocker の数ではありません(タスク 252 の Issue に訂正のコメントを足した)。数字を直しても結論は
+      変わりません。Blocker は 3 回目で 3 件まで減った一方、指摘の総数は減らず、書き足した所から新しい指摘が出ていました。
+    - 「3 回」はレビューの回数(ラウンド)と読みます。実験の 3 つの数字が 3 回のレビューだからです。最初のレビューと
+      差し戻しのあとの 2 回で 3 回なので、`[runner] review_retries` の既定 2 はそのままです。
+    - 件数の条件(`[runner] review_stop_blocking`、既定 3)は、差し戻しのあとのレビューだけに効かせます。「減ったところで」
+      なので、まだ減っていない最初のレビューでは止めません。最初のレビューから効かせると、blocking が 1〜3 件の
+      ほとんどのカードが一度も差し戻されず、決定事項 32 の「1 回では直りきらないものが多い」に反するためです。
+    - 開始の門の既定は、利用者の決定(2026-10-27、タスク 252 のコメント)で `off` から `warn` にしました。`warn` は始めるのを
+      止めず、GO のないカードを出来事と `task` の出力で知らせるだけです。費用は、Ready のカードの Goal かカードが変わった
+      ときに Issue を 1 回読むことです。`require` に上げるかは、`warn` で集めた数字を見てから利用者が決めます。
+40. **キューのマージで base の CI が赤くなったら、revert の PR を作ってキューを止めます(`[merge] revert`、既定はオン)。**
     人が見ていないマージは、悪かったときにすぐ、目に見える形で戻せないといけません。キューがマージしたあと、そのマージ
     コミットの GitHub Actions の実行を見て、落ちたワークフローがマージの直前のコミット(そこで `cancelled` などで分から
     なければ、分かる一番近いコミット)では落ちていなかったときだけ、`git revert -m 1` のブランチから PR を作り、Issue に
@@ -265,6 +519,34 @@
     マージコミットから決め、作る前に探すので、1 つのマージに 1 つだけです。止めたキューは、base が緑に戻るか
     (`[merge] resume = green`、既定)、`task merge --resume` で再開します。赤い base に次の PR を重ねると、どれのせいか
     分からなくなるからです([operations.md](operations.md#マージで-base-が赤くなったときrevert))。
+
+### 1 タスクあたりの時間とトークンの上限(第 1 段階まで実装)
+
+決定事項 18 と 19 のとおり、上限は `task stats` の実績を見てから決めます。2026-10-17 に次の形を提案し、
+2026-10-26 にタスク 251 で第 1 段階(出来事 `over budget` を出すだけ)を入れました。その時点のこのマシンの実績は
+claude の 245 回で、所要時間の中央値は約 21 分、トークン(input、cache_creation、cache_read、output の合計)の
+中央値は約 560 万、最大は約 5300 万でした。cache_read が大半を占めます。
+
+| 上限 | 線の引き方 | 超えたとき |
+|---|---|---|
+| 時間 | `slow` と同じく、エージェントごとの中央値の倍数。10 倍、最低 1 時間。実績が 10 回未満なら 3 時間 | 第 1 段階(実装済み)は出来事 `over budget` を出すだけ。第 2 段階で、エージェントを止めて途中までを push し、Blocked(`budget`) |
+| トークン | エージェントごとの中央値の 5 倍、最低 200 万。実績が 10 回未満なら 2000 万(上の中央値の約 4 倍) | 同じ |
+| 費用(USD、pi) | 中央値の 5 倍、最低 $1。実績が 10 回未満なら $10 | 同じ |
+| クレジット(Kiro) | 中央値の 5 倍、最低 5。実績が 10 回未満なら 20 | 同じ |
+| タスクごとの上書き | Goal の `Budget` の見出しに `2h, 3M tokens, $5` のような行(`Rules` の中には書けない。`can` / `ask` / `never` 以外の語は開始を止めるため) | 上の線の代わりに使う |
+
+設定ではなくコードの定数から始めるのは、決定事項 19 と同じ理由です。比べるのは、エージェントの起動が終わるたびです
+(`run_agent_process` が使用量を読んだ直後)。実行中に読み続けると、同期が毎分 `~/.claude/projects` をたどることに
+なるので、第 1 段階ではしません。1 回の起動が長いときは `slow` が先に知らせます。出来事は測るものごとに実行 1 回に
+つき 1 回で、どれを出したかは `runs/<番号>.json` の `over_budget` に残します(書くのは `task _run` だけ)。
+`task stats` の `slow` と `over budget` の件数を見て、第 2 段階で止めるかを決めます。
+
+同じ `Budget` の見出しの `paid api: <名前>` は、実行の中で有料 API を使うカードの印です。OpenAI の残高切れ(429 の
+`insufficient_quota`)で Blocked になったカードが 3 回あり、どれもエージェントが途中まで動いてから分かりました。
+そこで、エージェントを起動する前に `[balance]` のコマンドで確かめ、足りなければ理由をつけて Blocked にします
+(`blocked_by` は `balance`)。確かめ方を task-hub に持たないのは、OpenAI に API キーで残高を読む公式の API が
+見当たらず、確かめ方がリポジトリと API ごとに違うからです。`[balance]` にその名前がないカードは、確かめられないまま
+始めずに、開始の前に Blocked にします。
 
 ## Status の遷移
 
@@ -286,6 +568,7 @@ stateDiagram-v2
     Blocked --> Ready: task start
     Ready --> Ready: task start --agent
     Ready --> InProgress: launch
+    Blocked --> InProgress: usage limit reset
     Ready --> Blocked: launch failed
     InProgress --> Blocked: setup failed, finish, run stopped
     InProgress --> InReview: finish
@@ -310,13 +593,20 @@ In progress の中には段階があります(0.6)。ステートチャートの
 `events.jsonl` にも書きません(`/chief` を起こす回数が増えて費用が上がるため)。`task list` と `task show` は、
 実行がまだ生きているときだけ `In progress › review` のように出します。実行が終わると `stage` は空に戻ります。
 
+予期せず止まった実行は、`stage` が `preparing` から `finishing` までなら、その段階から 1 回だけ続けます(決定事項 7、31)。
+`preparing` と `setup` は最初から、`agent` と `retry` はエージェントを再開のコマンドで、`review` は記録の `snap`
+(`<tree> <HEAD>`)で worktree を戻してから reviewer を新しく、`finishing` は `finish` をもう一度(Issue のレポートは
+同じ本文なら書かない)です。`replanning` と `conflict-fix` では再開しません(カードはもう In progress にないため)。
+エージェントが利用の上限に当たった実行は、カードを Blocked にして `stage` を残し、上限が戻る時刻のあとの同期が同じ段階から
+続けます(決定事項 36)。
+
 | 段階 | 中身 | 書くところ |
 |---|---|---|
 | `preparing` | worktree、`[env]`、プロンプト、herdr のタブ、実行の開始を確かめる | `launch` |
 | `setup` | `[setup]`(設定があるときだけ) | `run_setup` |
 | `agent` | 実装エージェント | `cmd_run` |
 | `review` | reviewer(設定があるときだけ。差し戻しのあとにもう一度) | `run_review` |
-| `retry` | 差し戻しを受けた実装エージェント(1 回まで) | `review_loop` |
+| `retry` | 差し戻しを受けた実装エージェント(`[runner] review_retries` 回まで。既定 2) | `review_loop` |
 | `finishing` | commit、push、PR、Issue へのコメント、カードを動かす | `cmd_run` |
 | `replanning` | エージェント自身の Blocked を replanner が仕分ける(カードはもう Blocked) | `run_replan` |
 | `conflict-fix` | マージキュー(または `[merge] prefix`)の競合の解消。カードは In review か wait for merge のまま(`task _fix`) | `launch_fix` |
@@ -330,10 +620,20 @@ stateDiagram-v2
         setup --> agent
         agent --> review: reviewer あり
         agent --> finishing
-        review --> retry: needs changes(1 回目)
+        review --> retry: needs changes(回数が残り、止まる条件に当たらない)
         retry --> review
         review --> finishing
+        state "中断(_run かエージェントが止まった)" as cut
+        agent --> cut
+        retry --> cut
+        review --> cut
+        finishing --> cut
+        cut --> agent: 再開(1 回)
+        cut --> retry: 再開(1 回)
+        cut --> review: snap で戻してから
+        cut --> finishing: もう一度 finish
     }
+    InProgress --> Blocked: 2 回目の中断、または再開できない
     finishing --> replanning: エージェント自身の Blocked
     note right of replanning: Status は Blocked、プロセスは生きている
 ```
@@ -357,8 +657,15 @@ Python 3 の標準ライブラリだけを使い、あとは git、gh、そし�
 
 ## 既知の制限
 
-- マシンがスリープすると実行は一時停止し、Ready のカードは Mac が起きて `task watch`(または `task`)が動くまで始まりません。
+- マシンがスリープすると実行は一時停止し、起きると続きます(エージェントの CLI が切れた接続を再試行します)。Ready のカードは、
+  Mac が起きて `task watch`(または `task`)が動くまで始まりません。スリープの時間も実行の時間に数えるので、長いスリープの
+  あとは起きた直後に `slow` が出ることがあります。再起動すると実行は止まり、ログインして `task watch` が動いた最初の
+  同期で 1 回だけ再開します。これはまねで確かめたことで、本物の再起動では未確認です(全部を kill -9 して `task watch` を
+  起動し直す、[durable-runs-comparison.md](durable-runs-comparison.md) の K3)。herdr はタブを空のシェルで戻すことがあります。
 - 組み込みのエージェントコマンド (Codex を除く) は承認のプロンプトをスキップします。[agents.md](agents.md#安全性) を参照してください。
+  Linux では `[sandbox] mode = user` で、エージェントを専用のユーザーで動かし、HOME に届かないようにできます
+  (決定事項 28)。Mac と Windows にはまだありません。`[autopilot]`(決定事項 30)では人の見ていない実行が増えるので、
+  Goal の Rules で、してはいけないことを書いておきます。
 - ネットワークが必要なテストコマンドは、Codex のデフォルトのサンドボックスでは失敗することがあります。そのコマンドを調整してください。
 - Blocked by は、最初の実行より前に付けたときだけ効きます。一度実行したタスクの再実行は、同じブランチの続きから
   なので、あとから付けた前提の変更は入りません。PR を閉じてリモートの `task/<番号>` を消しても、Base branch が

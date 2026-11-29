@@ -40,7 +40,8 @@ PR で送った変更は、このリポジトリと同じ [MIT ライセンス](
 ```
 AGENTS.md              エージェント向けの入口(CLAUDE.md はこれを読み込むだけ)
 LICENSE                MIT ライセンス
-bin/task               CLI(Python 3 の標準ライブラリだけ。git、gh、動いていれば herdr を使う)
+bin/task               CLI の入口(task_hub.py を読み込むだけのランチャー。版の VERSION もここ)
+bin/task_hub.py        CLI の本体(Python 3 の標準ライブラリだけ。git、gh、動いていれば herdr を使う)
 worker/PROMPT.md       worker の指示書(実行のたびに渡す)
 worker/REVIEW.md       reviewer の指示書(受け入れ条件を 1 つずつ、根拠付きで)
 worker/REPLAN.md       replanner の指示書(answered / human / goal-conflict、根拠付き)
@@ -52,11 +53,18 @@ kiro/                  Kiro IDE 用の部品と、かんたんセットアップ
 kiro/board-extension/  Kiro IDE の拡張: ボードをサイドバーとステータスバーに出す。船の絵と実績バッジつき(task list と手元の events.jsonl・metrics.jsonl を読むだけで、LLM は使わない)
 slack-triage/          Slackトリアージ: スレッドをコピーして ⌃⌥S でタスクを提案する(docs/slack-triage.md)
 .kiro/steering/        このリポジトリを Kiro で開いたときの約束(「セットアップして」でインストーラを動かす)
+durable/               実験: B の実行役(Pi Durable、Node)。[agents] durable で動くエージェントの 1 つ(durable/README.md)
 rust/                  実験: task-rs(Rust の読むだけの一覧と TUI)。task には組み込まない。配布は task-rs-v* の pre-release(rust/README.md)
+assets/brand/          伝え方の見た目: 色と字の CSS の変数(tokens.css)とバナー(docs/brand.md)
+assets/media/          README と LP の画像と動く画像。tests/media.py が撮る(docs/media.md)
+site/                  LP(1 ページ)。https://jyoka.github.io/task-hub/ に .github/workflows/pages.yml が出す。手元では python3 -m http.server で開く(site/README.md)
 windows/               Windows 用のインストーラ(install.ps1)と、task watch を常駐させるスクリプト(task-watch.ps1)
 tests/test_task.py     テスト: 全部は GitHub Actions。手元では python3 tests/run.py <名前の一部>
 tests/test_windows.py  Windows だけで動くテスト(GitHub Actions の windows-latest で実行)
 tests/bench.py         弱い PC 向けの計測(テストではない。頼まれたときとリリースの前に動かす。docs/benchmark.md)
+tests/durable_bench.py 止まった実行の再開の A・B・C を本物のモデルで比べる実験(テストではない。頼まれたときだけ。docs/durable-runs-comparison.md)
+tests/media.py         README と LP の画像を、架空のカードを動かして撮る(テストではない。画面が変わったときに動かす。docs/media.md)
+tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)
 .github/ISSUE_TEMPLATE/  Issue のフォーム(バグ報告、機能の要望)。task feedback が開く
 docs/                  セットアップ、エージェント、設計、形式、運用、リリース、教訓
 ```
@@ -70,18 +78,20 @@ docs/                  セットアップ、エージェント、設計、形式
 全部のテストは GitHub Actions の `macos` で動かします。使うのは GitHub の Mac です。
 手元の Mac では、変えたところに関係する短いテストだけを動かします。
 PR(外の fork も含む)、main への push、Actions からの手動実行で動きます。
+docs だけの PR では、docs を読むテストだけを動かします([docs だけの PR](#docs-だけの-pr))。
 同じ PR やブランチで新しい実行が始まると、古い実行は取り消します。
 
 - Python の全部のテスト(CLI、インストーラ、Rust TUI の PTY テストも含む)
 - Rust のビルドとテスト(Cargo のキャッシュを使う)
 - Kiro の拡張の `npm test`
+- B の実行役(`durable/`)の `npm test`(`npm ci` のあと。続く Python のテストが task-hub の下でも動かす)
 - Python の Ruff と差分の空白の確認
 
 結果は PR の `macos / test` で確認します。ログは各実行の `macos-test-evidence` に 14 日残ります。
 Windows の専用テストは、これまでどおり `windows` で動きます。
 Claude Code の mod の `claude plugin test claude/task-board` は、Claude CLI のある環境で必要なときに確かめます。
 
-`bin/task` は Python 3.10 以上の標準ライブラリだけで書いています。Python のテストにも追加のインストールは要りません。
+`bin/task` と `bin/task_hub.py` は Python 3.10 以上の標準ライブラリだけで書いています。Python のテストにも追加のインストールは要りません。
 手元で一部を確かめる例です。
 
 ```
@@ -89,6 +99,8 @@ python3 tests/run.py test_intake
 ```
 
 テストを 1 件ずつ別のプロセスで、2 つずつ並べて動かします(約 8 分)。並べる数は `-j 4` のように指定できます。
+GitHub Actions の `macos` は `-j 4` で動かします。手元の既定の 2 は変えません。
+`windows` は `python -m unittest` で 1 件ずつ動かします。`-j 4` で並べると落ちるテストがあり、まだ特定できていないためです。
 マシンを使い切らないよう、穏やかに動かします。
 
 - テストのプロセスは低い優先度で動きます(Unix は `nice`、Windows は `BELOW_NORMAL_PRIORITY_CLASS`)。人の作業とエージェントの反応を落とさないためです
@@ -109,10 +121,16 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 |---|---|
 | `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr はフェイクに置き換え、git は本物を使う |
 | `tests/test_install.py` | Kiro 用のインストーラ(`kiro/install.sh` など) |
-| `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック。Windows の GitHub Actions でも動く |
+| `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示。Windows の GitHub Actions でも動く |
 | `tests/test_windows.py` | Windows だけで動く(ほかでは skip)。GitHub Actions の `windows-latest` で、push のたびに動く |
+| `tests/test_brand.py` | 伝え方の土台([docs/brand.md](docs/brand.md)): 1 文が README の太字、brand.md、バナーで同じ。`tokens.css` の意味の色のコントラスト比が 4.5 以上(`python3 tests/test_brand.py --table` で表を出す)。README に運営者の私的な名前が出ない。README の構成(見出しの順がこの文書の「README の構成」の表と同じ、バナーと動く画像の置き方、特長の表の 4 枚とリンク先、alt、長さ) |
+| `tests/test_site.py` | LP([site/README.md](site/README.md)): ブラウザを使わずに読む。リンクと画像の先があり、外から読み込まず、`prefers-reduced-motion` で動かない作り。1 文、機能のカード 8 枚、8 つの層が brand.md と同じ。運営者の私的な名前が出ない |
+| `tests/test_media.py` | `assets/media/` の画像([docs/media.md](docs/media.md)): 全部あり、大きさが上限の内で、写る文字とメタデータに運営者のボード、手元のパス、日付、メールアドレスがない。画像の元の架空のカードが、2 回動かして同じ文字になる |
+| `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更が docs と数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、docs だけでも名前を変えずに結果を返す作り |
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
+| `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
 | `tests/test_task_rs.py` | `task-rs tui` の `g` キーと読む画面(Enter、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh と一時的な HOME で動かす。cargo がない、または Windows では skip |
+| `durable` の `npm test` | B の実行役(実験)。pi-ai の faux provider で、ツールの途中の kill -9 からの再開、ロック、`restart_limit`、ログイン。Node.js 22.19 以上で、先に `npm ci --ignore-scripts`([durable/README.md](durable/README.md)) |
 | `kiro/board-extension` の `npm test` | Kiro IDE の拡張。Node.js 22.18 以上か 23.6 以上([docs/kiro-ide.md](docs/kiro-ide.md)) |
 
 - バグを直すときは、まず使う人から見た動きで再現するテストを書き、失敗するのを見てから直します
@@ -120,8 +138,47 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
   足します
 - フェイクは本物より寛容です。GitHub やエージェントとのやりとりを変えたときは、本物で一度動かして確かめ、PR の本文に
   そう書きます([docs/lessons.md](docs/lessons.md))
-- Windows で動きが変わる部分(プロセス、パス、シェル)は、`bin/task` の `WINDOWS` で分けます
+- Windows で動きが変わる部分(プロセス、パス、シェル)は、`bin/task_hub.py` の `WINDOWS` で分けます
   ([docs/windows.md](docs/windows.md))
+- 後ろで動く実行は、`time.sleep` で待たずに、出来事を待ちます。CI は手元より遅く、決まった時間では間に合わないためです。
+  `tests/test_task.py` の `wait`(カードが動いた)、`wait_ended`(実行のプロセスが終わった)、`wait_for`(ほかの出来事)を
+  使います。`task done`、次の開始、Done のカードの片付け、「もう何も来ない」の確認の前は、`wait_ended` です
+  ([docs/lessons.md](docs/lessons.md))
+
+### docs だけの PR
+
+docs だけの PR では、全部のテストを動かさず、docs を読むテストだけを動かします。
+全部のテストは 4 並びで約 19 分かかり、ほとんどは README の直しに関係しないためです。
+docs を読むテストは、手元の Mac の 2 並びで 20 秒ほどです(2026-10-30)。
+
+「docs だけ」は、変わったファイルが全部、次のどれかに入るときです。
+
+- リポジトリの一番上の Markdown(`README.md`、`README.ja.md`、`CONTRIBUTING.md`、`SECURITY.md`、`AGENTS.md` など)
+- `docs/`、`site/`、`assets/` の中のファイル
+
+1 つでもほかのファイル(コード、テスト、workflow、`LICENSE`、`.gitignore` など)があれば、全部のテストを動かします。
+`worker/`、`skills/`、`claude/`、`kiro/`、`.claude/`、`.kiro/` の Markdown も docs に数えません。
+task-hub とエージェントが読むプロンプトと指示で、テストもそれを確かめるためです。
+決めているのは `tests/ci/scope.py` です。名前を変えたファイルは、前と後の両方を数えます。
+比べる相手は、PR の base(`windows` は push のたびに動くので、既定のブランチ)との分かれ目です。
+マージの順番が main を取り込んだあとも、PR が変えたファイルだけを数えます。
+
+docs だけのときに動くもの:
+
+- `macos / test`: docs を読むテスト(`python3 tests/ci/scope.py --tests` の名前。README のコマンドの表、
+  `test_brand`、`test_site`、`test_media`、docs の図や例を読むテスト)と、差分の空白の確認
+- `windows / test`、`windows / standard-user`: docs を読むテストはないので、判定だけして通ります
+
+ジョブの名前(`test`、`standard-user`)は変わりません。止めるのはジョブの中のステップだけです。
+ブランチの決まりとマージの順番(`task merge` の `ci-wait`)が待つチェックは、docs だけでも結果を返します。
+ジョブごと飛ばしたり、workflow を `paths` で外したりはしません。チェックが返らず、ずっと待つことになるためです
+(`tests/test_ci.py` が確かめます)。
+
+main への push と Actions からの手動実行では、これまでどおり全部のテストを動かします。
+docs だけの PR も、マージした後の main で全部のテストを通します。
+
+README、`docs/`、`site/`、`assets/` を読むテストを足したら、`tests/ci/scope.py` の `DOCS_TESTS` にも足します。
+足さないと、docs だけの PR ではそのテストが動かず、マージした後の main で初めて落ちます。
 
 ## README と docs の書き方
 
@@ -142,14 +199,18 @@ README は英語の `README.md`(GitHub が最初に出す)と日本語の `READM
 ### README の構成
 
 README は、初めて来た人が最初の画面で「何か」「なぜ使うか」「どう始めるか」をつかむためのページです。
-詳しいことは docs に置き、README からリンクします。150 行前後に収めます。2 つの README の 1 行目の下には、
+詳しいことは docs に置き、README からリンクします。2 つの README の `# task-hub` の下には、
 言語の切り替え(`English | [日本語](README.ja.md)`、`[English](README.md) | 日本語`)を置きます。
+
+長さは、絵の HTML(`<picture>` と `<table>` の中)を除いて 180 行前後、多くても 200 行です。絵は読む行ではないので数えません。
+コマンドの表(全部のコマンド)と docs の表が長いので、150 行前後には収まりません(2026-10-29 に決めた)。
+200 行を超えそうなら、まず docs に移せるものを探します。`tests/test_brand.py` が数えます。
 
 | 順 | 見出し(README.ja.md / README.md) | 中身 |
 |---|---|---|
-| 1 | `# task-hub` | 太字の一言の説明、CI のバッジ、人が決める 2 つのこと、Kiro IDE の人への案内 |
+| 1 | `# task-hub` | 見出しの上にバナー(`assets/brand/`、ダークとライトを `<picture>` で出し分ける)。見出しの下に言語の切り替え、太字の一言の説明([docs/brand.md](docs/brand.md) の 1 文を同じ文のまま)、動く画像(`assets/media/`。`prefers-reduced-motion` なら止まった画像)、LP(`https://jyoka.github.io/task-hub/`、[site/README.md](site/README.md))への 1 行のリンク、CI のバッジ、人が決める 2 つのこと、Kiro IDE の人への案内 |
 | 2 | `## しくみ` / `## How it works` | 6 段階くらいの Mermaid の図 1 枚と、箇条書き 3 つ |
-| 3 | `## 特長` / `## Features` | 1 行ずつ、7 つまで |
+| 3 | `## 特長` / `## Features` | 画面 4 枚の 2 列の表(各画像に太字の名前と 1 行の説明。画像は docs の該当の節へのリンク)、「どの画像も task-hub が自分で撮った」の 1 行、1 行ずつの箇条書き 7 つまで |
 | 4 | `## はじめる` / `## Get started` | 必要なもの、コマンド 3 つ前後、最小の設定。詳しくは setup.md へ |
 | 5 | `## 使い方` / `## Usage` | 3 通りの使い方の表と、頼んでからマージまでの例 1 つ。詳しくは usage.md へ |
 | 6 | `## タスクの一生` / `## Task lifecycle` | 列ごとの表(何が起きているか、あなたの対応) |
@@ -161,6 +222,9 @@ README は、初めて来た人が最初の画面で「何か」「なぜ使う�
 - 版の番号や変更の履歴は README に書きません。リリースノートに書きます([docs/release.md](docs/release.md))
 - コマンドを足したら、2 つの README の「コマンド」の表に 1 行ずつ足します。表に全部のコマンドがあることはテストが確かめます
 - 新しい見出しを足したくなったら、まず docs のどこかに置けないかを考えます
+- 画像は `assets/media/` の、task-hub が自分で撮ったものだけを使います([docs/media.md](docs/media.md))。alt には、絵の中身が分かる文を
+  2 つの README のそれぞれの言葉で書きます。ファイル名や「スクリーンショット」だけにしません
+- 見出しの順、上の部分の並び、特長の表、長さは `tests/test_brand.py` が、この表と突き合わせて確かめます
 
 置き場所の目安です。
 
@@ -172,4 +236,4 @@ README は、初めて来た人が最初の画面で「何か」「なぜ使う�
 | なぜこの作りなのか | [docs/design.md](docs/design.md) |
 | 作って試して分かったこと | [docs/lessons.md](docs/lessons.md) |
 
-`bin/task` のコード、コメント、コマンドの出力は英語です。周りのコードの書き方に合わせてください。
+`bin/task` と `bin/task_hub.py` のコード、コメント、コマンドの出力は英語です。周りのコードの書き方に合わせてください。

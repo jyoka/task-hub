@@ -8,6 +8,7 @@ user's and machine's PATH in test keys under HKCU (TASK_INSTALL_USER_ENV, TASK_I
 TASK_TEST_WINDOWS_INSTALL=1 (CI only) also runs windows/install.ps1 for real: it installs into this user's
 profile, PATH and Task Scheduler, since the scheduled watch runs as the user, whatever a test sets.
 """
+import importlib.util
 import io
 import json
 import os
@@ -41,7 +42,7 @@ if WINDOWS:  # test_task imports fcntl, which Windows lacks
     exec(FCNTL, sys.modules["fcntl"].__dict__)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_bench  # noqa: E402
-from test_task import BIN, FAKE_AGENT, FAKE_GH, STATUS_OPTIONS  # noqa: E402
+from test_task import BIN, FAKE_AGENT, FAKE_GH, STATUS_OPTIONS, TASK_HUB  # noqa: E402
 
 REPO = BIN.parent.parent
 
@@ -169,7 +170,7 @@ class WindowsTest(unittest.TestCase):
         agent = agent or f"{(self.root / 'agent.exe').as_posix()} {{prompt}}"
         cfg = self.root / ".config" / "task-hub" / "config.ini"
         cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text("[board]\nproject = jyoka/2\nissues = jyoka/tasks\n\n[runner]\nagent = fake\n\n"
+        cfg.write_text("[board]\nproject = jyoka/2\nissues = jyoka/tasks\n\n[runner]\nagent = fake\nreviewer = off\n\n"
                        f"[agents]\nfake = {agent}\n" + extra, encoding="utf-8")
 
     def origin(self, repo):
@@ -238,6 +239,26 @@ class WindowsTest(unittest.TestCase):
     def run_state(self, tid):
         return json.loads((self.root / ".local/state/task-hub/runs" / f"{tid}.json").read_text())
 
+    def working(self, tid, calls=1, not_pid=""):
+        """The pid of the task's run once its agent has started (the `calls`th agent of the task), as a run other
+        than not_pid: a resumed run records itself anew."""
+        end = time.time() + 60
+        while len(self.agent_calls()) < calls or self.run_state(tid).get("pid") in ("", None, not_pid):
+            if time.time() > end:
+                self.fail(f"task {tid}'s agent {calls} never started; log:\n{self.task('log', tid, '--full')}")
+            time.sleep(0.2)
+        return self.run_state(tid)["pid"]
+
+    def kill_run(self, pid):
+        """taskkill the run and what it started (its agent), as a crash or a restart does."""
+        subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True)
+        time.sleep(1)  # the killed processes let go of their files
+
+    def events(self, tid, event):
+        path = self.root / ".local/state/task-hub/events.jsonl"
+        lines = path.read_text(encoding="utf-8").split("\n")[:-1] if path.exists() else []
+        return [e for e in map(json.loads, lines) if e["id"] == tid and e["event"] == event]
+
     def branch_file(self, tid, name):
         bare = self.root / "origins" / "jyoka/app.git"
         return subprocess.run(["git", "-C", str(bare), "show", f"task/{tid}:{name}"], capture_output=True,
@@ -255,36 +276,79 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(self.branch_file(tid, "hello.txt"), "hello from mode ok\n")
         self.assertIn("挨拶を追加する", self.task("list"))
 
-    def test_a_running_task_is_alive_until_it_is_killed(self):
-        tid = self.new("slow")
+    def test_task_runs_from_the_bytecode_in_pycache_and_without_it(self):
+        """bin/task imports task_hub.py, in the UTF-8 child it starts: from the second `task`, its bytecode comes from
+        __pycache__. Where that cannot be written (here a file in its place), task compiles it at every start."""
+        self.new(title="挨拶を追加する")
+        for name in ("pycache", "no-pycache"):
+            with self.subTest(name):
+                bindir = self.root / name / "bin"
+                bindir.mkdir(parents=True)
+                shutil.copy(BIN, bindir / "task")
+                shutil.copy(TASK_HUB, bindir / "task_hub.py")
+                bindir = bindir.resolve()  # the launcher's realpath: no 8.3 name (RUNNER~1) in the bytecode's path
+                if name == "no-pycache":
+                    (bindir / "__pycache__").write_text("")
+                pyc = importlib.util.cache_from_source(str(bindir / "task_hub.py"))
+                env = {k: v for k, v in self.env.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+                for n, args in enumerate([["--version"], ["--version"], ["list"]]):
+                    r = subprocess.run([sys.executable, str(bindir / "task"), *args], env={**env, "PYTHONVERBOSE": "1"},
+                                       capture_output=True, encoding="utf-8", errors="replace",
+                                       stdin=subprocess.DEVNULL, timeout=60)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-3000:])
+                    hub = "\n".join(line for line in r.stderr.splitlines() if "task_hub" in line)
+                    self.assertEqual(f"code object from {pyc!r}" in hub, name == "pycache" and n > 0, hub)
+                self.assertIn("挨拶を追加する", r.stdout)
+                self.assertEqual(os.path.isfile(pyc), name == "pycache")
+
+    def test_a_running_task_is_alive_until_it_is_killed_then_resumed_once(self):
+        # docs/architecture/designs/durable-runs.md: a run that stops unexpectedly is started again once, from its
+        # stage, and a resumed run that stops again is Blocked (decision 7)
+        tid = self.new("frozen")  # hangs in its agent, resumed or not
         self.task("start", tid)
-        self.started(tid)
+        first = self.working(tid)
         self.env["TASK_WATCH_ONCE"] = "1"
         self.task("watch")  # alive: the watch leaves it In progress
         self.assertEqual(self.status(tid), "In progress")
-        subprocess.run(["taskkill", "/PID", self.run_state(tid)["pid"], "/T", "/F"], capture_output=True)
-        time.sleep(1)
-        self.task("watch")  # gone: blocked as stopped
+        self.kill_run(first)
+        self.task("watch")  # gone: resumed once, the card staying In progress
+        self.assertEqual(self.status(tid), "In progress")
+        self.assertEqual([(e["stage"], e["reason"]) for e in self.events(tid, "resumed")],
+                         [("agent", "the run process is gone")])
+        second = self.working(tid, calls=2, not_pid=first)  # a new `_run` really runs, and starts the agent again
+        self.assertIn("# Resumed", self.agent_calls()[1]["prompt"])
+        self.task("watch")  # and the watch knows it for the run
+        self.assertEqual(self.status(tid), "In progress")
+        self.kill_run(second)
+        self.task("watch")  # gone again: blocked as stopped
         self.assertEqual(self.status(tid), "Blocked")
-        self.assertIn("the run stopped unexpectedly", self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.assertIn("the run stopped unexpectedly again, after resuming once at agent",
+                      self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.assertEqual(len(self.agent_calls()), 2)
+        self.assertEqual(len(self.events(tid, "resumed")), 1)
 
     def test_a_pid_handed_to_another_process_is_not_the_run(self):
         # Windows hands out pids again soon: the watch must not take another process for the run, even one whose
-        # command line says `_run 1` somewhere, as an agent's prompt can
-        tid = self.new("slow")
+        # command line says `_run 1` somewhere, as an agent's prompt can; nor stop it as what the agent left
+        tid = self.new("slow")  # resumed, it ends as "ok"
         self.task("start", tid)
-        pid = self.started(tid)
-        subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True)
+        pid = self.working(tid)
+        self.kill_run(pid)
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", f"_run {tid} in a prompt"])
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)  # cleanups run last first: kill, then wait
         state = self.root / ".local/state/task-hub/runs" / f"{tid}.json"
-        state.write_text(json.dumps({**self.run_state(tid), "pid": str(other.pid)}))
+        state.write_text(json.dumps({**self.run_state(tid), "pid": str(other.pid), "agent_pid": str(other.pid)}))
         self.env["TASK_WATCH_ONCE"] = "1"
-        self.task("watch")
-        self.assertEqual(self.status(tid), "Blocked")
-        self.assertIn("the run stopped unexpectedly", self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.task("watch")  # not the run: resumed
+        self.assertEqual(len(self.events(tid, "resumed")), 1)
+        self.finish(tid, "In review")
         self.assertIsNone(other.poll())  # and left alone
+        calls = self.agent_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("# Resumed", calls[1]["prompt"])
+        self.assertIn("Resumed once at agent: the run process is gone.",
+                      self.gh()["issues"][tid]["comments"][-1]["body"])
 
     def test_a_run_outlives_the_job_of_the_watch_that_started_it(self):
         # Task Scheduler runs the watch in a job and ends what is left in it when the task stops (install.ps1
@@ -592,6 +656,12 @@ class SetupTest(unittest.TestCase):
         # release (v0.12.0 and later) would be the clone the installer takes
         self.origin = root / "task-hub.git"
         subprocess.run(["git", "clone", "-q", "--bare", str(REPO), str(self.origin)], check=True, capture_output=True)
+        # a checkout of a tag (CI on a release's push) is on no branch, and so is the bare clone's HEAD: give it main,
+        # as GitHub's origin has, or the installer's clone is on no branch either
+        if subprocess.run(["git", "-C", str(self.origin), "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode:
+            subprocess.run(["git", "-C", str(self.origin), "branch", "-f", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(self.origin), "symbolic-ref", "HEAD", "refs/heads/main"], check=True,
+                           capture_output=True)
         tags = subprocess.run(["git", "-C", str(self.origin), "tag", "-l"], check=True, capture_output=True,
                               text=True).stdout.split()
         if tags:
@@ -880,7 +950,7 @@ class SetupTest(unittest.TestCase):
         self.ready()
         self.tag("v0.11.0", "HEAD~1")  # a release before v0.12.0, the first the easy setup installs: not one it takes
         out = self.install()
-        # on the origin's default branch (in CI, the branch the checkout is on), not on v0.11.0
+        # on the origin's default branch (in CI, the branch the checkout is on, or main on a tag's), not on v0.11.0
         self.assertRegex(out, r"6\. task-hub 本体: 入れました\(clone\([^ ()]+ [0-9a-f]{7,}\)")
         self.tag("v0.12.0", "HEAD~1")
         out = self.install()
@@ -1009,7 +1079,7 @@ class SetupTest(unittest.TestCase):
         spaced.mkdir()
         (spaced / "x.exe").write_bytes(b"")
         code = ("import importlib.machinery, importlib.util, sys\n"
-                f"loader = importlib.machinery.SourceFileLoader('task_hub_bin', {str(BIN)!r})\n"
+                f"loader = importlib.machinery.SourceFileLoader('task_hub_bin', {str(TASK_HUB)!r})\n"
                 "task = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))\n"
                 "loader.exec_module(task)\n"
                 "print(task.windows_command_path(sys.argv[1]))\n")
@@ -1054,6 +1124,30 @@ class SetupTest(unittest.TestCase):
         self.assertFalse((self.root / "autostart/task-hub slack-triage.lnk").exists())
         time.sleep(1)
         self.assertIn("× 11. Slackトリアージ: task-hub 本体がないので確かめていません", self.doctor(code=1))
+
+    @unittest.skipIf(os.environ.get("TASK_TEST_NO_DESKTOP"), "a hotkey needs a desktop (tests/ci/as-standard-user.ps1)")
+    def test_slack_triage_key_that_is_slow_to_start_is_waited_for(self):
+        # the program waiting for the key holds it 12 seconds after it starts, as PowerShell's start and Add-Type can
+        # on a busy PC: more than the installer waited before (10 seconds). The installer clones the program from
+        # origin, so the slow one is a commit there: the real program, with a sleep before it registers the key
+        self.ready()
+        seed = self.root / "seed"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(seed)], check=True, capture_output=True)
+        hotkey = seed / "windows/slack-triage-hotkey.ps1"
+        mark = b"$ErrorActionPreference = 'Stop'"
+        self.assertIn(mark, hotkey.read_bytes())
+        hotkey.write_bytes(hotkey.read_bytes().replace(mark, mark + b"; Start-Sleep -Seconds 12", 1))
+        git_id = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t",
+                  "GIT_COMMITTER_EMAIL": "t@e"}
+        for args in (["commit", "-qam", "a slow start"], ["push", "-q", "origin", "HEAD"]):
+            subprocess.run(["git", "-C", str(seed), *args], check=True, capture_output=True, env={**os.environ, **git_id})
+        self.slack_config(owner_name="佐藤 花子", hotkey_key="n", hotkey_mods="ctrl,alt,shift")  # a key of this test's
+        started = time.monotonic()
+        out = self.install()
+        self.assertGreater(time.monotonic() - started, 12)
+        self.assertIn("11. Slackトリアージ: 起動キーの登録を待っています(30 秒まで)…\n11. Slackトリアージ: 入れました(", out)
+        self.assertIn("Slack のスレッドをコピーして Ctrl+Alt+Shift+N で使えます。止めるときは slack-triage off", out)
+        self.assertEqual(self.hotkey_status(), "ok Ctrl+Alt+Shift+N")
 
     @unittest.skipIf(os.environ.get("TASK_TEST_NO_DESKTOP"), "a hotkey needs a desktop (tests/ci/as-standard-user.ps1)")
     def test_starting_at_logon_with_a_user_folder_name_no_code_page_has(self):
@@ -1214,10 +1308,12 @@ class UpdateTest(unittest.TestCase):
                               env=self.env).stdout.strip()
 
     def release(self, tag):
-        """A release of task-hub: this checkout's bin/task, and a stand-in windows\\install.ps1"""
+        """A release of task-hub: this checkout's bin/task and task_hub.py, and a stand-in windows\\install.ps1"""
         (self.seed / "bin").mkdir(exist_ok=True)
         (self.seed / "windows").mkdir(exist_ok=True)
         shutil.copy(BIN, self.seed / "bin/task")
+        shutil.copy(TASK_HUB, self.seed / "bin/task_hub.py")
+        (self.seed / ".gitignore").write_text("__pycache__/\n")  # as this repo's: `task` keeps its bytecode there
         (self.seed / "windows/install.ps1").write_text(FAKE_RELEASE_INSTALLER.replace("@TAG@", tag), encoding="utf-8-sig")
         (self.seed / "release.txt").write_text(tag)
         self.git(self.seed, "add", ".")
@@ -1538,8 +1634,12 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(set(self.watch_loops()) - {bystander.pid})  # the loop itself
         # task update starts the watch again with the new code: a new loop, the bystander left alone
         before = set(self.watch_loops()) - {bystander.pid}
+        # the installer took the newest release's tag: one from before bin/task_hub.py keeps all the code in bin/task
+        body = self.home / ".local/lib/task-hub/bin/task_hub.py"
+        if not body.exists():
+            body = body.with_name("task")
         code = ("import importlib.machinery, importlib.util\n"
-                f"loader = importlib.machinery.SourceFileLoader('task_hub_bin', {str(self.home / '.local/lib/task-hub/bin/task')!r})\n"
+                f"loader = importlib.machinery.SourceFileLoader('task_hub_bin', {str(body)!r})\n"
                 "task = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))\n"
                 "loader.exec_module(task)\n"
                 "print(task.restart_windows_watch())\n")
