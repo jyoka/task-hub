@@ -366,7 +366,7 @@ Decision: answered
 
 ## 人のコメント
 
-再実行(Blocked や In review のカードを Ready に戻す、`task start`)のとき、task-hub は前回の実行より後に人が書いた
+再実行(Blocked や In review のカードを Ready に戻す、`task start`、`task send-back`)のとき、task-hub は前回の実行より後に人が書いた
 次のコメントを、プロンプトの最後に「Comments since the earlier run」として古い順に入れます。
 
 | どこの | 何を | 添えるもの |
@@ -383,6 +383,8 @@ Decision: answered
   ユーザーの種類が Bot、または名前が `[bot]` で終わる)は入れません
 - エージェントは、コメントを Goal への追加の指示として扱い、レポートの Report の詳細(`### Details`)の中に `Comments:` で始まる箇条書きで、
   コメントごとに何をしたか、しなかったならその理由を書きます([worker/PROMPT.md](../worker/PROMPT.md) の最後の部分)
+- ターミナルからは `task comment <番号> "文"`(コメントだけ)と `task send-back <番号> "文"`(コメントして走らせ直す)で
+  書けます。どちらも印のない、あなたのコメントになります([usage.md](usage.md#差し戻すtask-commenttask-send-back))
 - reviewer にも同じコメントが Goal のすぐ後に渡り、受け入れ条件と同じように 1 つずつ確かめます
   ([worker/REVIEW.md](../worker/REVIEW.md) の最後の部分)。渡したコメントは `~/.local/share/task-hub/prompts/<番号>-comments.md`
   に残ります

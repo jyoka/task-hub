@@ -181,6 +181,8 @@ archives the oldest Done cards.
 | `task list [--watch] [--max-age seconds]` | Lists the open cards (read only) |
 | `task new --title ... --repo owner/name --goal ...` | Registers a task (`--base`, `--agent`, `--research`, `--blocked-by 12,14`) |
 | `task start [<id>] [--agent name]` | Approves a Backlog card, or runs a Blocked card again |
+| `task comment <id> ("text" \| --file path \| -)` | Posts a comment on the task's Issue as you, for the record; the next run reads it. Changes nothing else |
+| `task send-back <id> ("text" \| --file path \| -)` | Posts the same comment, then runs the card again with it (from In review, wait for merge, or Blocked): same branch, same PR. A queued PR leaves the merge queue first ([usage.md](docs/usage.md#差し戻すtask-commenttask-send-back)) |
 | `task watch` | Starts Ready cards automatically (every minute) |
 | `task intake` | Turns messages you send from your phone through [ntfy](https://ntfy.sh) into Backlog cards, and handles the Merge and Reject buttons of In review notifications ([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
 | `task check <id> [--no-write]` | Checks the Goal before Ready: GO or NO-GO on the Issue and in the Project's Readiness field (`[runner] readiness`: by default `warn` says when a card starts without a GO; `require` keeps it from starting) |

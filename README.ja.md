@@ -174,6 +174,8 @@ Goal の書き方、タスクの分け方、前後関係、調べもののタス
 | `task list [--watch] [--max-age 秒]` | 開いているカードの一覧(読むだけ) |
 | `task new --title ... --repo owner/name --goal ...` | タスクを登録する(`--base`、`--agent`、`--research`、`--blocked-by 12,14`) |
 | `task start [<番号>] [--agent 名前]` | Backlog を承認する、Blocked を再実行する |
+| `task comment <番号> ("文" \| --file パス \| -)` | タスクの Issue に自分のコメントとして残す。次の実行が読む。ほかは何も変えない |
+| `task send-back <番号> ("文" \| --file パス \| -)` | 同じようにコメントしてから、そのコメントでカードをもう一度動かす(In review、wait for merge、Blocked から)。同じブランチと PR で続ける。マージキューにある PR は先にキューから出す([usage.md](docs/usage.md#差し戻すtask-commenttask-send-back)) |
 | `task watch` | Ready のカードを自動で始める(1 分ごと) |
 | `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする。In review の通知の Merge と Reject のボタンも受ける([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
 | `task check <番号> [--no-write]` | Ready の前に Goal を確かめる。GO / NO-GO を Issue と Project の Readiness 欄に書く(`[runner] readiness` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |

@@ -217,6 +217,11 @@ PR の全部を読むレビューのうち、PR が変えたファイルが全�
 理由を仕分けて Issue にコメントします。人が Goal に答えを書き足すか、Issue や PR にコメントして Ready に戻すと、同じブランチと
 PR で続きます。前回の実行より後の人のコメントは、次の実行のプロンプトと reviewer に渡ります([task-format.md](../task-format.md#人のコメント))。
 
+結果を読んで直してほしいときは、`task send-back <番号> "文"` の 1 回で差し戻せます。あなたの `gh` で Issue にコメントし
+(task-hub の印は付けない)、In review、wait for merge、Blocked のカードを Ready に戻して、その場で始めます。PR は開いたままで、
+次の実行は同じブランチで続け、同じ PR を更新します。マージキューにある PR は先にキューから出します。`task comment` は
+コメントだけで、カードは動かしません。GitHub に書いたコメントだけではカードは動きません([設計メモ](designs/send-back.md))。
+
 実行そのものが予期せず止まったとき(クラッシュ、kill、再起動、ペインを閉じた)は、task-hub が 1 回だけ自動で再開します。
 `task _run` が SIGHUP か SIGTERM を受けたら、エージェントとその子を止め、止まった理由を実行の記録(`runs/<id>.json`)に
 残します。次の同期は、カードを In progress のまま、記録の段階(agent、review、retry、finishing など)から `task _run` を

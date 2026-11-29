@@ -519,6 +519,13 @@
     マージコミットから決め、作る前に探すので、1 つのマージに 1 つだけです。止めたキューは、base が緑に戻るか
     (`[merge] resume = green`、既定)、`task merge --resume` で再開します。赤い base に次の PR を重ねると、どれのせいか
     分からなくなるからです([operations.md](operations.md#マージで-base-が赤くなったときrevert))。
+41. **差し戻しは `task send-back` の 1 回で、コメントを Issue に残してから同じ PR で走らせ直します。GitHub のコメントだけでは
+    カードを動かしません(タスク 35)。** 結果を読んで直してほしいとき、コメントは GitHub の画面、走らせ直しは列の移動、と
+    2 か所で操作するのは手間で、エージェントの会話で頼むとチケットに記録が残りません。`task send-back` は人の `gh` で
+    印のないコメントを書き(`human_comments` が人のものとして次の実行に渡す)、In review、wait for merge、Blocked のカードを
+    Ready に戻します。PR は閉じず、`upsert_pr` が同じ PR を更新します。キューにある PR は先に出します(やり直している間に
+    マージされないため)。GitHub のコメントを読んで自動で動かすことはしません。メモと指示を区別できず、毎分読むと費用も
+    増えるからです([設計メモ](architecture/designs/send-back.md))。
 
 ### 1 タスクあたりの時間とトークンの上限(第 1 段階まで実装)
 
@@ -565,7 +572,9 @@ stateDiagram-v2
     state "wait for merge" as WaitForMerge
     [*] --> Backlog: task new, trigger
     Backlog --> Ready: task start, ready trigger
-    Blocked --> Ready: task start
+    Blocked --> Ready: task start, task send-back
+    InReview --> Ready: task send-back
+    WaitForMerge --> Ready: task send-back
     Ready --> Ready: task start --agent
     Ready --> InProgress: launch
     Blocked --> InProgress: usage limit reset
