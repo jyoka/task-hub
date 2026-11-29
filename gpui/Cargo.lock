@@ -5305,6 +5305,7 @@ dependencies = [
  "gpui",
  "pulldown-cmark",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
-//! task-gpui: task-rs's board, rebuilt in GPUI to learn the framework. An experiment, read only.
+//! task-gpui: task-rs's board, rebuilt in GPUI to learn the framework. An experiment: it reads the local files, and
+//! writes only through the `task` CLI (the decision view's actions).
 //!
 //! The GPUI ideas in this file, in the order you meet them:
 //!   1. actions! + KeyBinding  - keys are bound to named actions, in a key context ("Board"), not matched in a loop
@@ -10,16 +11,24 @@
 //!   7. flexbox styling        - Tailwind-like methods, laid out by Taffy; the narrow layout is one `.when(narrow, ..)`
 //!   8. on-demand async        - the decision view reads comments when it opens: the cached copy first, then GitHub,
 //!                               both on the background executor; the Task is held by the view, so leaving cancels it
+//!   9. a text input + IME     - the comment box (src/comment_box.rs) is its own Entity with its own focus and key
+//!                               context; the board's keys are bound in "Board && !CommentBox", so they type into it
+//!  10. a subprocess per action - Approve / Send back / Note run the `task` CLI on the background executor
+//!                               (src/actions.rs); the view shows what it printed, then reloads
 
+mod actions;
+mod comment_box;
 mod data;
 mod markdown;
 mod report;
 
+use actions::Action;
+use comment_box::CommentBox;
 use data::{Snapshot, NEEDS_USER, STATUSES};
 use gpui::{
-    actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, FocusHandle,
-    KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle, ScrollHandle, Window,
-    WindowBounds, WindowOptions, size,
+    actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, Entity,
+    FocusHandle, KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle,
+    ScrollHandle, Window, WindowBounds, WindowOptions, size,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -30,13 +39,16 @@ use std::time::Duration;
 // ---------- 1. actions: what the user can do, independent of which key does it ----------
 
 actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit,
-    ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments]);
+    ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments,
+    EditComment, LeaveBox, Approve, SendBack, Note, Confirm]);
 
 const CONTEXT: &str = "Board";
+/// The board's keys apply only while the comment box does not have focus: inside it, j or q is a letter.
+const BOARD_KEYS: &str = "Board && !CommentBox";
 
 fn keymap() -> Vec<KeyBinding> {
-    let c = Some(CONTEXT);
-    vec![
+    let c = Some(BOARD_KEYS);
+    let mut keys = vec![
         KeyBinding::new("j", SelectNext, c),
         KeyBinding::new("down", SelectNext, c),
         KeyBinding::new("k", SelectPrev, c),
@@ -59,8 +71,23 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("shift-l", FoldRoute, c),
         KeyBinding::new("c", FoldComments, c),
         KeyBinding::new("q", Quit, c),
-        KeyBinding::new("ctrl-q", Quit, c),
-    ]
+        // the decision view's actions; Approve and Send back ask first (y or Enter)
+        KeyBinding::new("e", EditComment, c),
+        KeyBinding::new("a", Approve, c),
+        KeyBinding::new("s", SendBack, c),
+        KeyBinding::new("m", Note, c),
+        KeyBinding::new("y", Confirm, c),
+        // anywhere, the comment box included
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("escape", LeaveBox, Some(comment_box::CONTEXT)),
+    ];
+    keys.extend(comment_box::keymap());
+    keys
+}
+
+/// The statuses whose Enter opens the decision view.
+fn decides(status: &str) -> bool {
+    matches!(status, "In review" | "Blocked" | "wait for merge")
 }
 
 // ---------- colors (dark, Catppuccin-ish) ----------
@@ -175,6 +202,12 @@ struct Decision {
     /// The index of the first Please review item among the scroll column's children (set by render), for scrolling
     /// to the cursor.
     first_item: usize,
+    /// Approve or Send back waiting for y / Enter (Esc cancels).
+    confirm: Option<Action>,
+    /// The action whose `task` command is running now (one at a time).
+    running: Option<Action>,
+    /// The last action's result: what `task` printed, or its error.
+    outcome: Option<(Action, Outcome)>,
     _load: Task<()>,
 }
 
@@ -205,6 +238,16 @@ impl Decision {
     }
 }
 
+/// What the last action came to, shown under the actions.
+enum Outcome {
+    /// `task` succeeded: what it printed.
+    Done(String),
+    /// `task` failed: what it printed (its `error:` and `help:` lines), or why it could not run.
+    Failed(String),
+    /// Never started: it does not apply to the card, or the box is empty.
+    NotRun(String),
+}
+
 /// Tick saves run on the background executor and could finish out of order; each carries a number, and an older
 /// one never overwrites a newer one.
 static SAVES: AtomicU64 = AtomicU64::new(0);
@@ -219,6 +262,10 @@ struct Board {
     reader_scroll: UniformListScrollHandle,
     doc_scroll: ScrollHandle,
     decision: Option<Decision>,
+    /// The comment box, one for the app. `draft_for`: the card (`owner/repo#num`) its text was written for; opening
+    /// another card's decision view empties it.
+    comment: Entity<CommentBox>,
+    draft_for: String,
     reloads: u64,
     /// Held so it lives as long as the Board: dropping a gpui Task cancels it.
     _watcher: Task<()>,
@@ -235,6 +282,8 @@ impl Board {
             reader_scroll: UniformListScrollHandle::new(),
             doc_scroll: ScrollHandle::new(),
             decision: None,
+            comment: cx.new(|cx| CommentBox::new("Write a comment: Send back (s) runs the card again with it, Note (m) only records it. Enter: new line · Esc: leave the box", cx)),
+            draft_for: String::new(),
             reloads: 1,
             _watcher: Self::watch(cx),
         }
@@ -339,12 +388,16 @@ impl Board {
     }
 
     /// Enter: an In review or Blocked card opens the decision view; any other card, its Issue.
-    fn open_issue(&mut self, _: &OpenIssue, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_issue(&mut self, _: &OpenIssue, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Decision) {
+            self.confirm(&Confirm, window, cx); // Enter answers a confirmation
+            return;
+        }
         if !matches!(self.mode, Mode::Board) {
             return;
         }
         let Some(t) = self.task().cloned() else { return };
-        if t.status == "In review" || t.status == "Blocked" {
+        if decides(&t.status) {
             self.open_decision(t, cx);
         } else {
             self.show_issue(&t, false, cx);
@@ -357,7 +410,7 @@ impl Board {
         if let Some(ix) = self.snap.tasks.iter().position(|t| t.id == id) {
             self.selected = ix;
             let t = self.snap.tasks[ix].clone();
-            if t.status == "In review" || t.status == "Blocked" { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
+            if decides(&t.status) { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
         }
     }
 
@@ -435,9 +488,14 @@ impl Board {
                 cx.notify();
             });
         });
+        if self.draft_for != key {
+            self.comment.update(cx, |b, cx| b.clear(cx));
+            self.draft_for = key.clone();
+        }
         self.decision = Some(Decision {
             task: t, key, loaded: None, checked: BTreeSet::new(), note: "reading the local copy…".into(),
-            open: [false; 3], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, _load: load,
+            open: [false; 3], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, confirm: None, running: None,
+            outcome: None, _load: load,
         });
         self.mode = Mode::Decision;
         cx.notify();
@@ -515,6 +573,11 @@ impl Board {
     }
 
     fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.decision.as_mut().filter(|d| d.confirm.is_some() && matches!(self.mode, Mode::Decision)) {
+            d.confirm = None; // Esc answers "no"
+            cx.notify();
+            return;
+        }
         if matches!(self.mode, Mode::Doc { from_decision: true, .. }) {
             self.mode = Mode::Decision;
         } else {
@@ -526,18 +589,117 @@ impl Board {
 
     fn reload(&mut self, _: &Reload, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.mode, Mode::Decision) {
-            // r in the decision view: read the comments again (keeps the folds and the cursor)
-            if let Some(old) = self.decision.take() {
-                self.open_decision(old.task.clone(), cx);
-                if let Some(d) = self.decision.as_mut() {
-                    (d.open, d.cursor) = (old.open, old.cursor);
-                    d.checked = old.checked;
-                    d.loaded = old.loaded;
-                }
-            }
+            self.reread(cx); // r in the decision view: read the comments again
             return;
         }
         self.apply(data::load());
+        cx.notify();
+    }
+
+    /// Reads the decision view's comments again, keeping the folds, the cursor, the ticks and the last outcome.
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.decision.take() {
+            self.open_decision(old.task.clone(), cx);
+            if let Some(d) = self.decision.as_mut() {
+                (d.open, d.cursor) = (old.open, old.cursor);
+                d.checked = old.checked;
+                d.loaded = old.loaded;
+                (d.confirm, d.running, d.outcome) = (old.confirm, old.running, old.outcome);
+            }
+        }
+    }
+
+    // ---------- 10. the actions: the `task` CLI on the background executor ----------
+
+    /// e: into the comment box.
+    fn edit_comment(&mut self, _: &EditComment, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Decision) {
+            window.focus(&self.comment.read(cx).focus_handle);
+            cx.notify();
+        }
+    }
+
+    /// Esc in the comment box: back to the board's keys (the text stays).
+    fn leave_box(&mut self, _: &LeaveBox, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn approve(&mut self, _: &Approve, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::Approve, w, cx) }
+    fn send_back(&mut self, _: &SendBack, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::SendBack, w, cx) }
+    fn note(&mut self, _: &Note, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::Note, w, cx) }
+
+    /// A key or a button asked for an action: check it applies and has its text, then ask (Approve, Send back) or
+    /// run it (Note).
+    fn request(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.comment.read(cx).text().to_string();
+        let Some(d) = self.decision.as_mut().filter(|_| matches!(self.mode, Mode::Decision)) else { return };
+        if d.running.is_some() {
+            return;
+        }
+        d.confirm = None;
+        if !action.applies(&d.task.status, !d.pr().is_empty()) {
+            let why = if action == Action::Approve && d.pr().is_empty() { "the card has no PR to merge".to_string() }
+                else { format!("it does not apply to a card in {}", d.task.status) };
+            d.outcome = Some((action, Outcome::NotRun(why)));
+        } else if let Err(e) = actions::text_for(action, &text) {
+            d.outcome = Some((action, Outcome::NotRun(e)));
+        } else if action.confirms() {
+            d.confirm = Some(action);
+            window.focus(&self.focus); // so y / Enter / Esc answer, even from a click while typing
+        } else {
+            self.start_action(action, text, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// y or Enter (or the Yes button): run the action that was asked about.
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.decision.as_mut().filter(|_| matches!(self.mode, Mode::Decision))
+            .and_then(|d| d.confirm.take()) else { return };
+        let text = self.comment.read(cx).text().to_string();
+        self.start_action(action, text, cx);
+        cx.notify();
+    }
+
+    /// Runs `task <action> <id>` on the background executor (never the UI thread), then shows what it printed,
+    /// loads the board files again and reads the comments again. Detached, not held by the view: a command that
+    /// started finishes even if you leave the view; its result is then shown only if you are back on that card.
+    fn start_action(&mut self, action: Action, text: String, cx: &mut Context<Self>) {
+        let Some(d) = self.decision.as_mut() else { return };
+        let Ok(text) = actions::text_for(action, &text) else { return };
+        let (id, key) = (d.task.id.clone(), d.key.clone());
+        d.running = Some(action);
+        d.outcome = None;
+        let program = actions::program();
+        cx.spawn(async move |this, cx| {
+            let (result, snap) = cx.background_executor().spawn(async move {
+                let r = actions::run(&program, action, &id, &text, actions::DEADLINE);
+                (r, data::load())
+            }).await;
+            let _ = this.update(cx, |board, cx| {
+                board.apply(snap);
+                if result.is_ok() && action.takes_text() && board.draft_for == key {
+                    board.comment.update(cx, |b, cx| b.clear(cx)); // posted: the box is empty for the next one
+                }
+                let fresh = board.snap.tasks.iter().find(|t| format!("{}#{}", t.issues, t.num) == key).cloned();
+                let here = board.decision.as_ref().is_some_and(|d| d.key == key);
+                if let Some(d) = board.decision.as_mut().filter(|d| d.key == key) {
+                    d.running = None;
+                    d.outcome = Some((action, match result { Ok(o) => Outcome::Done(o), Err(e) => Outcome::Failed(e) }));
+                    if let Some(t) = fresh {
+                        d.task = t; // the card's new status (Ready after a send-back, wait for merge after Approve)
+                    }
+                } else if let Err(e) = &result {
+                    eprintln!("task-gpui: {} on {key} failed: {e}", action.label());
+                }
+                if here && matches!(board.mode, Mode::Decision) {
+                    board.reread(cx); // the new comment, as GitHub has it now
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -655,6 +817,7 @@ impl Board {
     /// check it yourself, Please review as a checklist, then Details, Learning route and the comments folded.
     /// Every section is a direct child of the scroll column, so `ScrollHandle::scroll_to_item` can reach an item.
     fn decision_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.action_panel(window, cx);
         let Some(d) = self.decision.as_mut() else { return div().into_any_element() };
         let t = &d.task;
         let parsed = d.loaded.as_ref().and_then(|l| l.report.as_ref());
@@ -702,7 +865,7 @@ impl Board {
         let Some(l) = d.loaded.as_ref() else {
             col.push(section().text_color(rgb(MUTED)).child(d.note.clone()).into_any_element());
             d.first_item = usize::MAX / 2;
-            return Self::decision_frame(header, col, &d.scroll, window).into_any_element();
+            return Self::decision_frame(header, col, &d.scroll, panel, window).into_any_element();
         };
         match parsed {
             None => col.push(section().text_color(rgb(MUTED))
@@ -791,19 +954,92 @@ impl Board {
             }
         }
         col.push(div().h(px(40.)).into_any_element());
-        Self::decision_frame(header, col, &d.scroll, window).into_any_element()
+        Self::decision_frame(header, col, &d.scroll, panel, window).into_any_element()
     }
 
     /// The sections stacked in a plain (block, not flex) scroll area, each a direct child. In a flex column or a
     /// centering flex row, gpui measured wrapped text at its one-line width, and each section overlapped the next.
     /// So the column is centered with padding from the window's width instead.
-    fn decision_frame(header: impl IntoElement, col: Vec<gpui::AnyElement>, scroll: &ScrollHandle, window: &Window)
-        -> impl IntoElement {
+    fn decision_frame(header: impl IntoElement, col: Vec<gpui::AnyElement>, scroll: &ScrollHandle,
+                      panel: gpui::AnyElement, window: &Window) -> impl IntoElement {
         let side = ((window.viewport_size().width - px(COLUMN)) / 2.).max(px(0.));
         div().flex_1().min_h_0().flex().flex_col()
             .child(header)
             .child(div().id("decision").flex_1().min_h_0().overflow_y_scroll().track_scroll(scroll).pl(side).pt_2()
                 .children(col.into_iter().map(|c| div().w_full().max_w(px(COLUMN)).pt_3().child(c))))
+            .child(div().flex_none().pl(side).py_2().bg(rgb(PANEL)).border_t_1().border_color(rgb(LINE))
+                .child(div().w_full().max_w(px(COLUMN)).px_6().child(panel)))
+    }
+
+    /// Under the decision view, always in sight: the comment box, the actions that apply to this card, and the
+    /// confirmation, the running command or the last result.
+    fn action_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(d) = self.decision.as_ref() else { return div().into_any_element() };
+        let program = actions::program();
+        let has_pr = !d.pr().is_empty();
+        let busy = d.running.is_some();
+        let button = |action: Action, color: u32| {
+            let on = action.applies(&d.task.status, has_pr) && !busy;
+            div().id(SharedString::from(format!("act-{}", action.key()))).px_3().py_1().rounded_md().border_1()
+                .text_sm()
+                .border_color(rgb(if on { color } else { LINE }))
+                .text_color(rgb(if on { color } else { MUTED }))
+                .when(on, |b| b.bg(tint(color)).cursor_pointer().hover(|h| h.bg(rgba((color << 8) | 0x55))))
+                .child(format!("{} ({})", action.label(), action.key()))
+                .when(on, |b| b.on_click(cx.listener(move |this, _, window, cx| this.request(action, window, cx))))
+        };
+        let focused = self.comment.read(cx).focus_handle.is_focused(window);
+        let status = if let Some(a) = d.confirm {
+            let what = match a {
+                Action::Approve => format!("Approve #{}: its PR joins the merge queue.", d.task.id),
+                _ => format!("Send #{} back: your comment goes on the Issue and the card runs again with it.", d.task.id),
+            };
+            div().p_2().rounded_md().border_1().border_color(rgb(0xfab387)).bg(tint(0xfab387)).flex().flex_col().gap_1()
+                .child(div().child(what))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("runs `{}`", a.command_line(&program, &d.task.id))))
+                .child(div().flex().gap_2().items_center()
+                    .child(div().id("confirm-yes").px_3().rounded_md().bg(rgb(0xfab387)).text_color(rgb(BG)).cursor_pointer()
+                        .child("Yes (y / Enter)")
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(&Confirm, window, cx))))
+                    .child(div().id("confirm-no").px_3().rounded_md().border_1().border_color(rgb(LINE)).cursor_pointer()
+                        .child("No (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(d) = this.decision.as_mut() {
+                                d.confirm = None;
+                            }
+                            cx.notify();
+                        }))))
+                .into_any_element()
+        } else if let Some(a) = d.running {
+            div().text_color(rgb(ACCENT)).child(format!("running `{}`…", a.command_line(&program, &d.task.id))).into_any_element()
+        } else if let Some((a, r)) = &d.outcome {
+            let (color, head, body) = match r {
+                Outcome::Done(out) => (0xa6e3a1, format!("{}: done", a.label()), out.clone()),
+                Outcome::Failed(e) => (0xf38ba8, format!("{}: failed", a.label()), e.clone()),
+                Outcome::NotRun(why) => (0xf9e2af, format!("{}: not run", a.label()), why.clone()),
+            };
+            div().id("outcome").max_h(px(120.)).overflow_y_scroll().p_2().rounded_md().border_1().border_color(rgb(color))
+                .bg(tint(color)).flex().flex_col()
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(color)).child(head))
+                .children(body.lines().map(|l| div().text_xs().font_family("monospace").child(l.to_string())))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        div().flex().flex_col().gap_2()
+            .child(self.comment.clone())
+            .child(div().flex().items_center().gap_2()
+                .child(button(Action::Approve, 0xa6e3a1))
+                .child(button(Action::SendBack, 0xfab387))
+                .child(button(Action::Note, ACCENT))
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(rgb(MUTED)).child(if focused {
+                    "typing · Esc leaves the box"
+                } else {
+                    "e: write in the box"
+                })))
+            .child(status)
+            .into_any_element()
     }
 
     fn reader(&self, title: &SharedString, lines: &Rc<Vec<SharedString>>, top: usize) -> impl IntoElement {
@@ -847,6 +1083,12 @@ impl Render for Board {
             .on_action(cx.listener(Self::fold_details))
             .on_action(cx.listener(Self::fold_route))
             .on_action(cx.listener(Self::fold_comments))
+            .on_action(cx.listener(Self::edit_comment))
+            .on_action(cx.listener(Self::leave_box))
+            .on_action(cx.listener(Self::approve))
+            .on_action(cx.listener(Self::send_back))
+            .on_action(cx.listener(Self::note))
+            .on_action(cx.listener(Self::confirm))
             .size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT)).text_sm()
             // gpui's Linux UI font is IBM Plex Sans; without it, the fallback has no bold face and **bold** renders
             // regular. Noto Sans has Bold (and Noto Sans CJK covers Japanese). macOS keeps its system font.
@@ -863,9 +1105,14 @@ impl Render for Board {
         }
 
         if matches!(self.mode, Mode::Decision) {
+            let typing = self.comment.read(cx).focus_handle.is_focused(window);
             return root
                 .child(self.decision_view(window, cx))
-                .child(self.footer("n/N item · x tick · d details · L learning route · c comments · i the Goal · b PR · r re-read · j/k scroll · esc back"));
+                .child(self.footer(if typing {
+                    "comment box: keys type into it · enter new line · ctrl-v paste · esc leave the box (the text stays)"
+                } else {
+                    "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · i Goal · b PR · r re-read · esc back"
+                }));
         }
 
         if let Mode::Reader { title, lines, top } = &self.mode {
@@ -887,7 +1134,7 @@ impl Render for Board {
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
             .child(self.events(cx))
-            .child(self.footer("j/k move · enter decide (In review, Blocked) or issue · i issue · l log · b browser · r reload · q quit"))
+            .child(self.footer("j/k move · enter decide (In review, Blocked, wait for merge) or issue · i issue · l log · b browser · r reload · q quit"))
     }
 }
 
