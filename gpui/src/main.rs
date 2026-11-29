@@ -8,9 +8,12 @@
 //!   5. render()               - rebuilds the whole element tree from state, every time (cheap: elements are throwaway)
 //!   6. uniform_list           - virtualized: only the visible rows are built, so a 50k-line log costs the same as 50
 //!   7. flexbox styling        - Tailwind-like methods, laid out by Taffy; the narrow layout is one `.when(narrow, ..)`
+//!   8. on-demand async        - the decision view reads comments when it opens: the cached copy first, then GitHub,
+//!                               both on the background executor; the Task is held by the view, so leaving cancels it
 
 mod data;
 mod markdown;
+mod report;
 
 use data::{Snapshot, NEEDS_USER, STATUSES};
 use gpui::{
@@ -18,13 +21,16 @@ use gpui::{
     KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle, ScrollHandle, Window,
     WindowBounds, WindowOptions, size,
 };
+use std::collections::BTreeSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ---------- 1. actions: what the user can do, independent of which key does it ----------
 
-actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit]);
+actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit,
+    ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments]);
 
 const CONTEXT: &str = "Board";
 
@@ -45,6 +51,13 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("b", OpenBrowser, c),
         KeyBinding::new("escape", Back, c),
         KeyBinding::new("r", Reload, c),
+        KeyBinding::new("i", ToggleIssue, c),
+        KeyBinding::new("n", NextItem, c),
+        KeyBinding::new("shift-n", PrevItem, c),
+        KeyBinding::new("x", ToggleTick, c),
+        KeyBinding::new("d", FoldDetails, c),
+        KeyBinding::new("shift-l", FoldRoute, c),
+        KeyBinding::new("c", FoldComments, c),
         KeyBinding::new("q", Quit, c),
         KeyBinding::new("ctrl-q", Quit, c),
     ]
@@ -88,8 +101,114 @@ enum Mode {
     /// One task's Issue or log over the whole window. `lines` is shared, not copied, on each render.
     Reader { title: SharedString, lines: Rc<Vec<SharedString>>, top: usize },
     /// One task's Issue, rendered as markdown. Variable-height blocks, so a plain scrolling div, not a uniform_list.
-    Doc { title: SharedString, url: String, doc: Arc<Vec<markdown::Block>> },
+    /// `from_decision`: opened from the decision view, so Esc and i go back there, not to the board.
+    Doc { title: SharedString, url: String, doc: Arc<Vec<markdown::Block>>, from_decision: bool },
+    /// An In review or Blocked card's result, to decide from. Its state is `Board::decision`.
+    Decision,
 }
+
+type Md = Arc<Vec<markdown::Block>>;
+
+/// The decision view's reading column, in pixels.
+const COLUMN: f32 = 820.;
+
+/// The latest report, split and parsed to markdown on the background executor: render() only builds elements.
+struct Parsed {
+    /// The report comment's time: with the task, the key of its ticks.
+    at: String,
+    report: report::Report,
+    blocked: Md,
+    summary: Md,
+    how_to_check: Md,
+    details: Md,
+    automated_review: Md,
+    learning_route: Md,
+    review: Vec<(String, Md)>,
+}
+
+/// What one read of the comments (cached or fresh) gives the view.
+struct Loaded {
+    comments: report::Comments,
+    report: Option<Parsed>,
+    /// Every comment's body as markdown, oldest first.
+    docs: Vec<Md>,
+    /// The ticks saved for this report.
+    checked: BTreeSet<String>,
+}
+
+/// Runs on the background executor: parse everything once.
+fn prepare(comments: report::Comments, task_key: &str) -> Loaded {
+    let md = |s: &str| Arc::new(markdown::parse(s));
+    let report = comments.latest_report().map(|c| {
+        let r = report::parse(&c.body);
+        Parsed {
+            at: c.created_at.clone(),
+            blocked: md(&r.blocked),
+            summary: md(&r.summary),
+            how_to_check: md(&r.how_to_check),
+            details: md(&r.details),
+            automated_review: md(&r.automated_review),
+            learning_route: md(&r.learning_route),
+            review: r.review.iter().map(|i| (i.clone(), md(i))).collect(),
+            report: r,
+        }
+    });
+    let checked = report.as_ref().map(|p| report::load_checks(&report::checks_path(), task_key, &p.at)).unwrap_or_default();
+    let docs = comments.list.iter().map(|c| md(&c.body)).collect();
+    Loaded { comments, report, docs, checked }
+}
+
+/// The decision view's state. Dropping it (leaving the view) drops `_load`, which cancels a read still going.
+struct Decision {
+    task: data::Task,
+    /// `owner/repo#num`: the ticks' key.
+    key: String,
+    loaded: Option<Loaded>,
+    checked: BTreeSet<String>,
+    /// Where the comments came from: "reading GitHub…", "updated", an error. Shown small in the header.
+    note: String,
+    /// Folded sections: Details, Learning route, Comments.
+    open: [bool; 3],
+    /// The Please review item that n / shift-n / x act on.
+    cursor: usize,
+    scroll: ScrollHandle,
+    /// The index of the first Please review item among the scroll column's children (set by render), for scrolling
+    /// to the cursor.
+    first_item: usize,
+    _load: Task<()>,
+}
+
+impl Decision {
+    /// Takes a read in. The ticks made since the view opened stay when it is the same report; a newer report starts
+    /// with its own saved ticks (none, the first time).
+    fn set_loaded(&mut self, l: Loaded) {
+        let same_report = self.loaded.as_ref().and_then(|o| o.report.as_ref()).map(|p| &p.at)
+            == l.report.as_ref().map(|p| &p.at);
+        if !same_report || self.loaded.is_none() {
+            self.checked = l.checked.clone();
+        }
+        self.loaded = Some(l);
+        self.cursor = self.cursor.min(self.items().saturating_sub(1));
+    }
+
+    fn parsed(&self) -> Option<&Parsed> {
+        self.loaded.as_ref().and_then(|l| l.report.as_ref())
+    }
+
+    fn items(&self) -> usize {
+        self.parsed().map_or(0, |p| p.review.len())
+    }
+
+    /// The report's PR line, else the run's PR.
+    fn pr(&self) -> String {
+        self.parsed().map(|p| p.report.pr.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| self.task.pr.clone())
+    }
+}
+
+/// Tick saves run on the background executor and could finish out of order; each carries a number, and an older
+/// one never overwrites a newer one.
+static SAVES: AtomicU64 = AtomicU64::new(0);
+static SAVED: Mutex<u64> = Mutex::new(0);
 
 struct Board {
     snap: Snapshot,
@@ -99,6 +218,7 @@ struct Board {
     list_scroll: UniformListScrollHandle,
     reader_scroll: UniformListScrollHandle,
     doc_scroll: ScrollHandle,
+    decision: Option<Decision>,
     reloads: u64,
     /// Held so it lives as long as the Board: dropping a gpui Task cancels it.
     _watcher: Task<()>,
@@ -114,6 +234,7 @@ impl Board {
             list_scroll: UniformListScrollHandle::new(),
             reader_scroll: UniformListScrollHandle::new(),
             doc_scroll: ScrollHandle::new(),
+            decision: None,
             reloads: 1,
             _watcher: Self::watch(cx),
         }
@@ -177,16 +298,30 @@ impl Board {
                 *top = (*top as isize + delta).clamp(0, lines.len().saturating_sub(1) as isize) as usize;
                 self.reader_scroll.scroll_to_item_strict(*top, ScrollStrategy::Top);
             }
-            Mode::Doc { .. } => {
-                // pixels, not lines: one step is 40px, a page (30 steps) is capped to about one screen
-                let step = if delta.abs() >= 30 { delta.signum() as f32 * 600. } else { delta as f32 * 40. };
-                let max = self.doc_scroll.max_offset().height;
-                let mut at = self.doc_scroll.offset();
-                at.y = (at.y - px(step.clamp(-1e7, 1e7))).clamp(-max, px(0.)); // GPUI scroll offsets go negative
-                self.doc_scroll.set_offset(at);
+            Mode::Doc { .. } => Self::scroll_by(&self.doc_scroll, delta),
+            Mode::Decision => {
+                if let Some(d) = &self.decision {
+                    Self::scroll_by(&d.scroll, delta);
+                }
             }
         }
         cx.notify();
+    }
+
+    fn scroll_by(scroll: &ScrollHandle, delta: isize) {
+        // pixels, not lines: one step is 40px, a page (30 steps) is capped to about one screen; g / G (Top, Bottom)
+        // go all the way
+        let max = scroll.max_offset().height;
+        let mut at = scroll.offset();
+        at.y = match delta {
+            1_000_000.. => -max, // GPUI scroll offsets go negative
+            ..=-1_000_000 => px(0.),
+            _ => {
+                let step = if delta.abs() >= 30 { delta.signum() as f32 * 600. } else { delta as f32 * 40. };
+                (at.y - px(step)).clamp(-max, px(0.))
+            }
+        };
+        scroll.set_offset(at);
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) { self.move_by(1, cx) }
@@ -203,12 +338,164 @@ impl Board {
         cx.notify();
     }
 
+    /// Enter: an In review or Blocked card opens the decision view; any other card, its Issue.
     fn open_issue(&mut self, _: &OpenIssue, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.task() else { return };
-        self.mode = Mode::Doc { title: format!("#{} {}", t.id, t.title).into(), url: t.url.clone(), doc: t.doc.clone() };
+        if !matches!(self.mode, Mode::Board) {
+            return;
+        }
+        let Some(t) = self.task().cloned() else { return };
+        if t.status == "In review" || t.status == "Blocked" {
+            self.open_decision(t, cx);
+        } else {
+            self.show_issue(&t, false, cx);
+        }
+    }
+
+    /// TASK_GPUI_OPEN=<card number>: start with that card selected and opened as Enter would (for trying a view).
+    fn open_at_start(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = std::env::var("TASK_GPUI_OPEN").ok().filter(|s| !s.is_empty()) else { return };
+        if let Some(ix) = self.snap.tasks.iter().position(|t| t.id == id) {
+            self.selected = ix;
+            let t = self.snap.tasks[ix].clone();
+            if t.status == "In review" || t.status == "Blocked" { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
+        }
+    }
+
+    fn show_issue(&mut self, t: &data::Task, from_decision: bool, cx: &mut Context<Self>) {
+        self.mode = Mode::Doc { title: format!("#{} {}", t.id, t.title).into(), url: t.url.clone(), doc: t.doc.clone(),
+                                from_decision };
         self.doc_scroll = ScrollHandle::new();
         cx.notify();
     }
+
+    /// i: the Issue (the Goal) from the decision view, and back; on the board, the selected card's Issue.
+    fn toggle_issue(&mut self, _: &ToggleIssue, _: &mut Window, cx: &mut Context<Self>) {
+        match &self.mode {
+            Mode::Decision => {
+                if let Some(t) = self.decision.as_ref().map(|d| d.task.clone()) {
+                    self.show_issue(&t, true, cx);
+                }
+            }
+            Mode::Doc { from_decision: true, .. } => {
+                self.mode = Mode::Decision;
+                cx.notify();
+            }
+            Mode::Board => {
+                if let Some(t) = self.task().cloned() {
+                    self.show_issue(&t, false, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- 8. the decision view: comments on demand ----------
+
+    /// Opens the view at once (the card's own fields), then reads the comments on the background executor: the
+    /// cached copy first, then GitHub. The board itself never reads the network; only this does, when asked.
+    fn open_decision(&mut self, t: data::Task, cx: &mut Context<Self>) {
+        let key = format!("{}#{}", t.issues, t.num);
+        let (issues, num, task_key) = (t.issues.clone(), t.num, key.clone());
+        let load = cx.spawn(async move |this, cx| {
+            let k = task_key.clone();
+            let (i, n) = (issues.clone(), num);
+            let cached = cx.background_executor()
+                .spawn(async move { report::saved_comments(&i, n).map(|c| prepare(c, &k)) }).await;
+            let had_cache = cached.is_some();
+            let _ = this.update(cx, |board, cx| {
+                if let Some(d) = board.decision.as_mut().filter(|d| d.key == task_key) {
+                    d.note = match &cached {
+                        Some(l) => format!("local copy from {} ago · reading GitHub…", data::ago(data::now() - l.comments.fetched_at)),
+                        None => "reading the comments from GitHub…".into(),
+                    };
+                    if let Some(l) = cached {
+                        d.set_loaded(l);
+                    }
+                    cx.notify();
+                }
+            });
+            let k = task_key.clone();
+            let fresh = cx.background_executor()
+                .spawn(async move { report::fetch_comments(&issues, num).map(|c| prepare(c, &k)) }).await;
+            let _ = this.update(cx, |board, cx| {
+                let Some(d) = board.decision.as_mut().filter(|d| d.key == task_key) else { return };
+                match fresh {
+                    Ok(l) => {
+                        let same = d.loaded.as_ref().map_or(false, |old| old.comments.list == l.comments.list);
+                        d.note = if !had_cache { "read from GitHub just now".into() }
+                            else if same { "up to date with GitHub".into() }
+                            else { "updated: newer comments from GitHub".into() };
+                        d.set_loaded(l);
+                    }
+                    Err(e) => {
+                        d.note = if had_cache { format!("could not read GitHub ({e}); showing the local copy") }
+                            else { format!("could not read GitHub: {e}") };
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.decision = Some(Decision {
+            task: t, key, loaded: None, checked: BTreeSet::new(), note: "reading the local copy…".into(),
+            open: [false; 3], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, _load: load,
+        });
+        self.mode = Mode::Decision;
+        cx.notify();
+    }
+
+    fn next_item(&mut self, _: &NextItem, _: &mut Window, cx: &mut Context<Self>) { self.move_cursor(1, cx) }
+    fn prev_item(&mut self, _: &PrevItem, _: &mut Window, cx: &mut Context<Self>) { self.move_cursor(-1, cx) }
+
+    fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(d) = self.decision.as_mut().filter(|_| matches!(self.mode, Mode::Decision)) else { return };
+        let n = d.items();
+        if n == 0 {
+            return;
+        }
+        d.cursor = (d.cursor as isize + delta).clamp(0, n as isize - 1) as usize;
+        d.scroll.scroll_to_item(d.first_item + d.cursor);
+        cx.notify();
+    }
+
+    fn toggle_tick(&mut self, _: &ToggleTick, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.decision.as_ref().filter(|_| matches!(self.mode, Mode::Decision)).map(|d| d.cursor) {
+            self.tick(ix, cx);
+        }
+    }
+
+    /// Ticks or unticks a Please review item and saves the ticks on the background executor. Local only.
+    fn tick(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.decision.as_mut() else { return };
+        let Some((key, at, item)) = d.loaded.as_ref().and_then(|l| l.report.as_ref())
+            .and_then(|p| p.review.get(ix).map(|(item, _)| (d.key.clone(), p.at.clone(), item.clone()))) else { return };
+        if !d.checked.remove(&item) {
+            d.checked.insert(item);
+        }
+        d.cursor = ix;
+        let checked = d.checked.clone();
+        let n = SAVES.fetch_add(1, Ordering::SeqCst) + 1;
+        cx.background_executor().spawn(async move {
+            let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            if n > *saved {
+                if let Err(e) = report::save_checks(&report::checks_path(), &key, &at, &checked) {
+                    eprintln!("task-gpui: could not save the ticks: {e}");
+                }
+                *saved = n;
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn fold(&mut self, which: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.decision.as_mut().filter(|_| matches!(self.mode, Mode::Decision)) {
+            d.open[which] = !d.open[which];
+            cx.notify();
+        }
+    }
+
+    fn fold_details(&mut self, _: &FoldDetails, _: &mut Window, cx: &mut Context<Self>) { self.fold(0, cx) }
+    fn fold_route(&mut self, _: &FoldRoute, _: &mut Window, cx: &mut Context<Self>) { self.fold(1, cx) }
+    fn fold_comments(&mut self, _: &FoldComments, _: &mut Window, cx: &mut Context<Self>) { self.fold(2, cx) }
 
     fn open_log(&mut self, _: &OpenLog, _: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.task().cloned() else { return };
@@ -217,18 +504,39 @@ impl Board {
     }
 
     fn open_browser(&mut self, _: &OpenBrowser, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.task() {
+        let in_decision = matches!(self.mode, Mode::Decision | Mode::Doc { from_decision: true, .. });
+        if let Some(d) = self.decision.as_ref().filter(|_| in_decision) {
+            let pr = d.pr();
+            cx.open_url(if pr.is_empty() { &d.task.url } else { &pr });
+        } else if let Some(t) = self.task() {
             let url = if t.pr.is_empty() { t.url.clone() } else { t.pr.clone() };
             cx.open_url(&url);
         }
     }
 
     fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
-        self.mode = Mode::Board;
+        if matches!(self.mode, Mode::Doc { from_decision: true, .. }) {
+            self.mode = Mode::Decision;
+        } else {
+            self.mode = Mode::Board;
+            self.decision = None; // cancels a read still going
+        }
         cx.notify();
     }
 
     fn reload(&mut self, _: &Reload, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Decision) {
+            // r in the decision view: read the comments again (keeps the folds and the cursor)
+            if let Some(old) = self.decision.take() {
+                self.open_decision(old.task.clone(), cx);
+                if let Some(d) = self.decision.as_mut() {
+                    (d.open, d.cursor) = (old.open, old.cursor);
+                    d.checked = old.checked;
+                    d.loaded = old.loaded;
+                }
+            }
+            return;
+        }
         self.apply(data::load());
         cx.notify();
     }
@@ -343,6 +651,161 @@ impl Board {
                         .children(markdown::render(doc, "doc")))))
     }
 
+    /// The decision view, top to bottom in the order a decision needs: status and verdict, Blocked, Summary, How to
+    /// check it yourself, Please review as a checklist, then Details, Learning route and the comments folded.
+    /// Every section is a direct child of the scroll column, so `ScrollHandle::scroll_to_item` can reach an item.
+    fn decision_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(d) = self.decision.as_mut() else { return div().into_any_element() };
+        let t = &d.task;
+        let parsed = d.loaded.as_ref().and_then(|l| l.report.as_ref());
+        // a checklist item's text gets a definite width: in a flex row, gpui laid it out wider than its box.
+        // The column (at most COLUMN) less the section's padding (2 x 24), the box (28), the gap (8), the item's
+        // padding and border (2 x 4 + 2 x 1).
+        let item_w = window.viewport_size().width.min(px(COLUMN)) - px(48. + 28. + 8. + 10.);
+        let pr = d.pr();
+
+        // the header: what the card is, the verdict, the PR, and where the comments came from
+        let verdict = parsed.and_then(|p| p.report.verdict.clone());
+        let verdict_color = |v: &str| match v {
+            "pass" => 0xa6e3a1,
+            "needs changes" => 0xfab387,
+            "blocked" => 0xf38ba8,
+            _ => MUTED,
+        };
+        let counts = verdict.as_ref().and_then(|v| match (v.blocking, v.minor) {
+            (Some(b), Some(m)) => Some(format!("{b} blocking · {m} minor")),
+            _ => None,
+        });
+        let pr_url = pr.clone();
+        let header = div().px_4().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(LINE)).flex().flex_col().gap_1()
+            .child(div().flex().items_center().gap_3()
+                .child(div().text_color(rgb(ACCENT)).font_weight(gpui::FontWeight::SEMIBOLD).truncate()
+                    .child(format!("#{} {}", t.id, t.title)))
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(rgb(MUTED)).flex_none().child(d.note.clone())))
+            .child(div().flex().items_center().gap_2()
+                .child(badge(t.status.clone(), status_color(&t.status)))
+                .children(verdict.as_ref().map(|v| badge(format!("review: {}", v.verdict), verdict_color(&v.verdict))))
+                .children(counts.map(|c| div().text_xs().text_color(rgb(MUTED)).child(c)))
+                .child(if pr.is_empty() {
+                    div().id("dv-pr").text_xs().text_color(rgb(MUTED)).child("no PR")
+                } else {
+                    div().id("dv-pr").text_xs().text_color(rgb(ACCENT)).cursor_pointer().underline().child(pr.clone())
+                        .on_click(move |_, _, cx| cx.open_url(&pr_url))
+                }));
+
+        // the scroll column: each child one section (or one checklist item), at most ~820px wide, centered
+        let mut col: Vec<gpui::AnyElement> = vec![];
+        let section = || div().w_full().px_6().flex().flex_col().gap_2();
+        let title = |s: &str| div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(rgb(MUTED)).child(s.to_uppercase());
+        let md = |doc: &Md, scope: &str| div().flex().flex_col().gap_2().children(markdown::render(doc, scope));
+        let Some(l) = d.loaded.as_ref() else {
+            col.push(section().text_color(rgb(MUTED)).child(d.note.clone()).into_any_element());
+            d.first_item = usize::MAX / 2;
+            return Self::decision_frame(header, col, &d.scroll, window).into_any_element();
+        };
+        match parsed {
+            None => col.push(section().text_color(rgb(MUTED))
+                .child("No task-hub report on this Issue yet. The comments are below.").into_any_element()),
+            Some(p) => {
+                if !p.report.blocked.is_empty() {
+                    col.push(section().child(div().p_3().rounded_md().border_1().border_color(rgb(0xf38ba8))
+                        .bg(tint(0xf38ba8)).flex().flex_col().gap_2()
+                        .child(title("Blocked: what it needs from you")).child(md(&p.blocked, "dv-blocked"))).into_any_element());
+                }
+                if !p.report.summary.is_empty() {
+                    col.push(section().child(title("Summary")).child(md(&p.summary, "dv-summary")).into_any_element());
+                }
+                if !p.report.how_to_check.is_empty() {
+                    col.push(section().child(title("How to check it yourself"))
+                        .child(div().p_3().rounded_md().border_1().border_color(rgb(ACCENT)).bg(tint(ACCENT))
+                            .child(md(&p.how_to_check, "dv-check"))).into_any_element());
+                }
+                if !p.review.is_empty() {
+                    let done = p.review.iter().filter(|(i, _)| d.checked.contains(i)).count();
+                    col.push(section().pt_2().child(title(&format!("Please review · {done}/{} checked (this machine only)",
+                        p.review.len()))).into_any_element());
+                }
+            }
+        }
+        d.first_item = col.len();
+        if let Some(p) = parsed {
+            for (ix, (item, doc)) in p.review.iter().enumerate() {
+                let on = d.checked.contains(item);
+                let here = ix == d.cursor;
+                col.push(section().child(div().flex().gap_2().p_1().rounded_md()
+                    .border_1().border_color(if here { rgb(ACCENT) } else { rgba(0) })
+                    .child(div().id(("dv-tick", ix)).w(px(28.)).flex_none().pt(px(2.)).cursor_pointer()
+                        .child(div().size(px(18.)).rounded_sm().border_2().flex().items_center().justify_center()
+                            .text_xs().font_weight(gpui::FontWeight::BOLD)
+                            .border_color(rgb(if on { 0xa6e3a1 } else { MUTED }))
+                            .when(on, |b| b.bg(rgb(0xa6e3a1)).text_color(rgb(BG)).child("✓")))
+                        .on_click(cx.listener(move |this, _, _, cx| this.tick(ix, cx))))
+                    .child(div().w(item_w).flex_none().when(on, |d| d.text_color(rgb(MUTED)))
+                        .child(md(doc, &format!("dv-item-{ix}"))))).into_any_element());
+            }
+        }
+
+        // the folded sections: a click on the title, or its key, opens and closes it
+        let fold = |which: usize, label: String, key: &str, open: bool| {
+            div().id(("dv-fold", which)).w_full().px_6().pt_2().cursor_pointer()
+                .child(div().flex().gap_2().items_center().py_1().border_b_1().border_color(rgb(LINE))
+                    .child(div().text_color(rgb(ACCENT)).child(if open { "▾" } else { "▸" }))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(key.to_string())))
+                .on_click(cx.listener(move |this, _, _, cx| this.fold(which, cx)))
+        };
+        let has_details = parsed.map_or(false, |p| !p.report.details.is_empty() || !p.report.automated_review.is_empty());
+        if has_details {
+            col.push(fold(0, "Details".into(), "d", d.open[0]).into_any_element());
+            if d.open[0] {
+                let p = parsed.expect("has_details");
+                col.push(section().pt_2().child(md(&p.details, "dv-details"))
+                    .when(!p.report.automated_review.is_empty(), |s| s.child(title("Automated review"))
+                        .child(md(&p.automated_review, "dv-auto"))).into_any_element());
+            }
+        }
+        if parsed.map_or(false, |p| !p.report.learning_route.is_empty()) {
+            col.push(fold(1, "Learning route".into(), "shift-l", d.open[1]).into_any_element());
+            if d.open[1] {
+                col.push(section().pt_2().child(md(&parsed.expect("route").learning_route, "dv-route")).into_any_element());
+            }
+        }
+        let c = &l.comments;
+        let more = if c.total as usize > c.list.len() { format!(", the last {} of {}", c.list.len(), c.total) } else { String::new() };
+        col.push(fold(2, format!("Comments ({}{more}), oldest first", c.list.len()), "c", d.open[2]).into_any_element());
+        if d.open[2] {
+            for (ix, (comment, doc)) in c.list.iter().zip(&l.docs).enumerate() {
+                let (kind, color) = match comment.kind {
+                    report::Kind::Report => ("task-hub report", 0xcba6f7),
+                    report::Kind::Replan => ("task-hub replan", 0xfab387),
+                    report::Kind::Human => ("comment", 0x94e2d5),
+                };
+                col.push(section().pt_2().child(div().p_3().rounded_md().border_1().border_color(rgb(LINE)).flex().flex_col().gap_2()
+                    .child(div().flex().gap_2().items_center().text_xs()
+                        .child(badge(kind, color))
+                        .child(div().text_color(rgb(TEXT)).child(comment.author.clone()))
+                        .child(div().text_color(rgb(MUTED)).child(comment.created_at.replace('T', " ").trim_end_matches('Z').to_string())))
+                    .child(md(doc, &format!("dv-c-{ix}")))).into_any_element());
+            }
+        }
+        col.push(div().h(px(40.)).into_any_element());
+        Self::decision_frame(header, col, &d.scroll, window).into_any_element()
+    }
+
+    /// The sections stacked in a plain (block, not flex) scroll area, each a direct child. In a flex column or a
+    /// centering flex row, gpui measured wrapped text at its one-line width, and each section overlapped the next.
+    /// So the column is centered with padding from the window's width instead.
+    fn decision_frame(header: impl IntoElement, col: Vec<gpui::AnyElement>, scroll: &ScrollHandle, window: &Window)
+        -> impl IntoElement {
+        let side = ((window.viewport_size().width - px(COLUMN)) / 2.).max(px(0.));
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(header)
+            .child(div().id("decision").flex_1().min_h_0().overflow_y_scroll().track_scroll(scroll).pl(side).pt_2()
+                .children(col.into_iter().map(|c| div().w_full().max_w(px(COLUMN)).pt_3().child(c))))
+    }
+
     fn reader(&self, title: &SharedString, lines: &Rc<Vec<SharedString>>, top: usize) -> impl IntoElement {
         let lines = lines.clone();
         div().flex_1().flex().flex_col()
@@ -377,15 +840,32 @@ impl Render for Board {
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::reload))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::toggle_issue))
+            .on_action(cx.listener(Self::next_item))
+            .on_action(cx.listener(Self::prev_item))
+            .on_action(cx.listener(Self::toggle_tick))
+            .on_action(cx.listener(Self::fold_details))
+            .on_action(cx.listener(Self::fold_route))
+            .on_action(cx.listener(Self::fold_comments))
             .size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT)).text_sm()
             // gpui's Linux UI font is IBM Plex Sans; without it, the fallback has no bold face and **bold** renders
             // regular. Noto Sans has Bold (and Noto Sans CJK covers Japanese). macOS keeps its system font.
             .when(cfg!(target_os = "linux"), |d| d.font_family("Noto Sans"));
 
-        if let Mode::Doc { title, url, doc } = &self.mode {
+        if let Mode::Doc { title, url, doc, from_decision } = &self.mode {
             return root
                 .child(self.doc(title, url, doc))
-                .child(self.footer("j/k scroll · space/pgup page · g/G top/bottom · b browser · esc back · q quit"));
+                .child(self.footer(if *from_decision {
+                    "the Goal · i or esc back to the decision · j/k scroll · space/pgup page · b PR · q quit"
+                } else {
+                    "j/k scroll · space/pgup page · g/G top/bottom · b browser · esc back · q quit"
+                }));
+        }
+
+        if matches!(self.mode, Mode::Decision) {
+            return root
+                .child(self.decision_view(window, cx))
+                .child(self.footer("n/N item · x tick · d details · L learning route · c comments · i the Goal · b PR · r re-read · j/k scroll · esc back"));
         }
 
         if let Mode::Reader { title, lines, top } = &self.mode {
@@ -407,7 +887,7 @@ impl Render for Board {
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
             .child(self.events(cx))
-            .child(self.footer("j/k move · enter issue · l log · b browser · r reload · q quit · (mouse works too)"))
+            .child(self.footer("j/k move · enter decide (In review, Blocked) or issue · i issue · l log · b browser · r reload · q quit"))
     }
 }
 
@@ -426,6 +906,7 @@ fn main() {
             },
             |window, cx| {
                 let board = cx.new(Board::new);
+                board.update(cx, |board, cx| board.open_at_start(cx));
                 board.read(cx).focus.focus(window); // keys go nowhere until something has focus
                 board
             },
