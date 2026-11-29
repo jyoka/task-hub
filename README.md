@@ -166,7 +166,7 @@ the full config.
 | **Backlog** | Registered, not approved | Move to Ready when you want it done |
 | **Ready** | Approved. Starts when one of the 5 slots is free. Waits until its dependencies are done | Nothing |
 | **In progress** | The worker runs. The auto review and its send-back also happen here | Nothing |
-| **In review** | The PR is ready (a research task has only a report) | Review and merge the PR |
+| **In review** | The PR is ready (a research task has only a report) | Follow the report's [How to check it yourself](docs/task-format.md#エージェントのレポートファイル) steps, then merge the PR |
 | **Blocked** | The agent needs something, the auto review failed, or the run failed | Add the answer to the Goal, or comment on the Issue or the PR, and move to Ready |
 | **Done** | The PR is merged. task-hub cleans up, and tasks that waited for this one start | Nothing |
 

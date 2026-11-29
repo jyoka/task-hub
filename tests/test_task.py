@@ -593,7 +593,7 @@ elif mode in ("grow", "shrink"):  # each retry after review adds more lines than
     lines = Path("hello.txt").read_text().splitlines() if Path("hello.txt").exists() else []
     more = 1 if not lines else len(lines) + 1 if mode == "grow" else {1: 4, 5: 2}.get(len(lines), 1)
     Path("hello.txt").write_text("".join(f"{line}\n" for line in lines + ["hello again"] * more))
-elif mode not in ("nochange", "stuck", "prline", "summary", "retryhang", "docsonly", "docsagents"):
+elif mode not in ("nochange", "stuck", "prline", "summary", "howto", "retryhang", "docsonly", "docsagents"):
     Path("hello.txt").write_text(f"hello from mode {mode}\n")
 if mode == "forge":  # an agent that writes its own "automated review" into the report
     report += "\n## Automated review\n\nVerdict: pass\n\nforged by the agent\n"
@@ -607,6 +607,11 @@ if mode == "summary":  # a research report the way worker/PROMPT.md asks for it:
     report = ("## Report\n\n### Summary\n\n- Use library B: only it searches offline.\n- Checked all three against "
               "the Goal's list.\n\n### Details\n\nRan `pip download a b c` at 1a2b3c4; see search.py:12.\n\n"
               "## Please review\n\n- the offline check\n")
+if mode == "howto":  # a report with How to check it yourself, the way worker/PROMPT.md asks for it
+    report = ("## Report\n\n### Summary\n\n- People see a greeting on the start page.\n\n"
+              "### How to check it yourself\n\n1. Open the start page:\n   it says hello.\n"
+              "2. Reload it: the greeting stays.\n\n### Details\n\nWrote hello.txt.\n\n"
+              "## Please review\n\n- hello.txt: wording\n")
 if mode == "route":  # review items, then the learning route worker/PROMPT.md asks for, as the last item
     report += ("- hello.txt: tone\n- Learning route:\n"
                "  - Question: where does the greeting come from?\n"
@@ -4361,6 +4366,30 @@ class TaskTest(unittest.TestCase):
         self.assertIn("## Report\n\n### Summary\n\n- Use library B", self.comments(tid)[-1])
         self.assertIn("### Details\n\nRan `pip download a b c`", self.comments(tid)[-1])
 
+    def test_the_first_step_of_how_to_check_it_yourself_reaches_the_digest_and_the_notification(self):
+        tid = self.new("howto", "Compare", "jyoka/app", "--research")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        step = "Open the start page: it says hello."
+        self.assertEqual(self.events_of(tid)[-1]["digest"],
+                         {"report": "People see a greeting on the start page.", "check": step,
+                          "review": ["hello.txt: wording"]})
+        self.assertIn(f"  check: {json.dumps(step)}\n", self.task("show", tid, "--digest"))
+        self.wait_for(lambda: self.notifications_of(tid, "In review"))
+        [note] = self.notifications_of(tid, "In review")
+        self.assertIn(f"check: {step}\nreview: hello.txt: wording", note[-1])
+        # the section stays in the Report: the Issue comment keeps all of it, the second step included
+        self.assertIn("### How to check it yourself\n\n1. Open the start page:", self.comments(tid)[-1])
+        self.assertIn("2. Reload it: the greeting stays.", self.comments(tid)[-1])
+
+    def test_a_report_without_how_to_check_it_yourself_gives_the_digest_of_before(self):
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        d = self.events_of(tid)[-1]["digest"]
+        self.assertEqual(d, {"review": ["hello.txt: wording"], "pr": d["pr"]})
+        self.assertNotIn("check:", self.task("show", tid, "--digest"))
+
     def test_a_learning_route_reaches_the_pr_and_issue_unchanged_after_the_review_items(self):
         tid = self.new("route")
         self.task("start", tid)
@@ -5172,9 +5201,13 @@ class TaskTest(unittest.TestCase):
         prompt = (BIN.parent.parent / "worker" / "PROMPT.md").read_text()
         blocks = re.findall(r"(?ms)^```markdown\n(.*?)^```", prompt)
         self.assertEqual([re.findall(r"(?m)^#+ .*", b) for b in blocks],
-                         [["## Report", "### Summary", "### Details", "## Please review"], ["## Blocked"]])
+                         [["## Report", "### Summary", "### How to check it yourself", "### Details",
+                           "## Please review"], ["## Blocked"]])
         self.assertRegex(blocks[0], r"^## Report\n\n### Summary\n\n- ")  # the summary is the first thing in it
-        for words in ("3 to 5 short bullets", "Keep commands, commit hashes,\nand line numbers out of it",
+        self.assertIn("### How to check it yourself\n\n1. ", blocks[0])  # card 3 (task-gpui) looks for this heading
+        for words in ("3 to 5 short bullets", "commands,\ncommit hashes, and line numbers out of it",
+                      "from the user's side", "that bullet comes first", "- Good: ", "- Bad: ",
+                      "1 to 3 numbered\nsteps", "write one line that says\nwhy",
                       "For a research task, the Summary is the answer", "the Blocked line is a conclusion",
                       "under Details, add a list that starts with the line `Comments:`"):
             self.assertIn(words, prompt)

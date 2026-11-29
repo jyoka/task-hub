@@ -249,11 +249,15 @@ Need the Stripe test key.
 
 ## Report
 
-### Summary                <- 3 to 5 bullets: what was done, the check's result, what to decide
+### Summary                <- 3 to 5 bullets: what to decide first, what changes for whom, the check's result
 
-- Added the save check for required fields.
+- Decide: should an empty name block saving? Today it does.
+- People filling in the signup form now see which field is missing before they send it.
 - The tests pass.
-- Decide whether an empty name is an error.
+
+### How to check it yourself <- 1 to 3 steps without reading code, each with what you should see
+
+1. Open the signup page, leave the name empty and press Send: a red line under Name says it is required.
 
 ### Details                <- per-file changes, commands and results, what was not done
 
@@ -272,10 +276,18 @@ Exact files, decisions, and risks to check.
   - Explain yourself: ...
 ```
 
-Report は、人が判断に要る結論を先に置くため、`### Summary`(要点)と `### Details`(詳細)の 2 つに分けます。
+Report は、人が判断に要る結論を先に置くため、`### Summary`(要点)、`### How to check it yourself`(自分で確かめる
+手順)、`### Details`(詳細)の 3 つに分けます。読む人はエンジニアとは限らない(プロダクトマネージャーなど)ので、
+詳細を読まずに数分で判断できることを目指します。
 
-- 要点: 3〜5 行の箇条書き。何をしたか(結論)、確かめた結果を 1 行、人に判断してほしいことがあればその 1 行。
-  コマンド、コミットのハッシュ、行番号は入れません
+- 要点: 3〜5 行の箇条書き。使う人の側から(誰にとって何が変わるか)、やさしい言葉で書きます。人に判断してほしい
+  ことがあれば、それを最初の 1 行にします。確かめた結果も 1 行。ファイルのパス、関数の名前、専門用語、コマンド、
+  コミットのハッシュ、行番号は入れません
+- 自分で確かめる手順: コードを読まずにたどれる 1〜3 個の番号付きの手順で、どれも「何が見えれば正しいか」で
+  終わります。そうした確かめ方がない変更(中の作りだけの変更、CI だけの変更)では、その理由と、代わりになる証拠
+  (どのテストが通ったか)を 1 行で書きます。research タスクでは、答えがレポートのどこにあり、どう判断すればよいかを
+  書きます。最初の手順は digest の `check` として通知にも出ます。見出しの文字はこのままにします(ほかの部品が探します)。
+  自動レビューは、この節がない、またはたどれないことを軽い指摘(Known issues)として扱い、差し戻しはしません
 - 詳細: 変えたファイルごとの説明、実行したコマンドと結果、やっていないこと。人のコメントへの `Comments:` の
   箇条書き([人のコメント](#人のコメント))もここに書きます
 - research タスクでは、要点に調べた結論(Goal の問いへの答え)を、詳細に調べたことと根拠を書きます
@@ -283,8 +295,9 @@ Report は、人が判断に要る結論を先に置くため、`### Summary`(�
   試したことは Report の詳細に回します
 
 区切りは `##` より下の `###` 見出しなので、task-hub が読み取る `##` の見出しは変わらず、PR の本文と Issue の
-コメントにはどちらもそのまま載ります。research タスクの digest の `report`([operations.md](operations.md#判断用の要点digest))
-と通知には、要点だけが出ます。
+コメントにはどれもそのまま載ります。research タスクの digest の `report`([operations.md](operations.md#判断用の要点digest))
+と通知には、要点だけが出ます。自分で確かめる手順のない古いレポートも、これまでどおりに読めます(digest に `check` が
+入らないだけです)。
 
 Please review の最後の項目は、人がコードを自分で探して理解するための学習ルート(Learning route)です。
 変えた中でいちばん大事な動きについて、次の 6 行を 1 つの項目の下に字下げして書きます。

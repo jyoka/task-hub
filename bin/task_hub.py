@@ -577,7 +577,7 @@ class AgentReport:
                            [f"<sub>task-hub | agent: {t['agent']}</sub>"])
 
 
-DIGEST_KEYS = ["verdict", "findings", "reason", "report", "review", "decision", "question", "answer", "goal_change", "pr"]
+DIGEST_KEYS = ["verdict", "findings", "reason", "report", "check", "review", "decision", "question", "answer", "goal_change", "pr"]
 DIGEST_ITEM, DIGEST_TEXT, DIGEST_REVIEW_ITEMS = 120, 240, 3  # the caps keep one digest under ~1000 chars
 
 
@@ -601,6 +601,19 @@ def summary(report):
     return " ".join(re.sub(r"^\s*([-*+]|\d+[.)])\s+", "", l).strip() for l in head.splitlines() if l.strip())
 
 
+CHECK_HEADING = "How to check it yourself"  # worker/PROMPT.md asks for it right after the Summary; task-gpui reads it
+
+
+def first_step(report):
+    """The first step under the Report's '### How to check it yourself', marks dropped, one line; '' without one.
+    A section that is one line (why no such check is possible) is that line."""
+    m = re.search(rf"(?m)^### {re.escape(CHECK_HEADING)}[ \t]*\n(.*?)(?=^#|\Z)", report, re.S)
+    text = m.group(1).strip() if m else ""
+    items = re.split(r"(?m)^(?=(?:[-*+]|\d+[.)])\s)", text)
+    first = next((i for i in items if re.match(r"([-*+]|\d+[.)])\s", i)), text.split("\n\n")[0])
+    return " ".join(re.sub(r"^([-*+]|\d+[.)])\s+", "", first.strip().split("\n\n")[0]).split())
+
+
 def digest(report="", replan=""):
     """The short summary a human decides from, built from the report and replan comments task-hub writes on the
     Issue. The run builds it from the text it is about to post, so writing an event reads nothing from GitHub."""
@@ -622,6 +635,7 @@ def digest(report="", replan=""):
         d["pr"] = pr
         if not pr and not d["reason"]:  # In review without a PR is a research task: its report is the result
             d["report"] = clip(summary(section(report, "Report")), DIGEST_TEXT)
+        d["check"] = clip(first_step(section(report, "Report")), DIGEST_TEXT)
     if replan:
         d["decision"] = clip((re.findall(r"(?m)^Decision: (.+)$", replan) or [""])[0], 40)
         d["question"] = clip(subsection(replan, "Question for you"), DIGEST_TEXT)

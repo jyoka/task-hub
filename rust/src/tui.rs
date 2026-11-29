@@ -1538,7 +1538,7 @@ impl App {
             lines.push(Line::default());
             lines.push(Line::from(format!("digest of {} at {}", text(e, "event"), local_time(&text(e, "time"), self.offset))).underlined());
             let d = &e["digest"];
-            for k in ["verdict", "reason", "decision", "question", "answer", "goal_change"] {
+            for k in ["verdict", "reason", "check", "decision", "question", "answer", "goal_change"] {
                 let v = text(d, k);
                 if !v.is_empty() {
                     lines.push(field(k, v));

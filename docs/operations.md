@@ -155,12 +155,13 @@ In review、Blocked、replan のイベントには、人が判断するための
 | `verdict` | 自動レビューがあるとき | 自動レビューの判定(`pass`、`needs changes`、`blocked`) |
 | `reason` | Blocked | 止まった理由の 1 行 |
 | `report` | PR のない In review(research タスク) | Report の要点(`### Summary` の箇条書きを 1 行にしたもの。要点のない古いレポートは、最初の `###` 見出しより前) |
+| `check` | レポートに `### How to check it yourself` があるとき | その最初の手順(番号を取って 1 行にしたもの)。手順を書けない変更では、その理由の 1 行 |
 | `review` | レポートに Please review があるとき | 項目を最大 3 つ。多いときは `(+N more)` を足す |
 | `decision` | replan | replanner の判定(`answered`、`human`、`goal-conflict`) |
 | `question` / `answer` / `goal_change` | replan | 人への質問、replanner の答え、Goal の変更案 |
 | `pr` | PR があるとき | PR の URL |
 
-長さには上限があります。1 項目 120 文字、`reason`・`report`・`question`・`answer`・`goal_change` は 240 文字で切り、
+長さには上限があります。1 項目 120 文字、`reason`・`report`・`check`・`question`・`answer`・`goal_change` は 240 文字で切り、
 1 件の要点は 1000 文字に収まります。
 
 `task events` に `--digest` を付けると(`--next`、`--follow`、引数なしのどれでも)、イベントの行の下に要点を

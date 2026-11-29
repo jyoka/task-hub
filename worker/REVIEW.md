@@ -99,6 +99,11 @@ For a research task (the diff says there are no file changes), the report is the
 that it answers every question in the Goal, that its claims point to evidence (files and lines, commands
 and their output, links), and that it says what it could not find out.
 
+When you have the agent's report, check its `### How to check it yourself` (worker/PROMPT.md): steps a
+non-engineer can follow without reading code, each with the result to expect, or one line on why no such check
+is possible and what stands in for it. A missing section, or a step that cannot be followed as written or whose
+result the change does not give, is a **minor** finding (`Known issues`), never a blocking one.
+
 Report only findings you can back with a location and a concrete scenario ("input X gives Y, expected
 Z"). Leave out style preferences that neither the Goal nor the repository's rules ask for. A finding
 you cannot make concrete is not a finding.
