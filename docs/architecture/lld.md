@@ -28,7 +28,7 @@
 ```mermaid
 flowchart TB
     commands["commands<br/>cmd_home、cmd_list、cmd_start、cmd_new、cmd_done、cmd_merge、cmd_share、cmd_watch、<br/>cmd_show、cmd_log、cmd_open、cmd_events、cmd_stats、cmd_update、cmd_feedback"]
-    mergeq["merge queue<br/>merge_config、read_queue、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged"]
+    mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、revert_merge、push_revert、base_green"]
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
     readiness["readiness<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
@@ -643,6 +643,37 @@ wait for merge、Blocked のカードだけ)です。
   例外の文(競合の修正の `git add`、`git commit` のフックの失敗など)も `git_said` を通します。`run` は
   `text=True` を使わずに自分で読みます(`text=True` の universal newlines は `\r` を改行に変え、描き直しが別の行になるため)
 
+#### revert(`[merge] revert = on`、既定)
+
+```mermaid
+stateDiagram-v2
+    [*] --> watch: merge_ci が gh pr merge(watch_merge。sha は gh pr view --json mergeCommit)
+    watch --> watch: 実行が動いている、または直前のコミットの同じワークフローが動いている(ci_minutes まで)
+    watch --> [*]: 通った、実行がない、時間切れ、落ちたワークフローがすべて直前のコミットでも落ちていた
+    watch --> paused: このマージで新しく落ちた(revert_merge)
+    paused --> [*]: resume = green で base が緑、または task merge --resume
+```
+
+- `merge_queue` は `MERGE_WORK_LOCK` を取ったあと、キューの先頭を進める前に `revert_watch` を呼びます。そのため、同じ確認で
+  マージしたコミットは次の確認から見ます。止めたリポジトリ(`paused`)の先頭は進めず、1 行出すだけです
+- `ci_verdict` は 1 つのコミットの実行(`gh run list --commit`、新しい順)をワークフローごとに一番新しいものだけにして、
+  `CI_FAILED`(`failure`、`timed_out`、`startup_failure`)が 1 つでもあれば `red`、終わっていないものがある(または 1 つもない)と
+  `pending`、すべて `CI_PASSED`(`success`、`neutral`)か `skipped` で `CI_PASSED` が 1 つはあれば `green`、ほか
+  (`cancelled` など)は `unknown` にします。`watch_step` は `unknown` なら戻さずに watch から外します
+- `new_failures` は落ちたワークフローを、マージコミットの 1 つ目の親から `git rev-list --first-parent --max-count=10`
+  (`CI_LOOKBACK`)でたどったコミットの実行と、近い順に比べます。そのワークフローが動いていない、`cancelled`、`skipped`
+  のコミットは飛ばし、最初に `CI_PASSED` なら新しく落ちた、`CI_FAILED` なら外し、動いているなら待ちます(`ci_minutes` を
+  過ぎたら新しく落ちたと数える)。どのコミットでも分からなければ新しく落ちたと数えます。`gh run list --commit` は
+  要るところまでしか呼びません
+- `revert_merge` はまず `gh pr list --head task-hub/revert-<sha の 12 文字>` で PR を探し、なければ(ブランチもまだ
+  なければ `push_revert` で、`DATA/worktrees/revert-<sha>` の一時的な worktree に `origin/<base>` を detach で出し、
+  `git revert -m 1 --no-edit <sha>`、`HEAD:refs/heads/<ブランチ>` に push。worktree はいつも消す)`gh pr create` します。
+  そのあと Issue にコメントし、`paused` に足して watch から外すのを 1 回の `change_merge_state` で行い、最後に `reverted` を
+  書きます。途中の失敗は `github_errors` に出し、次の確認で同じ watch をやり直します(PR はブランチから見つかるので増えない)
+- `git revert` が競合したら `revert --abort` し、PR なしで同じようにコメント、`paused`、`reverted`(理由付き)にします
+- `base_green` は `gh run list --branch <base>` の一番新しい実行のコミット(戻したマージのコミットではないもの)の
+  `ci_verdict` が `green` ならそのコミットを返します。`resume = green` のとき、止めたリポジトリごとに同期ごとに 1 回呼びます
+- `notify` は `reverted` を `[notify] events` に関係なく出し(`ALWAYS_NOTIFY`)、ntfy の優先度は 5 にします
 ### 4.9 オートパイロット(`autopilot_merge`、`autopilot_ready`、`[autopilot] repos` があるときだけ)
 
 `sync` の最初に `autopilot_config` が `repos`(小文字の owner/name の集合)を返します。書き間違い、`[merge] queue` が
@@ -725,7 +756,7 @@ sequenceDiagram
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
-| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_queue` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun}]}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`。`result` は `ci-rerun-result` を出したあとの `passed` か `failed again`) |
+| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun}], watch: [{id, title, repo, pr, base, sha, since}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`。`result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `share/run/<id>.sh` | `launch`(herdr のときだけ。0600) | ペインの `sh`(読んだら自分を消す) | シェルスクリプト |
@@ -780,9 +811,10 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 利用の上限で止まった `limit`(`agent`、`stage`、`until`、`reason` にエージェントの言った 1 行。カードの Blocked が通知されるので、
 既定の `[notify] events` には入れない)、
 マージキューの `queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、`ci-rerun-result`(この 2 つは既定の `[notify] events` には入れない)、
-`merged`、`conflict`、オートパイロットの `autopilot`
+`merged`、`conflict`、`reverted`、オートパイロットの `autopilot`
 (`action` は `ready` か `merge`)、マージしたあとの GitHub のブランチの `branch`(`action` は `deleted`、`kept`、`failed`。
-既定の `[notify] events` には入れない)のどれかです。`conflict` と
+既定の `[notify] events` には入れない)のどれかです。
+`reverted` の `pr` は revert の PR(作れなかったときはなし)、`reason` に元の PR と落ちた実行のリンクが入ります。`conflict` と
 `[merge] prefix` の `conflict-fix` には、1 回だけにする判定に使う `sha`(PR の先頭のコミット)が入ります。
 `ci-rerun` の `sha` は走らせ直したコミット、`tests` は落ちたジョブのログが名指しした落ちたテストの名前の列です(読めなければ書かない)。
 `ci-rerun-result` は同じ `sha` と、`result`(`passed` か `failed again`)を持ちます。`task stats` の `flaky_tests` は、
@@ -871,6 +903,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 | Issue の作成、コメント、閉じる、PR の作成と更新 | `gh issue`、`gh pr`(gh の中で GraphQL) | gh 任せ(測っていない) | 登録、実行の終わり。research のカード(`task new --research`、`[triggers] drift_report`)は作る前に `gh label create --force` も |
 | `git fetch`、`push` | git | - | 開始、終わり |
 | マージキュー: `gh pr view --json ...mergeable,mergeStateStatus`、`gh pr checks --json name,bucket,link`(`[merge] checks = required` なら `--required`)、`gh pr merge --merge --match-head-commit`、`gh run rerun <run id> --failed --repo <repo>`(落ちたチェックの run。コミットごとに 1 回)、`gh api repos/<repo>/actions/jobs/<job id>/logs`(落ちたジョブのログ。走らせ直すときだけ)、`git fetch`、`merge`、`push` | gh(GraphQL、`run rerun` とジョブのログは REST)、git | キューのあるリポジトリごとに 1 分に GraphQL 2 前後(キューが空なら 0)。マージ 1 回につき 1。走らせ直しは落ちた run ごとに REST 1、落ちたジョブごとに REST 1 | `[merge] queue = on` の同期ごと。`conflict` の判定はマージの確認の REST の結果を使うので増えない |
+| revert: マージのあとの `gh pr view --json mergeCommit`、`gh run list --commit <sha>`(落ちたら直前のコミットにも 1 回)、`gh run list --branch <base>`(止めたリポジトリ)、作るときだけ `gh pr list --head`、`git fetch`、`revert`、`push`(新しいブランチ)、`gh pr create`、`gh issue comment` | gh(REST)、git | マージごとに 1 + 見ている間 1 分に 1。止めたリポジトリごとに 1 分に 1 | `[merge] revert = on`(既定)のとき、マージのあと `ci_minutes` まで。`resume = ack` なら止めたリポジトリは読まない |
 | チームの `PROJECT_QUERY`、`gh issue create`、`gh issue comment`(task-hub のコメントの数)、`gh project item-add`、`item-edit`(Status と既定の欄の数)、個人の Issue へのコメント、開いている PR があれば `gh pr view` と `gh pr edit` | GraphQL、gh | 1 回あたり GraphQL 1 + 内容を作る要求が数回 | `task share` だけ。watch と実行の呼び出しは増えない |
 | つないだタスクの写し(4.6): `TEAM_CARD_QUERY`、列が変わるときだけ `item-edit`、`gh issue edit`、`gh issue comment`、`gh issue close` | GraphQL、gh | Status の変化 1 回につき GraphQL 1 + mutation 0〜1。開始ごとに `issue edit` 1、task-hub のコメントごとに 1、閉じるとき 1 | つないだタスクの Status が変わるとき、開始、コメント、閉じるときだけ。つなぎ先は読み直さない。つないでいないタスクと、動かないタスクの毎分の同期では呼ばない |
 | `task list`(Kiro の拡張) | 子プロセス。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
@@ -998,6 +1031,7 @@ v2 のセッションのファイルに残ることを 2.28.0 で確かめた)�
 | トリガーの GitHub の失敗 | `trigger_errors` に出し、ほかのリポジトリとトリガーは続ける。次は 5 分後 |
 | Project の id が古い | 書き込みが失敗したら `forget_board` で捨て、次は読み直す |
 | マージキューの段の失敗(GitHub、git) | `github_errors` に出し、キューの同じ段を次の確認でやり直す。解けない競合、落ちたチェック、時間切れ、マージできない `mergeStateStatus`、失敗した push はカードを Blocked(`merge queue: ...`)にしてキューから外す。push が失敗したマージコミットは worktree に残し、`reset --hard` で捨てない。入れ直すと、push するかを `origin/<head>` と比べて決めるので、残したコミットが push される |
+| revert の失敗(GitHub、git) | `github_errors` に出し、同じ watch を次の確認でやり直す。PR はブランチから探してから作るので 2 つにならない。`git revert` の競合は PR を作らず、理由を付けて知らせ、キューを止める |
 | `task _fix` の失敗 | マージを取り消して何も push しない。カードを Blocked にしてコメント。それも書けなければカードは元の列のまま、キューの次の確認が同じ base でまた競合を見つけて Blocked にする |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |
 | つないだタスクの写しの失敗(4.6) | 無視して stderr に `warning:` を 1 行(実行の中ならログに)。個人のカード、コメント、PR、実行は写しがないときと同じに進む。次の変化のときにまた写す(`move` は今の列を読むので、取りこぼした Status も次で合う) |
@@ -1059,13 +1093,16 @@ v2 のセッションのファイルに残ることを 2.28.0 で確かめた)�
 24. マージキューは、落ちたチェックを走らせ直すときだけ、落ちたジョブごとに 1 回ログを読み、落ちたテストの名前を `ci-rerun` に
     残す。チェックが通った PR ではログを読まない。名前を読めなくても、走らせ直しの回数(コミットごとに 1 回)と Blocked に
     する条件は変わらない。`task stats` は、その名前を回数の多い順に出す
+25. キューのマージで base の CI が新しく落ちたら、revert の PR は 1 つだけで、`reverted` の通知も 1 回。直前のコミットでも
+    落ちていたワークフローだけなら戻さない。base には push しない。止めたキューは、緑に戻るか `task merge --resume` まで進まない
 
 ## 10. テストの仕組み
 
 - `tests/test_task.py`: `bin/task` を別プロセスで動かすブラックボックスのテスト。GitHub は 1 つの JSON ファイルを
   持つ偽物の `gh`、作業先は手元の bare リポジトリ、エージェントはゴールの `MODE:` で動きを変える偽物の CLI です。
   偽物の `gh` の `pr merge` は bare リポジトリに本当のマージコミットを作り、`mergeStateStatus` と REST の `mergeable_state` も
-  bare リポジトリのブランチから計算します(マージキューのテスト)。偽物のエージェントは競合の解消を Goal の `FIX=` で変えます。`MODE:slowtree` は子のプロセスを 1 つ持って待ち続け
+  bare リポジトリのブランチから計算します(マージキューのテスト)。`pr merge` はマージコミットを覚え、`pr view --json mergeCommit` で
+  返します。`run list` は `db["runs"]` を `--branch` と `--commit` で絞ります(revert のテスト)。偽物のエージェントは競合の解消を Goal の `FIX=` で変えます。`MODE:slowtree` は子のプロセスを 1 つ持って待ち続け
   (グループごと止まるかのテスト)、偽物の reviewer の `REVIEW=edithang` は 1 回目だけ書き換えてから待ち続け(約束 2、18 のテスト)、`GOAL=hang` は
   goldfish の Goal Auditor として 1 回目だけ待ち続けます(約束 20 のテスト)。
   `MODE:hang` は黙って `sleep` を待ち、`MODE:busy` は黙って CPU を使う子を待ち、`MODE:silent` は自分が黙って止まり、
