@@ -3,7 +3,9 @@
 //!
 //! Nothing here knows about GPUI: it is plain Rust that runs on a background thread (see `Board::reload`).
 
+use crate::markdown::{self, Block};
 use serde_json::Value;
+use std::sync::Arc;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
@@ -23,7 +25,8 @@ pub struct Task {
     pub agent: String,
     pub base: String,
     pub url: String,
-    pub body: String,
+    /// The body parsed as markdown, here on the background thread. Arc: cloned into the UI without copying.
+    pub doc: Arc<Vec<Block>>,
     pub pr: String,
     pub log: String,
     pub worktree: String,
@@ -173,7 +176,7 @@ fn tasks(items: &[Value], issues: &str) -> Vec<Task> {
             agent: field("agent"),
             base: field("base"),
             url: text(content, "url"),
-            body: text(content, "body"),
+            doc: Arc::new(markdown::parse(content["body"].as_str().unwrap_or(""))),
             pr: text(&run, "pr"),
             log: text(&run, "log"),
             worktree: text(&run, "worktree").replace(&home(), "~"),

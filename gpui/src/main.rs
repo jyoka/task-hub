@@ -10,14 +10,16 @@
 //!   7. flexbox styling        - Tailwind-like methods, laid out by Taffy; the narrow layout is one `.when(narrow, ..)`
 
 mod data;
+mod markdown;
 
 use data::{Snapshot, NEEDS_USER, STATUSES};
 use gpui::{
     actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, FocusHandle,
-    KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle, Window,
+    KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle, ScrollHandle, Window,
     WindowBounds, WindowOptions, size,
 };
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------- 1. actions: what the user can do, independent of which key does it ----------
@@ -85,6 +87,8 @@ enum Mode {
     Board,
     /// One task's Issue or log over the whole window. `lines` is shared, not copied, on each render.
     Reader { title: SharedString, lines: Rc<Vec<SharedString>>, top: usize },
+    /// One task's Issue, rendered as markdown. Variable-height blocks, so a plain scrolling div, not a uniform_list.
+    Doc { title: SharedString, url: String, doc: Arc<Vec<markdown::Block>> },
 }
 
 struct Board {
@@ -94,6 +98,7 @@ struct Board {
     focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     reader_scroll: UniformListScrollHandle,
+    doc_scroll: ScrollHandle,
     reloads: u64,
     /// Held so it lives as long as the Board: dropping a gpui Task cancels it.
     _watcher: Task<()>,
@@ -108,6 +113,7 @@ impl Board {
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             reader_scroll: UniformListScrollHandle::new(),
+            doc_scroll: ScrollHandle::new(),
             reloads: 1,
             _watcher: Self::watch(cx),
         }
@@ -171,6 +177,14 @@ impl Board {
                 *top = (*top as isize + delta).clamp(0, lines.len().saturating_sub(1) as isize) as usize;
                 self.reader_scroll.scroll_to_item_strict(*top, ScrollStrategy::Top);
             }
+            Mode::Doc { .. } => {
+                // pixels, not lines: one step is 40px, a page (30 steps) is capped to about one screen
+                let step = if delta.abs() >= 30 { delta.signum() as f32 * 600. } else { delta as f32 * 40. };
+                let max = self.doc_scroll.max_offset().height;
+                let mut at = self.doc_scroll.offset();
+                at.y = (at.y - px(step.clamp(-1e7, 1e7))).clamp(-max, px(0.)); // GPUI scroll offsets go negative
+                self.doc_scroll.set_offset(at);
+            }
         }
         cx.notify();
     }
@@ -190,10 +204,10 @@ impl Board {
     }
 
     fn open_issue(&mut self, _: &OpenIssue, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.task().cloned() else { return };
-        let mut lines = vec![t.title.clone(), t.url.clone(), String::new()];
-        lines.extend(t.body.lines().map(String::from));
-        self.open_reader(format!("#{} Issue", t.id), lines, cx);
+        let Some(t) = self.task() else { return };
+        self.mode = Mode::Doc { title: format!("#{} {}", t.id, t.title).into(), url: t.url.clone(), doc: t.doc.clone() };
+        self.doc_scroll = ScrollHandle::new();
+        cx.notify();
     }
 
     fn open_log(&mut self, _: &OpenLog, _: &mut Window, cx: &mut Context<Self>) {
@@ -292,8 +306,8 @@ impl Board {
             .child(field("started", &t.started))
             .child(field("waits for", &t.waits_for))
             .child(div().h(px(1.)).bg(rgb(LINE)))
-            // the Goal: plain text, wrapped by GPUI's text layout (Japanese included, no unicode-width by hand)
-            .children(t.body.split("\n\n").take(40).map(|p| div().text_sm().child(p.trim().to_string())))
+            // the Goal, as markdown: parsed on the background thread (data::load), only turned into elements here
+            .child(div().flex().flex_col().gap_2().children(markdown::render(&t.doc, "details")))
     }
 
     fn events(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -314,6 +328,19 @@ impl Board {
 
     fn footer(&self, hint: &'static str) -> impl IntoElement {
         div().px_4().py_1().text_xs().text_color(rgb(MUTED)).bg(rgb(PANEL)).border_t_1().border_color(rgb(LINE)).child(hint)
+    }
+
+    fn doc(&self, title: &SharedString, url: &str, doc: &Arc<Vec<markdown::Block>>) -> impl IntoElement {
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(div().px_4().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(LINE)).flex().gap_3()
+                .child(div().text_color(rgb(ACCENT)).child(title.clone()))
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(rgb(MUTED)).child(url.to_string())))
+            .child(div().id("doc").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.doc_scroll)
+                // a reading column: long lines are hard to read, so at most ~760px wide, centered
+                .child(div().w_full().flex().justify_center().py_6()
+                    .child(div().w_full().max_w(px(760.)).px_6().flex().flex_col().gap_3().text_base()
+                        .children(markdown::render(doc, "doc")))))
     }
 
     fn reader(&self, title: &SharedString, lines: &Rc<Vec<SharedString>>, top: usize) -> impl IntoElement {
@@ -350,7 +377,16 @@ impl Render for Board {
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::reload))
             .on_action(cx.listener(Self::quit))
-            .size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT)).text_sm();
+            .size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT)).text_sm()
+            // gpui's Linux UI font is IBM Plex Sans; without it, the fallback has no bold face and **bold** renders
+            // regular. Noto Sans has Bold (and Noto Sans CJK covers Japanese). macOS keeps its system font.
+            .when(cfg!(target_os = "linux"), |d| d.font_family("Noto Sans"));
+
+        if let Mode::Doc { title, url, doc } = &self.mode {
+            return root
+                .child(self.doc(title, url, doc))
+                .child(self.footer("j/k scroll · space/pgup page · g/G top/bottom · b browser · esc back · q quit"));
+        }
 
         if let Mode::Reader { title, lines, top } = &self.mode {
             return root

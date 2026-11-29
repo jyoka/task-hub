@@ -14,7 +14,7 @@ and redraws within a second when task-hub changes the local files.
 | Key | Does |
 |---|---|
 | j k, ↑ ↓ | Move between cards (lines, in the reader) |
-| Enter | Read the Issue |
+| Enter | Read the Issue as a document (markdown, in a reading column); j k and space scroll it |
 | l | Read the run's log (a virtualized list: a log of any length scrolls the same) |
 | b | Open the PR (or the Issue) in the browser |
 | space, PgUp, PgDn, g, G | Page, top, bottom |
@@ -37,6 +37,7 @@ The mouse works too: click a card. Under 1000 px wide, the details go under the 
 | Virtualized lists | `uniform_list` for cards, events, reader | Slices the visible range by hand |
 | Layout | Flexbox via methods (`.flex().flex_col().w(relative(0.5))`) | `Layout::split` |
 | Text | GPUI shapes and wraps (Japanese too) | `unicode-width` and wrapping by hand |
+| Markdown | `src/markdown.rs`: parsed on the background thread, each paragraph one `StyledText` with highlight ranges | Shown as raw text |
 
 ## Things learned building it
 
@@ -46,4 +47,10 @@ The mouse works too: click a card. Under 1000 px wide, the details go under the 
 - **gpui 0.2.2 does not build on current libc.** Its HTTP client pulls in `xattr` 0.2.3, which uses `libc::ENOATTR`,
   which newer libc dropped on Linux. `vendor/xattr-0.2.3` is a copy with the one-line fix, wired in with
   `[patch.crates-io]`. Drop it when gpui moves on.
+- **GPUI has no markdown element.** Zed's is not published, so `src/markdown.rs` parses with pulldown-cmark and draws
+  headings, lists, task lists, quotes, code blocks, tables and links itself, about 400 lines with tests
+  (`cargo test`). Links are clickable (`InteractiveText`). Inline code is tinted, not monospace: a highlight range
+  cannot change the font.
+- **Bold needs a font with a bold face.** On Linux gpui asks for IBM Plex Sans; if it is not installed, the fallback
+  had no bold, so `**bold**` rendered regular. The app sets Noto Sans on Linux.
 - `TASK_GPUI_TICK_MS` changes how often the watcher looks at the files (default 1000).
