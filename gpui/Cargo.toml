@@ -1,0 +1,18 @@
+[package]
+name = "task-gpui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.2.2"
+serde_json = "1.0.154"
+
+# gpui 0.2.2 -> gpui_http_client -> zed-async-tar -> xattr 0.2.3 uses libc::ENOATTR, which current libc no longer
+# has on Linux. A local copy with the one-line fix (ENOATTR is ENODATA on Linux). Drop it when gpui moves on.
+[patch.crates-io]
+xattr = { path = "vendor/xattr-0.2.3" }
+
+# Dependencies (gpui above all) optimized even in debug builds: an unoptimized gpui takes ~1s per frame.
+# Our own crate stays unoptimized, so rebuilding it is still quick.
+[profile.dev.package."*"]
+opt-level = 2
