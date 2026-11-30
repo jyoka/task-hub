@@ -282,6 +282,7 @@ pub fn saved_comments(issues: &str, number: u64) -> Option<Comments> {
 fn graphql(query: &str, vars: &[(&str, &str, bool)]) -> Result<Value, String> {
     let gh = env::var("TASK_GH").unwrap_or_else(|_| "gh".into());
     let mut cmd = Command::new(gh);
+    cmd.env("PATH", crate::data::child_path()); // where gh is when the app has no shell PATH (Homebrew, ~/.local/bin)
     cmd.args(["api", "graphql", "-f", &format!("query={query}")]);
     for (k, v, number) in vars {
         cmd.args([if *number { "-F" } else { "-f" }, &format!("{k}={v}")]);

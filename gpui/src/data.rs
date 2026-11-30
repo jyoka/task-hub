@@ -6,6 +6,7 @@
 use crate::markdown::{self, Block};
 use serde_json::Value;
 use std::sync::Arc;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
@@ -62,8 +63,42 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+/// The home folder, where task-hub keeps its files (`~/.local/state/task-hub`, `~/.config/task-hub`): the one
+/// bin/task's `Path.home()` gives. On Windows that is USERPROFILE (Git Bash sets a HOME of its own, and Windows
+/// itself sets none); elsewhere HOME.
 pub fn home() -> String {
-    env::var("HOME").unwrap_or_default()
+    home_from(env::var("HOME").ok(), env::var("USERPROFILE").ok(), cfg!(windows))
+}
+
+pub fn home_from(home: Option<String>, profile: Option<String>, windows: bool) -> String {
+    let set = |v: Option<String>| v.filter(|s| !s.is_empty());
+    let (first, then) = if windows { (profile, home) } else { (home, profile) };
+    set(first).or(set(then)).unwrap_or_default()
+}
+
+/// The PATH the programs this app runs (`task`, and `gh` for the comments) are looked up on and run with: this
+/// process's, then where the installers put them (`~/.local/bin`: `task`, and on Windows `task.cmd` and `gh.exe`)
+/// and, on a Mac, Homebrew's. An app started from the Dock, Login Items or a desktop launcher gets no login shell's
+/// PATH, so without these `task` and `gh` would not be found there.
+pub fn child_path() -> OsString {
+    child_path_from(env::var_os("PATH"), &home(), cfg!(target_os = "macos"))
+}
+
+pub fn child_path_from(path: Option<OsString>, home: &str, macos: bool) -> OsString {
+    let mut dirs: Vec<PathBuf> = path.as_deref().map(|p| env::split_paths(p).collect()).unwrap_or_default();
+    let mut extra = Vec::new();
+    if !home.is_empty() {
+        extra.push(PathBuf::from(home).join(".local").join("bin"));
+    }
+    if macos {
+        extra.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    }
+    for d in extra {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    env::join_paths(dirs).unwrap_or_else(|_| path.unwrap_or_default())
 }
 
 pub fn state(name: &str) -> PathBuf {
@@ -268,4 +303,37 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn home_is_userprofile_on_windows_and_home_elsewhere() {
+        // Windows: USERPROFILE, as bin/task's Path.home(), even when Git Bash set a HOME of its own
+        assert_eq!(home_from(s("/c/Users/ana"), s(r"C:\Users\ana"), true), r"C:\Users\ana");
+        assert_eq!(home_from(None, s(r"C:\Users\ana"), true), r"C:\Users\ana");
+        assert_eq!(home_from(s("/home/ana"), s(""), true), "/home/ana");
+        // Mac and Linux: HOME
+        assert_eq!(home_from(s("/Users/ana"), s("/elsewhere"), false), "/Users/ana");
+        assert_eq!(home_from(s(""), None, false), "");
+    }
+
+    #[test]
+    fn child_path_adds_the_installers_folder_and_on_a_mac_homebrews_once() {
+        let split = |p: OsString| env::split_paths(&p).map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // launchd's PATH for an app from the Dock or Login Items
+        let dock = Some(OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"));
+        assert_eq!(split(child_path_from(dock, "/Users/ana", true)),
+                   ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/Users/ana/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]);
+        // already there: not twice, and the order the person chose is kept
+        let shell = Some(OsString::from("/home/ana/.local/bin:/usr/bin"));
+        assert_eq!(split(child_path_from(shell, "/home/ana", false)), ["/home/ana/.local/bin", "/usr/bin"]);
+        assert_eq!(child_path_from(None, "", false), OsString::new());
+    }
 }
