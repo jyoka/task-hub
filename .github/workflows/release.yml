@@ -1,7 +1,8 @@
 # The board extension's install file on each release (docs/release.md, step 3): when a release is published, build
 # kiro/board-extension at the release's tag and attach task-hub-board-<VERSION>.vsix to it. `task update` and the
 # installers download it from there (docs/kiro-ide.md, section 10), so nobody needs Node to install the extension.
-# Run by hand with a tag to attach it to a release made before this workflow, or again when this one failed.
+# Run by hand with a tag to attach it to an earlier release, or again when this one failed. With "dry run", it only
+# builds and checks the VSIX and keeps it as this run's artifact (any tag or branch, main too): no release changes.
 name: release
 on:
   release:
@@ -9,8 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "The release's tag, e.g. v0.16.0"
+        description: "The release's tag, e.g. v0.16.0 (with dry run, a branch such as main works too)"
         required: true
+      dry_run:
+        description: "Dry run: build and check the VSIX and keep it as this run's artifact; attach nothing"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -21,11 +26,22 @@ jobs:
       contents: write  # gh release upload
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
     steps:
+      - name: Only a release tag is attached to
+        if: env.DRY_RUN != 'true'
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not a release tag (vX.Y.Z); use dry run for a branch"; exit 1; }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ env.TAG }}
+          fetch-depth: 0  # this workflow's own commit too, for its package.mjs below
           persist-credentials: false
+      # The extension's code is the tag's; how it is packaged is this workflow's (its commit: the tag itself on a
+      # release, main when run by hand). So an earlier tag, whose package.mjs did not take bin/task's VERSION yet, is
+      # packaged as its own version too.
+      - name: Package with this workflow's package.mjs
+        run: git show "$GITHUB_SHA:kiro/board-extension/scripts/package.mjs" > kiro/board-extension/scripts/package.mjs
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "24"
@@ -33,11 +49,23 @@ jobs:
         working-directory: kiro/board-extension
         run: |
           npm run package
-          want="task-hub-board-${TAG#v}.vsix"  # the tag and bin/task's VERSION are the same (docs/release.md)
-          test -f "$want" || { echo "no $want: bin/task's VERSION does not match $TAG"; ls task-hub-board-*.vsix; exit 1; }
-          unzip -l "$want"
-          echo "VSIX=kiro/board-extension/$want" >> "$GITHUB_ENV"
+          built=(task-hub-board-*.vsix)
+          [ "${#built[@]}" = 1 ] && [ -f "${built[0]}" ] || { echo "expected one VSIX, found: ${built[*]}"; exit 1; }
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then  # a branch (dry run) has no version to match
+            want="task-hub-board-${TAG#v}.vsix"  # the tag and bin/task's VERSION are the same (docs/release.md)
+            [ "${built[0]}" = "$want" ] || { echo "no $want: bin/task's VERSION does not match $TAG (built ${built[0]})"; exit 1; }
+          fi
+          unzip -l "${built[0]}"
+          echo "VSIX=kiro/board-extension/${built[0]}" >> "$GITHUB_ENV"
+      - name: Keep it as this run's artifact (dry run)
+        if: env.DRY_RUN == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: vsix
+          path: ${{ env.VSIX }}
+          if-no-files-found: error
       - name: Attach it to the release
+        if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$VSIX" --clobber -R "$GITHUB_REPOSITORY"

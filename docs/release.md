@@ -63,7 +63,10 @@ task-hub の変更は、1 コミットごとではなく 1 リリースごとに
    リリースを出すと、GitHub Actions の `release`(`.github/workflows/release.yml`)が、そのタグの
    `kiro/board-extension` から `task-hub-board-<VERSION>.vsix` を作ってリリースに付けます(1〜2 分)。`task update` と
    インストーラは、これを Kiro と VS Code に入れ直します([kiro-ide.md の 10 章](kiro-ide.md#更新))。
-   失敗したら、Actions → release → Run workflow でタグを入れて走らせ直します。
+   失敗したら、Actions → release → Run workflow でタグを入れて走らせ直します。手で走らせるときも、拡張のコードは
+   そのタグのもので、作り方(`scripts/package.mjs`)は main のものを使うので、前のタグにも同じ名前で付けられます。
+   「dry run」に印を付けると、作って確かめた `.vsix` をその実行の artifact に残すだけで、リリースは変えません
+   (タグのほか、`main` のようなブランチでも試せます)。
 4. **確かめます。**
 
    ```
