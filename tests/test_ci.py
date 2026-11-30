@@ -182,25 +182,48 @@ class ReleaseWorkflowTest(unittest.TestCase):
     """.github/workflows/release.yml: the VSIX `task update` and the installers download (docs/kiro-ide.md 10)."""
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
 
-    def test_it_runs_on_a_published_release_or_by_hand_with_a_tag(self):
+    def steps(self):
+        return ("\n" + self.text.split("\n    steps:\n", 1)[1]).split("\n      - ")[1:]
+
+    def test_it_runs_on_a_published_release_or_by_hand_with_a_tag_and_a_dry_run(self):
         on = self.text.split("\njobs:\n", 1)[0]
         self.assertRegex(on, r"\n  release:\n    types: \[published\]\n")
         self.assertIn("  workflow_dispatch:", on)
+        self.assertRegex(on, r"dry_run:\n(.*\n)*?        type: boolean\n        default: false\n")
         self.assertIn("TAG: ${{ github.event.release.tag_name || inputs.tag }}", self.text)
-        self.assertIn("ref: refs/tags/${{ env.TAG }}", self.text)  # built from the release's own commit
+        self.assertIn("ref: ${{ env.TAG }}", self.text)  # built from the release's own commit
 
-    def test_it_attaches_task_hub_board_of_the_tags_version(self):
+    def test_it_packages_the_tags_code_with_its_own_package_mjs(self):
+        # an earlier tag's package.mjs did not version the VSIX after bin/task yet: this workflow's commit packages it
+        [step] = [s for s in self.steps() if "package.mjs" in s and "git show" in s]
+        self.assertIn('git show "$GITHUB_SHA:kiro/board-extension/scripts/package.mjs" > '
+                      "kiro/board-extension/scripts/package.mjs", step)
+        self.assertIn("fetch-depth: 0", self.text)
+        order = [i for i, s in enumerate(self.steps()) if "git show" in s or "npm run package" in s]
+        self.assertEqual(len(order), 2)  # before the build
+
+    def test_a_release_tag_gets_task_hub_board_of_its_version(self):
         self.assertIn('want="task-hub-board-${TAG#v}.vsix"', self.text)  # what kiro_extension() downloads
-        self.assertIn('gh release upload "$TAG" "$VSIX" --clobber', self.text)
+        [attach] = [s for s in self.steps() if "gh release upload" in s]
+        self.assertIn("if: env.DRY_RUN != 'true'", attach)
+        self.assertIn('gh release upload "$TAG" "$VSIX" --clobber', attach)
+        [guard] = [s for s in self.steps() if s.startswith("name: Only a release tag")]
+        self.assertIn("if: env.DRY_RUN != 'true'", guard)
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+$", guard)
         self.assertRegex(self.text, r"permissions:\n  contents: read\n")  # write only for the job that uploads
+
+    def test_a_dry_run_keeps_the_vsix_as_an_artifact_and_attaches_nothing(self):
+        [keep] = [s for s in self.steps() if "upload-artifact" in s]
+        self.assertIn("if: env.DRY_RUN == 'true'", keep)
+        self.assertIn("path: ${{ env.VSIX }}", keep)
+        self.assertIn("DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}", self.text)  # a release: never dry
 
     def test_its_actions_are_pinned_to_a_commit(self):
         uses = re.findall(r"uses: (\S+)", self.text)
-        self.assertTrue(uses)
+        self.assertEqual(len(uses), 3)
         for u in uses:
             with self.subTest(u):
                 self.assertRegex(u, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-
 
 if __name__ == "__main__":
     unittest.main()
