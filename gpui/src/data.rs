@@ -1,0 +1,271 @@
+//! Reading task-hub's local files: the same ones task-rs reads (config.ini, board-cache.json, runs/, events.jsonl).
+//! A slimmed copy of rust/src/main.rs, kept separate so the task-rs experiment stays untouched. Read only.
+//!
+//! Nothing here knows about GPUI: it is plain Rust that runs on a background thread (see `Board::reload`).
+
+use crate::markdown::{self, Block};
+use serde_json::Value;
+use std::sync::Arc;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
+
+pub const STATUSES: [&str; 7] = ["Backlog", "Ready", "In progress", "In review", "wait for merge", "Blocked", "Done"];
+pub const NEEDS_USER: [&str; 3] = ["Backlog", "In review", "Blocked"];
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub id: String,
+    pub num: u64,
+    /// The [board] issues repo: the Issue is `issues#num` (where the decision view reads its comments).
+    pub issues: String,
+    pub title: String,
+    pub status: String,
+    pub stage: String,
+    pub running: bool,
+    pub repo: String,
+    pub agent: String,
+    pub base: String,
+    pub url: String,
+    /// The body parsed as markdown, here on the background thread. Arc: cloned into the UI without copying.
+    pub doc: Arc<Vec<Block>>,
+    pub pr: String,
+    pub log: String,
+    pub worktree: String,
+    pub started: String,
+    pub updated: String,
+    pub waits_for: String,
+}
+
+impl Task {
+    pub fn shown_status(&self) -> String {
+        if self.running && !self.stage.is_empty() { format!("{} › {}", self.status, self.stage) } else { self.status.clone() }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub time: String,
+    pub id: String,
+    pub event: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Everything one screen needs, read in one go. Cheap to clone into the UI thread.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub tasks: Vec<Task>,
+    pub events: Vec<Event>,
+    pub fetched_at: f64,
+    pub changed_since: bool,
+    pub error: Option<String>,
+}
+
+pub fn home() -> String {
+    env::var("HOME").unwrap_or_default()
+}
+
+pub fn state(name: &str) -> PathBuf {
+    PathBuf::from(home()).join(".local/state/task-hub").join(name)
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn ago(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+/// A cheap fingerprint of the files a Snapshot depends on: their modification times. The watcher compares it every
+/// second and reloads only when it changes.
+pub fn signature() -> Vec<u128> {
+    let mut paths = vec![state("board-cache.json"), state("board-cache.stale"), state("events.jsonl")];
+    if let Ok(dir) = fs::read_dir(state("runs")) {
+        let mut runs: Vec<PathBuf> = dir.flatten().map(|e| e.path())
+            .filter(|p| p.extension().map_or(false, |x| x == "json")).collect();
+        runs.sort();
+        paths.extend(runs);
+    }
+    paths.iter().map(|p| fs::metadata(p).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())).collect()
+}
+
+fn read_json(path: &PathBuf) -> Value {
+    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or(Value::Null)
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn shown(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn canonical(status: &str) -> String {
+    STATUSES.iter().find(|s| s.eq_ignore_ascii_case(status)).map(|s| s.to_string())
+        .unwrap_or_else(|| if status.is_empty() { "Backlog".into() } else { status.into() })
+}
+
+/// The [board] issues repo of config.ini: just enough of an INI reader for that one key.
+fn issues_repo() -> Result<String, String> {
+    let path = PathBuf::from(home()).join(".config/task-hub/config.ini");
+    let text = fs::read_to_string(&path).map_err(|_| format!("no config at {}", path.display()))?;
+    let mut section = String::new();
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+        } else if section == "board" {
+            if let Some((k, v)) = line.split_once(['=', ':']) {
+                if k.trim().eq_ignore_ascii_case("issues") {
+                    let v = v.split(" ;").next().unwrap_or("").split(" #").next().unwrap_or("").trim();
+                    if v.contains('/') {
+                        return Ok(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err("the board is not configured in ~/.config/task-hub/config.ini".into())
+}
+
+/// Linux: is the run's process still task-hub's `_run`? /proc is cheaper than starting `ps` every second.
+fn alive(run: &Value) -> bool {
+    let pid = shown(run.get("pid").unwrap_or(&Value::Null));
+    if pid.is_empty() || pid == "0" {
+        return false;
+    }
+    fs::read(format!("/proc/{pid}/cmdline")).map_or(false, |b| String::from_utf8_lossy(&b).contains("_run"))
+}
+
+fn tasks(items: &[Value], issues: &str) -> Vec<Task> {
+    let mut result: Vec<Task> = vec![];
+    for item in items {
+        let content = &item["content"];
+        let Some(num) = content.get("number").and_then(Value::as_u64) else { continue };
+        if !content["repository"]["nameWithOwner"].as_str().unwrap_or("").eq_ignore_ascii_case(issues) {
+            continue; // a PR, or an Issue from another repo
+        }
+        let field = |k: &str| {
+            let f = &item[k];
+            let name = text(f, "name");
+            (if name.is_empty() { text(f, "text") } else { name }).trim().to_string()
+        };
+        let waits: Vec<String> = content["blockedBy"]["nodes"].as_array().map(|nodes| nodes.iter()
+            .filter(|n| text(n, "state") != "CLOSED")
+            .map(|n| format!("#{}", shown(&n["number"]))).collect()).unwrap_or_default();
+        let id = num.to_string();
+        let run = read_json(&state(&format!("runs/{id}.json")));
+        result.push(Task {
+            num,
+            issues: issues.to_string(),
+            title: text(content, "title"),
+            status: canonical(&field("status")),
+            stage: text(&run, "stage"),
+            running: alive(&run),
+            repo: field("repo"),
+            agent: field("agent"),
+            base: field("base"),
+            url: text(content, "url"),
+            doc: Arc::new(markdown::parse(content["body"].as_str().unwrap_or(""))),
+            pr: text(&run, "pr"),
+            log: text(&run, "log"),
+            worktree: text(&run, "worktree").replace(&home(), "~"),
+            started: text(&run, "started"),
+            updated: text(item, "updatedAt"),
+            waits_for: waits.join(", "),
+            id,
+        });
+    }
+    // what needs you first, then the card changed last, as task-rs's TUI
+    let rank = |t: &Task| if NEEDS_USER.contains(&t.status.as_str()) { 0 } else { 1 };
+    result.sort_by(|a, b| (rank(a), &b.updated, b.num).cmp(&(rank(b), &a.updated, a.num)));
+    result
+}
+
+fn events(limit: usize) -> Vec<Event> {
+    let all = fs::read_to_string(state("events.jsonl")).unwrap_or_default();
+    let lines: Vec<&str> = all.lines().filter(|l| l.starts_with('{')).collect();
+    lines[lines.len().saturating_sub(limit)..].iter().rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|e| {
+            let detail = ["reason", "decision", "pr"].iter()
+                .filter_map(|k| e.get(*k).map(shown).filter(|v| !v.is_empty() && v != "false"))
+                .collect::<Vec<_>>().join(" · ");
+            Event {
+                time: text(&e, "time").replace('T', " ").trim_end_matches('Z').get(5..16).unwrap_or("").to_string(),
+                id: shown(&e["id"]),
+                event: shown(&e["event"]),
+                title: text(&e, "title"),
+                detail,
+            }
+        }).collect()
+}
+
+/// Read everything. Never panics: a problem becomes `error`, and the UI shows it.
+pub fn load() -> Snapshot {
+    let mut snap = Snapshot { events: events(50), ..Default::default() };
+    let issues = match issues_repo() {
+        Ok(i) => i,
+        Err(e) => return Snapshot { error: Some(e), ..snap },
+    };
+    let mut data = read_json(&state("board-cache.json"));
+    let Some(at) = data.get("fetched_at").and_then(Value::as_f64) else {
+        return Snapshot { error: Some("no local board yet: run `task-rs fetch` or `task list`".into()), ..snap };
+    };
+    let stale: f64 = fs::read_to_string(state("board-cache.stale")).ok()
+        .and_then(|s| s.trim().parse().ok()).unwrap_or(0.0);
+    let items = match data["items"].take() {
+        Value::Array(items) => items,
+        _ => vec![],
+    };
+    snap.tasks = tasks(&items, &issues);
+    snap.fetched_at = at;
+    snap.changed_since = at <= stale;
+    snap
+}
+
+/// The lines of a file for the reader. A log can be long; the reader shows it with a virtualized list, so all of it
+/// is fine. Lines are capped in width so one huge line does not cost a huge text layout.
+pub fn file_lines(path: &str) -> Vec<String> {
+    let path = path.replacen('~', &home(), 1);
+    match fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).lines()
+            .map(|l| strip_ansi(l).chars().take(400).collect()).collect(),
+        Err(e) => vec![format!("cannot read {path}: {e}")],
+    }
+}
+
+/// Agent logs carry terminal colors; drop the escape sequences.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&n) = chars.peek() {
+                    chars.next();
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
