@@ -3394,6 +3394,78 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(self.run_state(tid)["tab"], "")  # its own workspace instead
         self.assertNotEqual(self.run_state(tid)["workspace"], "w2")
 
+    def test_a_broken_asked_file_does_not_block_the_start(self):
+        # #47: a 0-byte asked/<id>.json blocked the card with "Expecting value" on every start
+        mine = self.checkout("my app", "git@github.com:jyoka/app.git")
+        self.use_herdr(workspaces=[("w3", "app work")], panes=[("w3", mine)])
+        tid = self.new("stuck")
+        asked = self.root / ".local/state/task-hub/asked" / f"{tid}.json"
+        asked.parent.mkdir(parents=True, exist_ok=True)
+        asked.write_text("")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")  # by the agent, as "stuck" does: not at the start
+        self.assertFalse(any("could not start" in c for c in self.comments(tid)), self.comments(tid))
+        self.assertTrue(self.run_state(tid)["tab"].startswith("w3:t"))  # as with no file: next to the checkout
+        self.assertFalse(asked.exists())  # removed, so it cannot trip the next start either
+
+    def hub_module(self):
+        loader = importlib.machinery.SourceFileLoader("task_bin", str(TASK_HUB))
+        task = importlib.util.module_from_spec(importlib.util.spec_from_loader("task_bin", loader))
+        loader.exec_module(task)
+        return task
+
+    def test_task_workspace_reads_a_broken_asked_file_as_none(self):
+        task = self.hub_module()
+        mine = self.checkout("my app", "git@github.com:jyoka/app.git")
+        herdr = {("workspace", "list"): {"workspaces": [{"workspace_id": "w1", "label": "where asked"},
+                                                        {"workspace_id": "w3", "label": "app work"}]},
+                 ("pane", "list"): {"panes": [{"workspace_id": "w3", "cwd": str(mine)}]}}
+        t = {"id": "7", "repo": "jyoka/app"}
+        asked = self.root / "asked"
+        f = asked / "7.json"
+        with unittest.mock.patch.object(task, "ASKED", asked), \
+                unittest.mock.patch.object(task, "herdr_json", lambda *a: herdr.get(a)):
+            self.assertEqual(task.task_workspace(t), "w3")  # no file: next to a checkout of the repo
+            asked.mkdir()
+            f.write_text(json.dumps({"workspace": "w1", "label": "where asked"}))
+            self.assertEqual(task.task_workspace(t), "w1")  # a good file wins
+            for broken in ("", '{"workspace": "w1", "lab', "not json", "[]", "null", '"w1"',
+                           '{"workspace": "w1"}', '{"workspace": 1, "label": "where asked"}',
+                           '{"workspace": "w1", "label": ["where asked"]}', b"\xff\xfe\x00"):
+                with self.subTest(broken=broken):
+                    f.write_bytes(broken) if isinstance(broken, bytes) else f.write_text(broken)
+                    self.assertEqual(task.task_workspace(t), "w3")
+                    self.assertFalse(f.exists())  # removed: it cannot trip the next start
+            f.mkdir()  # unreadable: not a file at all
+            self.assertEqual(task.task_workspace(t), "w3")
+
+    def test_remember_where_asked_keeps_a_good_file_and_replaces_a_broken_one_whole(self):
+        task = self.hub_module()
+        asked = self.root / "asked"
+        f = asked / "7.json"
+        t = {"id": "7"}
+        env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w2"}
+        with unittest.mock.patch.object(task, "ASKED", asked), \
+                unittest.mock.patch.object(task, "herdr_available", lambda: True), \
+                unittest.mock.patch.object(task, "herdr_json", lambda *a: {"workspace": {"label": "here"}}), \
+                unittest.mock.patch.object(task, "write_atomic", wraps=task.write_atomic) as written, \
+                unittest.mock.patch.dict(os.environ, env):
+            asked.mkdir()
+            good = json.dumps({"workspace": "w1", "label": "registered"})
+            f.write_text(good)
+            task.remember_where_asked(t, keep=True)
+            self.assertEqual(f.read_text(), good)  # a start keeps where it was registered
+            for broken in ("", "{", "[]", '{"workspace": "w1"}'):
+                with self.subTest(broken=broken):
+                    f.write_text(broken)
+                    written.reset_mock()
+                    task.remember_where_asked(t, keep=True)
+                    self.assertEqual(json.loads(f.read_text()), {"workspace": "w2", "label": "here"})
+                    written.assert_called_once_with(f, unittest.mock.ANY)  # whole or not at all
+            task.remember_where_asked(t)  # registering always writes it
+            self.assertEqual(json.loads(f.read_text()), {"workspace": "w2", "label": "here"})
+            self.assertEqual([p.name for p in asked.iterdir()], ["7.json"])  # no temp file left
+
     def test_blocked_task_keeps_its_tab_and_done_never_closes_a_reused_id(self):
         self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
         a, b = self.new_in_herdr("w2", "stuck"), self.new_in_herdr("w2", "stuck")
