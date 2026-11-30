@@ -5,6 +5,9 @@
 //! and the tests below call it with a fake `task` program. The text goes to `task` on stdin (`-`), never through a
 //! shell, so quotes, newlines and Japanese arrive as typed.
 
+use crate::data;
+use std::env;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -82,13 +85,30 @@ impl Action {
     }
 }
 
-/// The `task` program to run: TASK_GPUI_TASK (a fake one in a test, or a checkout's `bin/task`), else `task` on PATH.
+/// The `task` program to run: TASK_GPUI_TASK (a fake one in a test, or a checkout's `bin/task`), else the one on
+/// `data::child_path()` (PATH, then `~/.local/bin`), as a full path.
 pub fn program() -> String {
-    std::env::var("TASK_GPUI_TASK").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "task".into())
+    if let Some(p) = env::var("TASK_GPUI_TASK").ok().filter(|s| !s.is_empty()) {
+        return p;
+    }
+    let windows = cfg!(windows);
+    find_task(&data::child_path(), windows).unwrap_or_else(|| task_file(windows).into())
+}
+
+/// `task.cmd` on Windows (what windows/install.ps1 writes; Rust finds only a `.exe` by its bare name), `task` elsewhere.
+fn task_file(windows: bool) -> &'static str {
+    if windows { "task.cmd" } else { "task" }
+}
+
+/// The first `task` on that PATH, as a full path.
+pub fn find_task(path: &OsStr, windows: bool) -> Option<String> {
+    env::split_paths(path).map(|d| d.join(task_file(windows))).find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn program_name(program: &str) -> &str {
-    if program.ends_with("/task") || program == "task" { "task" } else { program }
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if file == "task" || file.eq_ignore_ascii_case("task.cmd") { "task" } else { program }
 }
 
 /// The text as `task` gets it: trimmed (as `task comment` does), and an error when nothing is left, so an empty box
@@ -109,6 +129,7 @@ pub fn text_for(action: Action, text: &str) -> Result<String, String> {
 pub fn run(program: &str, action: Action, id: &str, text: &str, deadline: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(action.args(id))
+        .env("PATH", data::child_path()) // `task` runs gh and git: an app started from the Dock has no shell PATH
         .stdin(if action.takes_text() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -198,6 +219,27 @@ mod tests {
 
     fn read(fake: &Fake, file: &str) -> String {
         fs::read_to_string(fake.0.parent().unwrap().join(file)).unwrap()
+    }
+
+    #[test]
+    fn find_task_takes_the_first_on_the_path_and_task_cmd_on_windows() {
+        let none = Fake::new("find-none", "");
+        let dir = Fake::new("find-task", "#!/bin/sh\n");
+        fs::write(dir.0.with_file_name("task.cmd"), "@echo off\r\n").unwrap();
+        let empty = none.0.parent().unwrap().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let path = std::env::join_paths([empty.as_path(), dir.0.parent().unwrap()]).unwrap();
+        assert_eq!(find_task(&path, false).as_deref(), dir.to_str());
+        assert_eq!(find_task(&path, true), Some(dir.0.with_file_name("task.cmd").to_string_lossy().into_owned()));
+        assert_eq!(find_task(&std::env::join_paths([empty.as_path()]).unwrap(), false), None);
+    }
+
+    #[test]
+    fn the_command_line_says_task_for_any_installed_task() {
+        for p in ["task", "/Users/ana/.local/bin/task", r"C:\Users\ana\.local\bin\task.cmd", "TASK.CMD"] {
+            assert_eq!(Action::Note.command_line(p, "37"), "task comment 37 - < the comment box", "{p}");
+        }
+        assert_eq!(Action::Approve.command_line("/src/task-hub/bin/tasks", "37"), "/src/task-hub/bin/tasks merge 37");
     }
 
     const TEXT: &str = "直してください: \"quotes\", 'single', $HOME and `backticks`\n\n2 行目も日本語です。";

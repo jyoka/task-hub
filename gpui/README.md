@@ -10,7 +10,8 @@ reads an Issue's comments, and only when you open it. The app itself never write
 cargo run            # first build ~5 min (gpui is big); after that a few seconds
 ```
 
-Linux needs Vulkan (Wayland or X11). The window shows the board, the selected card's details and the latest events,
+Linux needs Vulkan (Wayland or X11). Only Linux has been tried; for macOS and Windows see [below](#macos-and-windows).
+The window shows the board, the selected card's details and the latest events,
 and redraws within a second when task-hub changes the local files.
 
 | Key | Does |
@@ -149,3 +150,18 @@ command the installed release does not have yet (`task comment` and `task send-b
   element's context stack (`depth_of` in gpui's keymap), so a "Board" binding for `j` matches inside the box too. The board's keys are bound in
   `Board && !CommentBox` (`!` looks at the whole stack), so in the box they are typed instead.
 - `TASK_GPUI_TICK_MS` changes how often the watcher looks at the files (default 1000).
+
+## macOS and Windows
+
+Not tried yet on either. What the code already does for them:
+
+- **The home folder** (where task-hub's files are): `HOME`, and on Windows `USERPROFILE`, as `bin/task` does. Windows
+  sets no `HOME`, and Git Bash sets one of its own.
+- **Finding `task` and `gh`**: an app started from the Dock, Login Items or a desktop launcher gets no login shell's
+  PATH. The app looks on its PATH, then `~/.local/bin` (where the installers put `task`, and on Windows `gh.exe`), and
+  on a Mac Homebrew's `/opt/homebrew/bin` and `/usr/local/bin`. `task` and `gh` run with that PATH too. On Windows it
+  runs `task.cmd`, which `windows/install.ps1` writes (Rust finds only a `.exe` by its bare name).
+  `TASK_GPUI_TASK` still overrides it.
+
+Starting it at login is the system's own setting, not the app's: Login Items on a Mac, the Startup folder on Windows,
+the compositor's autostart on Linux (for example Hyprland's `exec-once`).
