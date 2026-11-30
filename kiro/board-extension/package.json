@@ -2,7 +2,7 @@
   "name": "task-hub-board",
   "displayName": "task-hub board",
   "description": "task-hub のボードを task list から読んで、サイドバーとステータスバーに出す。カードの Goal、変更、ログを読み取り専用のタブで開く。要対応のカードはレポートを読んで、承認、差し戻し、メモができる。船の絵と実績バッジつき(LLM を使わない)",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "publisher": "jyoka",
   "license": "MIT",
   "private": true,

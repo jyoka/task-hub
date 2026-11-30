@@ -1,0 +1,43 @@
+# The board extension's install file on each release (docs/release.md, step 3): when a release is published, build
+# kiro/board-extension at the release's tag and attach task-hub-board-<VERSION>.vsix to it. `task update` and the
+# installers download it from there (docs/kiro-ide.md, section 10), so nobody needs Node to install the extension.
+# Run by hand with a tag to attach it to a release made before this workflow, or again when this one failed.
+name: release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, e.g. v0.16.0"
+        required: true
+permissions:
+  contents: read
+jobs:
+  vsix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # gh release upload
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "24"
+      - name: Build the VSIX
+        working-directory: kiro/board-extension
+        run: |
+          npm run package
+          want="task-hub-board-${TAG#v}.vsix"  # the tag and bin/task's VERSION are the same (docs/release.md)
+          test -f "$want" || { echo "no $want: bin/task's VERSION does not match $TAG"; ls task-hub-board-*.vsix; exit 1; }
+          unzip -l "$want"
+          echo "VSIX=kiro/board-extension/$want" >> "$GITHUB_ENV"
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$VSIX" --clobber -R "$GITHUB_REPOSITORY"

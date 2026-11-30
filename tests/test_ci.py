@@ -4,6 +4,8 @@
   workflows, or Markdown the agents run on (worker/, skills/, ...) makes it a change for all the tests.
 - No base (a push to main, a run by hand) and no change run all the tests.
 - The docs tests named for tests/run.py are all there.
+- The release workflow attaches the board extension's VSIX to each published release (docs/release.md), with its
+  actions pinned to a commit, as a workflow that can write should.
 - The workflows keep the jobs the branch rules and the merge queue wait for (macos test, windows test and
   standard-user): never skipped as a whole, never left out by a path filter, and only the docs tests step runs on
   docs alone.
@@ -173,6 +175,31 @@ class WorkflowTest(unittest.TestCase):
                               "&& github.ref_name != github.event.repository.default_branch && "
                               "format('origin/{0}', github.event.repository.default_branch) || '' }}\n",
                               "\n".join(windows[name]))
+
+
+
+class ReleaseWorkflowTest(unittest.TestCase):
+    """.github/workflows/release.yml: the VSIX `task update` and the installers download (docs/kiro-ide.md 10)."""
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+
+    def test_it_runs_on_a_published_release_or_by_hand_with_a_tag(self):
+        on = self.text.split("\njobs:\n", 1)[0]
+        self.assertRegex(on, r"\n  release:\n    types: \[published\]\n")
+        self.assertIn("  workflow_dispatch:", on)
+        self.assertIn("TAG: ${{ github.event.release.tag_name || inputs.tag }}", self.text)
+        self.assertIn("ref: refs/tags/${{ env.TAG }}", self.text)  # built from the release's own commit
+
+    def test_it_attaches_task_hub_board_of_the_tags_version(self):
+        self.assertIn('want="task-hub-board-${TAG#v}.vsix"', self.text)  # what kiro_extension() downloads
+        self.assertIn('gh release upload "$TAG" "$VSIX" --clobber', self.text)
+        self.assertRegex(self.text, r"permissions:\n  contents: read\n")  # write only for the job that uploads
+
+    def test_its_actions_are_pinned_to_a_commit(self):
+        uses = re.findall(r"uses: (\S+)", self.text)
+        self.assertTrue(uses)
+        for u in uses:
+            with self.subTest(u):
+                self.assertRegex(u, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
 
 
 if __name__ == "__main__":

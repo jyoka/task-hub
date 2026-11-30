@@ -534,6 +534,14 @@
     リポジトリの決め方も `task` と同じです。文は標準入力で渡し、承認と差し戻しは確かめてから動かします。
     Please review のチェックは、そのマシンの Kiro だけに残します(最新のレポートの分だけ)。GitHub に書くと、
     メモと区別できないコメントが増えるからです([設計メモ](architecture/designs/kiro-review-loop.md))。
+43. **Kiro の拡張の VSIX は、リリースごとに GitHub Actions が作ってリリースに付け、`task update` が入れ直します。**
+    これまでは更新のたびに、利用者が Node で作り直して入れ直す必要があり、手間が多く、忘れると古い拡張のままでした。
+    拡張の版は task-hub の版(`bin/task` の `VERSION`)と同じにし、`.github/workflows/release.yml` がリリースを出したときに
+    `task-hub-board-<版>.vsix` を付けます。`task update` とインストーラは、拡張が入っている IDE(Kiro、VS Code)で版が
+    古いときだけ、`gh release download` で取ってきて `--install-extension` で入れます。リポジトリが非公開でも読めるように、
+    ダウンロードは gh(ログイン済み)に任せます。拡張が入っていない IDE には入れません(入れるかどうかは人が決める)。
+    取れない、入れられないときは更新を止めず、手で入れる案内を 1 行出します
+    ([設計メモ](architecture/designs/vsix-release.md))。
 
 ### 1 タスクあたりの時間とトークンの上限(第 1 段階まで実装)
 

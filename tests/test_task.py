@@ -400,6 +400,16 @@ elif a[0] == "api" and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/actions/jobs/\d+/log
     else:  # not fail(): the read is recorded all the same
         print("gh: Not Found (HTTP 404)", file=sys.stderr)
         code = 1
+elif cmd == ["release", "download"]:  # db["release_assets"][tag][name]: a release's files; db["downloads"]: the asks
+    tag, name, folder = a[2], opt("-p"), opt("-D")
+    db.setdefault("downloads", []).append({"tag": tag, "repo": opt("-R"), "pattern": name})
+    files = db.get("release_assets", {}).get(tag)
+    if files is None:
+        fail("release not found")
+    if name not in files:
+        fail("no assets match the file pattern")
+    with open(os.path.join(folder, name), "w") as f:
+        f.write(files[name])
 else:
     fail(f"fake gh: unsupported {a}")
 tmp = f"{path}.{os.getpid()}.tmp"  # write, then rename: a reader never sees a half-written file
@@ -937,6 +947,30 @@ with open(os.environ["TASK_TEST_IDE_CALLS"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 '''
 
+FAKE_IDE_CLI = r'''#!/usr/bin/env python3
+# An IDE's CLI (kiro, code), for the board extension: its state is in <this file>.json ({"installed": "0.6.0"}, or
+# {"refuse": "why"} to fail an install), and every call is noted there under "calls".
+import json, os, re, sys
+state = sys.argv[0] + ".json"
+s = json.load(open(state)) if os.path.exists(state) else {}
+a = sys.argv[1:]
+s.setdefault("calls", []).append(a)
+code = 0
+if a[:1] == ["--list-extensions"]:
+    print("ms-python.python@2026.1.0")
+    if s.get("installed"):
+        print(f"jyoka.task-hub-board@{s['installed']}")
+elif a[:1] == ["--install-extension"]:
+    if s.get("refuse"):
+        print(s["refuse"], file=sys.stderr)
+        code = 1
+    else:
+        s["installed"] = re.search(r"task-hub-board-(.+)\.vsix$", a[1])[1]
+        s["vsix"] = open(a[1]).read()
+json.dump(s, open(state, "w"))
+sys.exit(code)
+'''
+
 FAKE_TRANSCRIPT = r'''#!/usr/bin/env python3
 # What Claude Code leaves in ~/.claude/projects during one launch, plus the lines task-hub must not count.
 import datetime, json, os, sys, time
@@ -1358,6 +1392,7 @@ class TaskTest(unittest.TestCase):
                     "TASK_TEST_IDE_CALLS": str(root / "ide-calls.jsonl"),
                     "TASK_TEST_LAUNCHCTL": str(root / "launchctl.jsonl"),
                     "TASK_NO_UPDATE_NOTIFIER": "1",  # bin/task's own origin is GitHub: the update tests make their own
+                    "TASK_TEST_IDE_CLIS": "",  # no IDE: this machine's Kiro or VS Code is not asked
                     "TASK_CHECKS_GRACE_SECONDS": "0"}  # the fake's PRs have no checks unless a test gives them some
         fakebin = root / "fakebin"
         fakebin.mkdir()
@@ -8759,6 +8794,62 @@ class TaskTest(unittest.TestCase):
         self.assertNotIn("kiro:", out)
         self.assertNotIn("kickstart", json.dumps(self.launchctl_calls()))
         self.assertFalse((self.root / ".kiro").exists())
+
+    def ide_cli(self, name, **state):
+        """A fake IDE CLI (FAKE_IDE_CLI) in its own folder, as each IDE's is inside its app."""
+        cli = self.root / "ides" / name / "bin" / name
+        cli.parent.mkdir(parents=True)
+        cli.write_text(FAKE_IDE_CLI)
+        cli.chmod(0o755)
+        (cli.parent / f"{name}.json").write_text(json.dumps(state))
+        return cli
+
+    def ide_state(self, cli):
+        return json.loads((cli.parent / f"{cli.name}.json").read_text())
+
+    def test_update_installs_the_releases_board_extension_where_an_older_one_is(self):
+        lib = self.release_clone()
+        db = self.gh()
+        db["release_assets"] = {"v0.7.0": {"task-hub-board-0.7.0.vsix": "the 0.7.0 extension"}}
+        self.save_db(db)
+        kiro, code = self.ide_cli("kiro", installed="0.6.0"), self.ide_cli("code")  # code: never installed there
+        env = {"TASK_TEST_IDE_CLIS": os.pathsep.join(map(str, (kiro, code)))}
+        out = self.hub(lib, "update", env=env)
+        self.assertIn(f"kiro_extension: 0.6.0 -> 0.7.0 in {kiro}; reload the window to use it", out)
+        self.assertEqual(self.gh()["downloads"], [{"tag": "v0.7.0", "repo": "jyoka/task-hub",
+                                                        "pattern": "task-hub-board-0.7.0.vsix"}])
+        state = self.ide_state(kiro)
+        self.assertEqual((state["installed"], state["vsix"]), ("0.7.0", "the 0.7.0 extension"))
+        self.assertEqual(state["calls"][-1][2], "--force")
+        self.assertEqual(self.ide_state(code)["calls"], [["--list-extensions", "--show-versions"]])  # left alone
+        out = self.hub(lib, "update", env=env)  # up to date, the extension too: nothing downloaded or installed
+        self.assertIn("up_to_date: 0.7.0", out)
+        self.assertNotIn("kiro_extension", out)
+        self.assertEqual(len(self.gh()["downloads"]), 1)
+        self.assertEqual(len(self.ide_state(kiro)["calls"]), 3)
+
+    def test_update_says_how_to_install_the_extension_when_the_release_has_no_vsix_and_still_succeeds(self):
+        lib = self.release_clone()
+        kiro = self.ide_cli("kiro", installed="0.6.0")
+        out = self.hub(lib, "update", env={"TASK_TEST_IDE_CLIS": str(kiro)})
+        self.assertIn("updated: 0.6.0 -> 0.7.0", out)
+        self.assertIn("kiro_extension: could not download task-hub-board-0.7.0.vsix (release not found); install "
+                      "task-hub-board-0.7.0.vsix from https://github.com/jyoka/task-hub/releases/tag/v0.7.0 by hand", out)
+        self.assertEqual(self.ide_state(kiro)["installed"], "0.6.0")
+        db = self.gh()
+        db["release_assets"] = {"v0.7.0": {"task-hub-board-0.7.0.vsix": "x"}}
+        self.save_db(db)
+        (kiro.parent / "kiro.json").write_text(json.dumps({"installed": "0.6.0", "refuse": "Extension is disabled by policy"}))
+        out = self.hub(lib, "update", env={"TASK_TEST_IDE_CLIS": str(kiro)})  # up to date, the extension not yet
+        self.assertIn(f"kiro_extension: could not install it in {kiro} (Extension is disabled by policy); install", out)
+
+    def test_kiro_extension_does_nothing_without_an_installed_extension(self):
+        lib = self.release_clone()
+        code = self.ide_cli("code")
+        self.assertEqual(self.hub(lib, "_kiro-extension", env={"TASK_TEST_IDE_CLIS": f"{code}{os.pathsep}"
+                                                               f"{self.root / 'no-such-ide'}"}), "")
+        self.assertNotIn("downloads", self.gh())
+        self.assertNotIn("_kiro-extension", self.hub(lib, "--help"))  # internal
 
     def assert_update_stops(self, lib, why):
         head = self.lib_git(lib, "rev-parse", "HEAD")

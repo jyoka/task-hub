@@ -824,6 +824,13 @@ function Stage-Kiro {
     $manual = "。$what"
   }
   $note = if ($kept) { "。$($kept -join '、') は別のものを指しているので、そのままにしました" } else { '' }
+  # The board extension (docs/kiro-ide.md, section 10): this release's, from its GitHub release, in the IDEs that
+  # have an older one. Never stops the installer; what it did or why it could not is told here.
+  $env:TASK_GH = $script:Gh  # gh may not be on this window's PATH yet (stage 3 just put it there)
+  $null = Runs $script:Python @((Join-Path $Lib 'bin\task'), '_kiro-extension')
+  Remove-Item Env:TASK_GH -ErrorAction SilentlyContinue
+  $ext = @($script:Out | Where-Object { $_ -like 'kiro_extension: *' } | ForEach-Object { $_.Substring(16) })
+  if ($ext) { $note += "。ボードの拡張: $($ext -join '; ')" }
   if ($did) {
     $script:changed = $true
     $script:Restart = $true

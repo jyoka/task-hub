@@ -59,11 +59,16 @@ task-hub の変更は、1 コミットごとではなく 1 リリースごとに
 
    `--verify-tag` は、タグが GitHub にまだないときに止めるためのものです(付けないと、gh がその場で main に
    タグを作ります。2 で確かめたコミットと違うかもしれません)。
+
+   リリースを出すと、GitHub Actions の `release`(`.github/workflows/release.yml`)が、そのタグの
+   `kiro/board-extension` から `task-hub-board-<VERSION>.vsix` を作ってリリースに付けます(1〜2 分)。`task update` と
+   インストーラは、これを Kiro と VS Code に入れ直します([kiro-ide.md の 10 章](kiro-ide.md#更新))。
+   失敗したら、Actions → release → Run workflow でタグを入れて走らせ直します。
 4. **確かめます。**
 
    ```
    git ls-remote --tags origin 'v*'                      # v0.7.0 が出ること
-   gh release view v0.7.0 -R jyoka/task-hub              # ノートが読めること
+   gh release view v0.7.0 -R jyoka/task-hub              # ノートが読めること。asset に task-hub-board-0.7.0.vsix があること
    ```
 
 ## Windows を本物のボードで確かめる
@@ -115,3 +120,5 @@ Windows の PC を借りなくても、GitHub Actions の Windows で、本物�
 - `config.ini` の設定の追加や変更
 - launchd の plist の書き換えと登録し直し(plist に書く中身が変わったとき。[setup.md](setup.md#launchd-で常駐させるターミナルを開いておかない))
 - スキルのリンクの追加(`skills/` に新しいスキルが増えたとき)
+
+Kiro の拡張の入れ直しは書きません。`task update` が入れ直します([kiro-ide.md の 10 章](kiro-ide.md#更新))。

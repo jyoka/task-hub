@@ -456,7 +456,7 @@ plist の `EnvironmentVariables` にキーを書くと、ファイルにキー�
 `kiro/board-extension/` は、task-hub のボードを Kiro IDE のサイドバーとステータスバーに出す拡張です。
 Claude Code の mod(`claude/task-board/`)と同じ役割で、`task list` と `events.jsonl`・`metrics.jsonl` の読み方
 (`claude/task-board/hooks/parse.ts`、`panel.ts`)と、船の場面と実績の判定(`ship.ts`、`badges.ts`)も共有しています。インストーラ(`sh kiro/install.sh`)は入れないので、
-手で入れます。
+初めの 1 回はリリースの `.vsix` を手で入れます。そのあとは `task update` が新しい版を入れ直します(下の「入れる」「更新」)。
 
 - アクティビティバーの「task-hub」に、カードを「要対応 N」(Blocked、In review、wait for merge)、「実行中 N」、
   「待ち N」(Ready)、「Backlog N」の折りたためるグループに分けて出します。Backlog と知らない status の「その他」は
@@ -597,7 +597,48 @@ Claude Code の mod(`claude/task-board/`)と同じ役割で、`task list` と `e
 確かめていません(拡張から編集する API はこの制限を通らず、キー入力はウィンドウにフォーカスがないと届かないため)。
 Kiro でタブを開く動きは、ログインした Kiro で人が確かめてください(8 章)。
 
-### VSIX を作る
+### 入れる
+
+会社の Mac では、入れる前に、本人が確かめること(Kiro の版、構成プロファイルの `AllowedExtensions` /
+`ExtensionGalleryServiceUrl`、社内規程)を済ませてください。
+
+初めの 1 回だけ、手で入れます。Node も作り直しも要りません。
+
+1. [リリースの一覧](https://github.com/jyoka/task-hub/releases)で、いま使っている版(`task --version`)のリリースを開き、
+   下の Assets から `task-hub-board-<版>.vsix` をダウンロードします。ターミナルなら
+   `gh release download v<版> -R jyoka/task-hub -p 'task-hub-board-*.vsix'` でも取れます。
+2. 次のどちらかで入れます。管理者権限は要りません。
+   - Kiro の拡張ビュー(Extensions)の上にある「…」メニューから「Install from VSIX...」を選び、ダウンロードした `.vsix` を選ぶ
+   - ターミナルで `kiro --install-extension <ダウンロードした .vsix>`(VS Code なら `code --install-extension`)
+
+Windows でも同じです。拡張は `~\.local\bin\task.cmd`(`windows\install.ps1` が作るもの)で `task list` を動かします。
+
+入れたあと、アクティビティバーに task-hub が出なければ、コマンド「Developer: Reload Window」で再読み込みします。
+外すときは、拡張ビューでアンインストールするか、`kiro --uninstall-extension jyoka.task-hub-board` を実行します。
+
+### 更新
+
+`task update` が入れ直します。拡張の版は task-hub の版と同じで、リリースを出すと GitHub Actions
+(`.github/workflows/release.yml`)がその版の `.vsix` をリリースに付けます。`task update`(かんたんセットアップの
+インストーラも)は、拡張が入っている IDE(Kiro、VS Code)で版が古いときだけ、それを `gh release download` で取ってきて
+入れ直し、次の行を出します。終わったら「Developer: Reload Window」で読み込ませます。
+
+```
+kiro_extension: 0.16.0 -> 0.17.0 in /Applications/Kiro.app/Contents/Resources/app/bin/kiro; reload the window to use it (Developer: Reload Window)
+```
+
+- IDE の CLI は、PATH の `kiro` と `code`、Mac のアプリの中(`/Applications/Kiro.app` など)、Windows の
+  `%LOCALAPPDATA%\Programs` から探します。見つからない IDE と、拡張を入れていない IDE には何もしません
+- `.vsix` が取れない(リリースに付く前、ネットワーク)か、入れられない(会社の方針で拡張が止められているなど)ときも、
+  `task update` は成功します。`kiro_extension: could not ...; install ... by hand` の行が出るので、上の「入れる」の手順で
+  入れます
+- 自分で作って入れた前の拡張(版が 0.1.0 のもの)も、古い版として入れ直します。v0.16.0 から `task update` で
+  上げた直後は、古い `task update` が動くので入れ直しません。もう一度 `task update` を動かすと入れ直します
+  (かんたんセットアップで入れた clone は、新しい版のインストーラが入れ直すので 1 回で済みます)
+
+### VSIX を作る(開発者向け)
+
+ふだんは要りません(リリースに付いています)。拡張を変えて試すときに作ります。
 
 Node.js 22.18 以上か 23.6 以上が要ります。TypeScript の型を外すのを Node に任せているためです。
 依存がないので、`npm install` は要りません。
@@ -608,10 +649,8 @@ npm test
 npm run package
 ```
 
-インストーラが入れた clone はリリースのタグの版です(9 章)。そのタグに `kiro/board-extension/` がまだなければ、
-main を追う開発用の clone で作ります。
-
 `npm run package` は、`out/` にビルドしてから `task-hub-board-<版>.vsix` を `package.json` の隣に書き出します。
+<版> は task-hub の版(`bin/task` の `VERSION`)で、`package.json` の `version`(`0.0.0`)は使いません。
 `vsce` は使わず、`zip` で固めます(macOS には `/usr/bin/zip` があります)。Windows では、Windows 10 から入っている
 `tar.exe` で固めます。Node のない PC では、ほかの PC で作った `.vsix` を使えます(Mac で作ったものも Windows で
 使えます)。
@@ -626,24 +665,4 @@ npm run package
 `npm test` は Mac 用です(偽物の `task` を sh で書いています)。Windows で確かめるのは、GitHub Actions の
 windows のジョブです(`task.cmd` で `task list` を動かすことと、`tar.exe` で作った `.vsix` の中身)。
 
-### 入れる
-
-会社の Mac では、入れる前に、本人が確かめること(Kiro の版、構成プロファイルの `AllowedExtensions` /
-`ExtensionGalleryServiceUrl`、社内規程)を済ませてください。
-
-次のどちらかで入れます。管理者権限は要りません。
-
-- Kiro の拡張ビュー(Extensions)の上にある「…」メニューから「Install from VSIX...」を選び、作った `.vsix` を選ぶ
-- ターミナルで `--install-extension` を使う:
-
-  ```
-  kiro --install-extension ~/.local/lib/task-hub/kiro/board-extension/task-hub-board-0.1.0.vsix
-  ```
-
-Windows でも同じです。PowerShell では
-`kiro --install-extension $HOME\.local\lib\task-hub\kiro\board-extension\task-hub-board-0.1.0.vsix` です。
-拡張は `~\.local\bin\task.cmd`(`windows\install.ps1` が作るもの)で `task list` を動かします。
-
-入れたあと、アクティビティバーに task-hub が出なければ、コマンド「Developer: Reload Window」で再読み込みします。
-task-hub を更新したら、作り直して入れ直します(同じ版なら `kiro --install-extension <vsix> --force`)。
-外すときは、拡張ビューでアンインストールするか、`kiro --uninstall-extension jyoka.task-hub-board` を実行します。
+作った `.vsix` は、上の「入れる」の 2 と同じように入れます(同じ版を入れ直すときは `--force` を付けます)。

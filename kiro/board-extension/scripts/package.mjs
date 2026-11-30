@@ -1,5 +1,6 @@
 // Builds, then zips the VSIX (no vsce): the manifest files VS Code and Kiro read, and extension/ with what runs.
-// Writes task-hub-board-<version>.vsix next to package.json. Needs `zip` (macOS has /usr/bin/zip); on Windows, its own
+// Writes task-hub-board-<version>.vsix next to package.json, <version> being task-hub's (bin/task's VERSION): the
+// release workflow attaches it to that release, and `task update` installs it where an older one is. Needs `zip` (macOS has /usr/bin/zip); on Windows, its own
 // tar.exe (bsdtar, which writes zip too).
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -35,12 +36,20 @@ const CONTENT_TYPES = `<?xml version="1.0" encoding="utf-8"?>
 <Default Extension=".vsixmanifest" ContentType="text/xml"/></Types>
 `
 
+// task-hub's version, from bin/task (docs/release.md): one version for the whole release.
+export const taskHubVersion = () => {
+  const m = readFileSync(join(ROOT, '..', '..', 'bin', 'task'), 'utf8').match(/^VERSION = "(\d+\.\d+\.\d+)"$/m)
+  if (!m) throw new Error('no VERSION = "x.y.z" line in bin/task')
+  return m[1]
+}
+
 export const pack = () => {
-  const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  const p = { ...JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')), version: taskHubVersion() }
   build()
   const stage = mkdtempSync(join(tmpdir(), 'task-hub-board-'))
   try {
     for (const f of FILES) cpSync(join(ROOT, f), join(stage, 'extension', f), { recursive: true })
+    writeFileSync(join(stage, 'extension', 'package.json'), `${JSON.stringify(p, null, 2)}\n`)
     writeFileSync(join(stage, 'extension.vsixmanifest'), manifest(p))
     writeFileSync(join(stage, '[Content_Types].xml'), CONTENT_TYPES)
     const vsix = join(ROOT, `${p.name}-${p.version}.vsix`)
@@ -57,4 +66,4 @@ export const pack = () => {
   }
 }
 
-console.log(`wrote ${pack()}`)
+if (process.argv[1] === import.meta.filename) console.log(`wrote ${pack()}`)

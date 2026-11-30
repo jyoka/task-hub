@@ -7111,6 +7111,102 @@ def copy_kiro():
     return [f"kiro: copied again {', '.join(copied)}"] if copied else []
 
 
+EXTENSION_ID = "jyoka.task-hub-board"  # kiro/board-extension/package.json's publisher.name
+IDE_CLI_TIMEOUT = 120  # an IDE's CLI starts its own runtime: seconds for one --list-extensions or --install-extension
+# Where Kiro's and VS Code's CLIs are besides PATH: inside the app on a Mac (the shell command is often not set up),
+# under the user's programs on Windows. The test sets TASK_TEST_IDE_CLIS instead (its own fakes, nothing found here).
+IDE_CLI_PLACES = [
+    "/Applications/Kiro.app/Contents/Resources/app/bin/kiro", "/Applications/Kiro.app/Contents/Resources/app/bin/code",
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+    "~/Applications/Kiro.app/Contents/Resources/app/bin/kiro",
+    "~/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+    "%LOCALAPPDATA%/Programs/Kiro/bin/kiro.cmd", "%LOCALAPPDATA%/Programs/Microsoft VS Code/bin/code.cmd",
+]
+
+
+def ide_clis():
+    """The CLIs of the IDEs on this machine (Kiro, VS Code), one per IDE: on PATH first, then in their apps."""
+    if "TASK_TEST_IDE_CLIS" in os.environ:
+        places = [p for p in os.environ["TASK_TEST_IDE_CLIS"].split(os.pathsep) if p]
+    else:
+        places = [shutil.which(n) for n in ("kiro", "code")] + [os.path.expandvars(os.path.expanduser(p))
+                                                                for p in IDE_CLI_PLACES]
+    found, seen = [], set()
+    for p in places:
+        if not p or not os.path.isfile(p):
+            continue
+        app = os.path.dirname(os.path.realpath(p))  # PATH's `kiro` is a link into the app: the same IDE
+        if app not in seen:
+            seen.add(app)
+            found.append(p)
+    return found
+
+
+def ide_cli(cli, *args):
+    """One call of an IDE's CLI: (exit code, its output), or (None, why) when it could not run or took too long."""
+    try:
+        r = subprocess.run([cli, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=IDE_CLI_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"{type(e).__name__}: {e}"
+    return r.returncode, (r.stdout + r.stderr).decode(errors="replace").strip()
+
+
+def installed_extension(cli):
+    """The board extension's version in that IDE ("0.1.0"), or "" when it is not installed there."""
+    code, said = ide_cli(cli, "--list-extensions", "--show-versions")
+    if code != 0:
+        return ""
+    for line in said.splitlines():
+        name, _, version = line.strip().partition("@")
+        if name.lower() == EXTENSION_ID:
+            return version
+    return ""
+
+
+def kiro_extension(tag):
+    """Install the board extension of release tag (its .vsix on the GitHub release, built by the release workflow)
+    in each IDE that has an older one. Lines for the person; never fails `task update` (the board view only waits for
+    the next one). An IDE without the extension is left alone: nothing is installed that was not."""
+    version = tag.removeprefix("v")
+    olds = [(cli, v) for cli in ide_clis() if (v := installed_extension(cli))
+            and (version_key(v) or (0, 0, 0)) < version_key(version)]
+    if not olds:
+        return []
+    asset = f"task-hub-board-{version}.vsix"
+    by_hand = f"install {asset} from {releases_url(tag)} by hand (docs/kiro-ide.md)"
+    import tempfile
+    folder = Path(tempfile.mkdtemp(prefix="task-hub-vsix-"))
+    try:
+        try:  # gh, not a plain download: task-hub's repository may be private, and gh has the login
+            r = subprocess.run([GH, "release", "download", tag, "-R", lib_repo(), "-p", asset, "-D", str(folder)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+            why = "" if r.returncode == 0 else ((r.stderr or r.stdout).strip().splitlines() or ["gh failed"])[-1]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = f"{type(e).__name__}: {e}"
+        vsix = folder / asset
+        if why or not vsix.is_file():
+            return [f"kiro_extension: could not download {asset} ({why or 'not on the release'}); {by_hand}"]
+        lines = []
+        for cli, old in olds:
+            code, said = ide_cli(cli, "--install-extension", str(vsix), "--force")
+            if code == 0:
+                lines.append(f"kiro_extension: {old} -> {version} in {cli}; reload the window to use it "
+                             "(Developer: Reload Window)")
+            else:
+                lines.append(f"kiro_extension: could not install it in {cli} ({(said.splitlines() or ['no output'])[-1]}); "
+                             f"{by_hand}")
+        return lines
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def cmd_kiro_extension(_):
+    """`task _kiro-extension`: the installers' step (kiro/install.sh, windows/install.ps1), with this clone's release."""
+    lines = kiro_extension(f"v{VERSION}")
+    if lines:  # nothing at all otherwise: the installer shows only what was done
+        out(*lines)
+
+
 def cmd_kiro_copy(a):
     import hashlib
     if a["key"] not in KIRO_COPIES:
@@ -7650,7 +7746,8 @@ def cmd_intake(_):
 
 def cmd_update(_):
     """Bring LIB to origin's newest release, then do what an update needs (docs/setup.md): restart the launchd
-    `task watch` and copy Kiro's hook and workflow again. Changes nothing when the clone has changes of its own."""
+    `task watch`, copy Kiro's hook and workflow again, and install the release's board extension in the IDEs that have
+    an older one. Changes nothing when the clone has changes of its own."""
     lib = home(LIB)
     if run("git", "-C", LIB, "rev-parse", "--show-prefix").stdout.strip() or not (LIB / ".git").exists():
         fail(f"{lib} is not a git clone of task-hub; nothing changed", "install it as docs/setup.md says")
@@ -7690,7 +7787,7 @@ def cmd_update(_):
              f"({'; '.join(own[:3])}{'; ...' if len(own) > 3 else ''}); nothing changed",
              f"keep them on a branch and take {branch} back to where it left the releases, then run `task update` "
              f"again: git -C {lib} branch local-changes && git -C {lib} reset -q --hard {base[:12]}")
-    out(*lines, *copy_kiro(), f"release_notes: {releases_url(newest)}")
+    out(*lines, *copy_kiro(), *kiro_extension(newest), f"release_notes: {releases_url(newest)}")
 
 
 def fetch_lib():
@@ -7711,13 +7808,14 @@ def update_by_installer(current):
     """An installer's clone (on the release tag current): the newest release's own installer does the update,
     as 「セットアップして」 again would. It runs from a copy of that release (a shared clone of LIB, nothing
     downloaded), not from LIB, which it changes while it runs. The watch is kept as it was (the installer starts it
-    again with the new code). Its lines are the person's to read; it says itself what to do when it stops."""
+    again with the new code), and the board extension is that installer's to install too. Its lines are the person's
+    to read; it says itself what to do when it stops."""
     lib = home(LIB)
     fetch_lib()
     newest = newest_release(run("git", "-C", LIB, "tag", "-l", "v*").stdout.split()) or current
     write_update(checked=now(), ok=True, newest=newest)
     if version_key(newest) <= version_key(current):
-        out(f"up_to_date: {current} (newest release {newest})")
+        out(f"up_to_date: {current} (newest release {newest})", *kiro_extension(current))
         return
     try:
         installed = json.loads(INSTALL_MANIFEST.read_text()).get("installed") or {}
@@ -8587,7 +8685,8 @@ COMMANDS = {
                "Running, and the runs' totals; [digest] at sends it to ntfy once a day from `task watch`"),
     "update": (cmd_update, [], {}, "task update  # update task-hub to its newest release (an installer's clone: by "
                "that release's installer), restart the launchd "
-               "`task watch`, copy Kiro's hook and workflow again"),
+               "`task watch`, copy Kiro's hook and workflow again, install the new board extension where it is "
+               "installed"),
     "feedback": (cmd_feedback, [], {"feature": False},
                  "task feedback [--feature]  # report a bug (or ask for a feature) on task-hub's GitHub: opens the "
                  "form with the version and OS filled in, or prints its URL"),
@@ -8597,6 +8696,9 @@ COMMANDS = {
                    "task _kiro-copy kiro-hook|kiro-workflow [--to FILE]  # internal, for windows/install.ps1 and "
                    "doctor.ps1: writes Kiro's hook or workflow as Kiro on this OS runs it, or without --to prints the "
                    "SHA-256 of that"),
+    "_kiro-extension": (cmd_kiro_extension, [], {},
+                        "task _kiro-extension  # internal, for kiro/install.sh and windows/install.ps1: installs this "
+                        "release's board extension in the IDEs that have an older one"),
     "_home": (cmd_home, [], {}, "task  # sync with the board, start Ready tasks, show what needs you"),
 }
 
