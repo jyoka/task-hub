@@ -10,7 +10,10 @@ reads an Issue's comments, and only when you open it. The app itself never write
 cargo run            # first build ~5 min (gpui is big); after that a few seconds
 ```
 
-Linux needs Vulkan (Wayland or X11). Only Linux has been tried; for macOS and Windows see [below](#macos-and-windows).
+On an Apple Silicon Mac you can [install the binary](#install-the-binary-mac) instead.
+
+Linux needs Vulkan (Wayland or X11). Linux has been tried in full; macOS only as far as building and opening the
+window. For macOS and Windows see [below](#macos-and-windows).
 The window shows the board, the selected card's details and the latest events,
 and redraws within a second when task-hub changes the local files.
 
@@ -153,7 +156,42 @@ command the installed release does not have yet (`task comment` and `task send-b
 
 ## macOS and Windows
 
-Not tried yet on either. What the code already does for them:
+Windows has not been tried yet. On macOS it builds and the window opens; the board and the decision view have not
+been checked there.
+
+**Building on macOS:** a plain `cargo run` fails with `xcrun: error: unable to find utility "metal"` unless Xcode's
+Metal Toolchain is installed: gpui compiles its Metal shaders at build time, and the Command Line Tools have no
+`metal`. Either let gpui compile them when the app starts instead (nothing to install):
+
+```sh
+cargo run --features gpui/runtime_shaders
+```
+
+or install the toolchain once with full Xcode (a large download; what the error from `xcrun metal` asks for, not
+tried here), so a plain `cargo run` can compile them:
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+xcodebuild -downloadComponent MetalToolchain
+```
+
+### Install the binary (Mac)
+
+Each task-hub release after v0.16.0 carries `task-gpui-aarch64-apple-darwin`, built at the release's tag for Apple
+Silicon Macs (`.github/workflows/release.yml`), so no Rust or Xcode is needed. `task update` does not install it.
+
+```sh
+uname -m    # must print arm64
+gh release download -R jyoka/task-hub -p 'task-gpui-aarch64-apple-darwin' \
+  -O ~/.local/bin/task-gpui --clobber    # the latest release
+chmod +x ~/.local/bin/task-gpui
+task-gpui
+```
+
+To update, run the same `gh release download` again. If macOS refuses to open it (a file downloaded in
+a browser), run `xattr -d com.apple.quarantine ~/.local/bin/task-gpui` once.
+
+What the code already does for macOS and Windows:
 
 - **The home folder** (where task-hub's files are): `HOME`, and on Windows `USERPROFILE`, as `bin/task` does. Windows
   sets no `HOME`, and Git Bash sets one of its own.
