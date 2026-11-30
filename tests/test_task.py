@@ -4471,6 +4471,30 @@ class TaskTest(unittest.TestCase):
         self.assertIn("digest: none", self.task("show", self.new("ok"), "--digest"))
         self.assertIn("do not go together", self.task("show", tid, "--full", "--digest", code=2))
 
+    def test_show_json_gives_the_card_the_latest_report_and_the_comments(self):
+        # what the Kiro extension's decision view reads: one JSON object, the report exactly as on the Issue
+        self.write_config(reviewer=True)
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.task_input("comment", tid, "-", stdin="挨拶を大文字に。\n\"quoted\" line two\n")
+        shown = json.loads(self.task("show", tid, "--json"))
+        self.assertEqual({k: shown["task"][k] for k in ("id", "status", "repo")},
+                         {"id": tid, "status": "In review", "repo": "jyoka/app"})
+        self.assertRegex(shown["task"]["pr"], r"^https://github\.com/jyoka/app/pull/\d+$")
+        reports = [b for b in self.comments(tid) if b.startswith("<!-- task-hub report -->")]
+        self.assertEqual(shown["report"], reports[-1])
+        self.assertIn("## Automated review", shown["report"])
+        self.assertRegex(shown["reported"], r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(shown["comments"][-1]["body"], "挨拶を大文字に。\n\"quoted\" line two\n")
+        self.assertEqual([c["body"] for c in shown["comments"]], self.comments(tid))
+        self.assertTrue(shown["body"].strip())
+        fresh = json.loads(self.task("show", self.new("ok"), "--json"))  # not run yet: no report
+        self.assertEqual((fresh["report"], fresh["reported"], fresh["task"]["status"]), ("", "", "Backlog"))
+        self.assertIn("do not go together", self.task("show", tid, "--json", "--full", code=2))
+        self.assertIn("do not go together", self.task("show", tid, "--json", "--digest", code=2))
+
     def metrics(self, n):
         """The run records, once there are n of them (each is written as the run's last step)."""
         path = self.root / ".local/state/task-hub/metrics.jsonl"

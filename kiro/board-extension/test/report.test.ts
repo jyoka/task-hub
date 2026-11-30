@@ -1,0 +1,207 @@
+// The decision view's data and page, without `vscode`: the report split as task-gpui splits it (the same cases as
+// gpui/src/report.rs's tests), `task show --json` read, which actions a status allows, the ticks, and the page.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import {
+  ACTIONS, applies, argsOf, asTicks, commandLine, confirms, decidable, parseReport, parseShow, takesText, tickedOf,
+  withTick,
+} from '../src/report.ts'
+import { clean, markdownOf, page } from '../src/page.ts'
+
+const NEW = `<!-- task-hub report -->
+
+## Report
+
+### Summary
+
+- Decide: should an empty name block saving? Today it does.
+- People filling in the signup form now see which field is missing.
+
+### How to check it yourself
+
+1. Open the signup page, leave the name empty and press Send: a red line under Name says it is required
+
+### Details
+
+\`forms/signup.py\`: added the check.
+
+\`\`\`markdown
+## Blocked
+not a real heading: inside a fence
+\`\`\`
+
+## Please review
+
+- \`forms/signup.py\` \`validate\`: the empty-name rule.
+  - It also trims spaces.
+- The error text is English only.
+
+- Learning route:
+  - Question: how is a missing field found?
+  - Entry point: \`forms/signup.py\` \`validate\`
+
+## Automated review
+
+<!-- task-hub review: {"verdict": "needs changes", "blocking": 2, "minor": 1, "mode": "goldfish", "attempt": 1, "scope": "full"} -->
+Verdict: needs changes
+
+Two findings.
+
+PR: https://github.com/you/app/pull/41
+`
+
+test('レポートを分ける: 今の形(Summary、How to check、Details、Please review、Learning route、判定、PR)', () => {
+  const r = parseReport(NEW)
+  assert.equal(r.blocked, '')
+  assert.match(r.summary, /^- Decide: should an empty name/)
+  assert.match(r.howToCheck, /^1\. Open the signup page/)
+  assert.ok(r.details.includes('added the check') && r.details.includes('## Blocked\nnot a real heading'))
+  assert.deepEqual(r.review, ['`forms/signup.py` `validate`: the empty-name rule.\n\n- It also trims spaces.',
+    'The error text is English only.'])
+  assert.match(r.learningRoute, /^- Question: how is a missing field found\?/)
+  assert.deepEqual(r.verdict, { verdict: 'needs changes', blocking: 2, minor: 1, mode: 'goldfish', attempt: 1 })
+  assert.ok(r.automatedReview.includes('Two findings.'))
+  assert.equal(r.pr, 'https://github.com/you/app/pull/41')
+  assert.deepEqual(parseReport(NEW.replace(/\n/g, '\r\n')), r) // Windows line ends
+})
+
+test('レポートを分ける: How to check のない形、### のない古い形と Verdict の行', () => {
+  let r = parseReport('<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- What you did: x\n\n### Details\n\nd\n\n## Please review\n\n- one\n')
+  assert.deepEqual([r.summary, r.howToCheck, r.details, r.learningRoute], ['- What you did: x', '', 'd', ''])
+  assert.deepEqual(r.review, ['one'])
+  r = parseReport('<!-- task-hub report -->\n\n## Report\n\nDid the thing.\nAll tests pass.\n\n## Please review\n\nCheck a.py.\n\nCheck b.py.\n\n## Automated review\n\nVerdict: pass\n\nPR: https://x/pull/1')
+  assert.equal(r.summary, 'Did the thing.\nAll tests pass.')
+  assert.deepEqual([r.howToCheck, r.details], ['', ''])
+  assert.deepEqual(r.review, ['Check a.py.', 'Check b.py.'])
+  assert.deepEqual(r.verdict, { verdict: 'pass', mode: '' })
+  assert.equal(r.pr, 'https://x/pull/1')
+})
+
+test('レポートを分ける: task-hub が止めたとき(Blocked だけ)と、エージェントの Blocked のあとのレポート', () => {
+  let r = parseReport('<!-- task-hub report -->\n\n## Blocked\n\nagent exited without a report (exit 1), see `task log 25`\n')
+  assert.deepEqual(r, { blocked: 'agent exited without a report (exit 1), see `task log 25`', summary: '', howToCheck: '',
+    details: '', review: [], learningRoute: '', automatedReview: '', pr: '' })
+  r = parseReport('<!-- task-hub report -->\n\n## Blocked\n\nNeed the Stripe test key.\n\n## Report\n\n### Summary\n\n- Stopped.\n\n## Please review\n\n- nothing\n\nPR: https://x/pull/2\n')
+  assert.deepEqual([r.blocked, r.summary, r.pr], ['Need the Stripe test key.', '- Stopped.', 'https://x/pull/2'])
+  // a "PR:" line that is not the last one is the agent's own text
+  assert.equal(parseReport('<!-- task-hub report -->\n\n## Report\n\nPR: mine\n\nmore').pr, '')
+  assert.equal(parseReport('').summary, '')
+})
+
+test('レポートを分ける: 日本語、入れ子、知らない見出しは Details へ', () => {
+  const r = parseReport('<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- 保存の前に、必須の欄を確かめるようにした。\n\n### How to check it yourself\n\n1. 申し込みの画面で名前を空にして送る: 「名前は必須です」と赤く出る\n\n### Details\n\n`フォーム.py` を直した。\n\n## Please review\n\n- 空の名前を誤りにするかどうか(今は誤り)\n  - 空白だけの名前も同じ\n- Learning route:\n  - Question: 欠けた欄はどう見つかるか\n\n## Automated review\n\n<!-- task-hub review: {"verdict": "pass", "blocking": 0, "minor": 3, "mode": "agent", "attempt": 2} -->\nVerdict: pass\n')
+  assert.equal(r.summary, '- 保存の前に、必須の欄を確かめるようにした。')
+  assert.equal(r.howToCheck, '1. 申し込みの画面で名前を空にして送る: 「名前は必須です」と赤く出る')
+  assert.equal(r.details, '`フォーム.py` を直した。')
+  assert.deepEqual(r.review, ['空の名前を誤りにするかどうか(今は誤り)\n\n- 空白だけの名前も同じ'])
+  assert.equal(r.learningRoute, '- Question: 欠けた欄はどう見つかるか')
+  assert.deepEqual([r.verdict?.blocking, r.verdict?.minor, r.verdict?.attempt], [0, 3, 2])
+  assert.equal(parseReport('<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- s\n\n### Notes\n\nn\n\n## Extra\n\ne\n').details,
+    '#### Notes\n\nn\n\n#### Extra\n\ne')
+})
+
+const SHOW = {
+  task: { id: '12', title: 'Add hello', status: 'In review', repo: 'you/app', base: 'main', agent: 'claude',
+    url: 'https://github.com/you/tasks/issues/12', pr: 'https://github.com/you/app/pull/41', waits_for: '' },
+  body: 'Say hello.', report: NEW, reported: '2026-11-03T00:00:00Z',
+  comments: [
+    { author: 'you', createdAt: '2026-11-01T00:00:00Z', body: '<!-- task-hub report -->\n\n## Blocked\n\nold' },
+    { author: '', createdAt: '2026-11-02T00:00:00Z', body: 'Please add the key.' },
+    { author: 'you', createdAt: '2026-11-03T00:00:00Z', body: NEW },
+  ],
+}
+
+test('task show --json を読む: カード、レポート、コメントの種類。古い task と失敗は理由に', () => {
+  const s = parseShow(0, JSON.stringify(SHOW))
+  assert.ok(!('reason' in s))
+  assert.deepEqual(s.task, { id: '12', title: 'Add hello', status: 'In review', repo: 'you/app', base: 'main',
+    agent: 'claude', url: 'https://github.com/you/tasks/issues/12', pr: 'https://github.com/you/app/pull/41', waitsFor: '' })
+  assert.deepEqual(s.comments.map(c => c.kind), ['report', 'human', 'report'])
+  assert.equal(s.reported, '2026-11-03T00:00:00Z')
+  assert.deepEqual(parseShow(2, 'error: unknown flag --json for `show`\nhelp: usage: task show <id> [--full | --digest]\n'),
+    { reason: 'インストールされている task が古く、task show --json を知りません。`task update` で更新してください', old: true })
+  assert.deepEqual(parseShow(1, 'error: task 99 not found on the board\n'), { reason: 'task 99 not found on the board' })
+  assert.deepEqual(parseShow(1, ''), { reason: 'task show が終了コード 1 で終わりました' })
+  assert.deepEqual(parseShow(0, 'task:\n  id: 12\n'), { reason: 'task show --json の出力が JSON ではありません' })
+  assert.deepEqual(parseShow(0, '{"body": "x"}'), { reason: 'task show --json の出力にカードがありません' })
+})
+
+test('操作: 引数、確かめ、文、どの列で使えるか(task send-back と同じ列)', () => {
+  assert.deepEqual(ACTIONS.map(a => argsOf(a, '12')), [['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-']])
+  assert.deepEqual(ACTIONS.map(confirms), [true, true, false])
+  assert.deepEqual(ACTIONS.map(takesText), [false, true, true])
+  assert.equal(commandLine('sendBack', '12'), 'task send-back 12 - < コメント欄')
+  const pr = 'https://github.com/you/app/pull/41'
+  const table = ['In review', 'wait for merge', 'Blocked', 'Blocked', 'In review', 'In progress › agent', 'Ready', 'Backlog']
+    .map((status, i) => [status, ...ACTIONS.map(a => applies(a, status, i === 3 ? '' : pr))])
+  assert.deepEqual(table, [
+    ['In review', true, true, true], ['wait for merge', false, true, true], ['Blocked', true, true, true],
+    ['Blocked', false, true, true], // a research card: no PR to merge
+    ['In review', true, true, true], ['In progress › agent', false, false, true], ['Ready', false, false, true],
+    ['Backlog', false, false, true]])
+  assert.deepEqual(['In review', 'wait for merge', 'Blocked', 'In review › merging', 'In progress', 'Ready'].map(decidable),
+    [true, true, true, true, false, false])
+})
+
+test('チェック: カードごとに最新のレポートの分だけ、文で覚える。新しいレポートは何もない状態から', () => {
+  let all = asTicks(undefined)
+  assert.deepEqual(tickedOf(all, '12', 't1'), [])
+  all = withTick(all, '12', 't1', 'one', true)
+  all = withTick(all, '12', 't1', '二つ目', true)
+  all = withTick(all, '13', 't9', 'other', true)
+  assert.deepEqual(tickedOf(all, '12', 't1'), ['one', '二つ目'])
+  all = withTick(all, '12', 't1', 'one', false)
+  assert.deepEqual(tickedOf(all, '12', 't1'), ['二つ目'])
+  assert.deepEqual(tickedOf(all, '12', 't2'), [], 'a newer report starts unticked')
+  all = withTick(all, '12', 't2', 'three', true)
+  assert.deepEqual(all['12'], { reported: 't2', ticked: ['three'] }, 'the older report\'s ticks are replaced')
+  assert.deepEqual(tickedOf(all, '13', 't9'), ['other'], 'other tasks are kept')
+  assert.deepEqual(asTicks({ 12: { reported: 't', ticked: ['a', 3] }, 13: 'broken', 14: { ticked: [] } }),
+    { 12: { reported: 't', ticked: ['a'] } }, 'what is not one reads as nothing')
+})
+
+const ASSETS = { csp: 'vscode-webview://x', nonce: 'n0nce', script: 'vscode-webview://x/decide.js', style: 'vscode-webview://x/decide.css' }
+
+test('画面: task-gpui の順、チェック、畳んだ部分、使えないボタンは押せない、CSP は同梱のものだけ', () => {
+  const shown = parseShow(0, JSON.stringify(SHOW))
+  assert.ok(!('reason' in shown))
+  const report = parseReport(shown.report)
+  const pieces = markdownOf(shown, report)
+  assert.ok(pieces.includes('Please add the key.') && !pieces.includes(NEW), 'the latest report is shown in parts, not again as a comment')
+  const html = page({ shown, report, ticked: ['The error text is English only.'], draft: '下書き <b>', readAt: '10:05', busy: false },
+    md => `<p>${md.length}</p>`, ASSETS)
+  const at = (s: string) => html.indexOf(s)
+  const order = ['自動レビュー', '<h2>Summary', '<h2>How to check it yourself', '<h2>Please review', '<summary>Details',
+    '<summary>Learning route', '<summary>Automated review', '<summary>コメント 2 件', '<textarea']
+  assert.deepEqual(order.map(at).filter(i => i >= 0).length, order.length)
+  assert.deepEqual([...order.map(at)].sort((a, b) => a - b), order.map(at), 'in task-gpui\'s order')
+  assert.match(html, /<strong>needs changes<\/strong> · blocking 2 · minor 1 \(goldfish、1 回目\)/)
+  assert.match(html, /<input type="checkbox" data-item="0">/)
+  assert.match(html, /<input type="checkbox" data-item="1" checked>/)
+  assert.match(html, /<textarea[^>]*>下書き &lt;b&gt;<\/textarea>/)
+  assert.match(html, /<a href="https:\/\/github\.com\/you\/app\/pull\/41">PR<\/a>/)
+  assert.match(html, /content="default-src 'none'; img-src https: data: vscode-webview:\/\/x; style-src vscode-webview:\/\/x; font-src vscode-webview:\/\/x; script-src 'nonce-n0nce';"/)
+  assert.match(html, /<script nonce="n0nce" src="vscode-webview:\/\/x\/decide\.js"><\/script>/)
+  assert.equal((html.match(/<script/g) ?? []).length, 1)
+  assert.match(html, /data-act="approve" data-off="">/)
+  // wait for merge: approved already, so Approve cannot be pressed and says why
+  const waiting = { ...shown, task: { ...shown.task, status: 'wait for merge' } }
+  const w = page({ shown: waiting, report, ticked: [], draft: '', readAt: '10:05', busy: false }, md => md, ASSETS)
+  assert.match(w, /data-act="approve" data-off="1" disabled title="PR のある In review か Blocked/)
+  assert.match(w, /data-act="sendBack" data-off="">/)
+  // while an action runs, nothing can be pressed
+  const busy = page({ shown, report, ticked: [], draft: '', readAt: '10:05', busy: true, result: { kind: 'busy', text: 'task merge 12' } }, md => md, ASSETS)
+  assert.equal((busy.match(/data-act="\w+" data-off="" disabled/g) ?? []).length, 3)
+  assert.match(busy, /class="result busy"><span class="kind">実行中<\/span><pre>task merge 12<\/pre>/)
+  // no report yet
+  const none = page({ shown: { ...shown, report: '', reported: '' }, report: parseReport(''), ticked: [], draft: '',
+    readAt: '10:05', busy: false }, md => md, ASSETS)
+  assert.match(none, /まだレポートがありません/)
+})
+
+test('画面: コメントの HTML から、スクリプト、フォーム、枠、on 属性、javascript: のリンクを除く', () => {
+  const dirty = '<p onclick="x()">a</p><script>alert(1)</script><iframe src="https://e"></iframe><form action="https://e"><input></form>' +
+    '<a href="javascript:alert(1)">l</a><a href="https://ok">ok</a><img src="https://i/x.png" onerror="y()"><meta http-equiv="refresh" content="0">'
+  assert.equal(clean(dirty), '<p>a</p><a>l</a><a href="https://ok">ok</a><img src="https://i/x.png">')
+})

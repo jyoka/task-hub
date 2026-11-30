@@ -2,7 +2,8 @@
 // e.g. "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" or /Applications/Kiro.app/Contents/Resources/app/bin/code
 // Builds the VSIX, installs it into a throwaway extensions folder and profile (never the usual ones), and starts the IDE
 // with HOME set to a throwaway task-hub (a stand-in `task` that prints a board, a run with a git worktree, its log and
-// board-cache.json). suite.cjs then drives Goal, Changes and Log in the extension host. Nothing reads the real board.
+// board-cache.json). suite.cjs then drives Goal, Changes, Log and the decision view in the extension host. Nothing
+// reads the real board, and no action of the decision view runs.
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -51,10 +52,16 @@ try {
     fetched_at: Date.now() / 1000, items: [{ id: 'I1', content: { number: 900, title: 'Demo task',
       url: 'https://github.com/jyoka/tasks/issues/900', body: '### Goal\nMake **demo** work.\n', state: 'OPEN',
       repository: { nameWithOwner: 'jyoka/tasks' } }, status: { name: 'In progress' }, repo: { text: 'jyoka/demo' } }] }))
-  // the stand-in `task`: prints a board, starts nothing
+  // the stand-in `task`: prints a board, starts nothing. `show 900 --json` prints show.json (the decision view)
   mkdirSync(join(home, '.local', 'bin'), { recursive: true })
-  writeFileSync(join(home, '.local', 'bin', 'task'), '#!/bin/sh\nprintf \'%s\\n\' ' +
-    '"counts: In progress=1" "tasks[1]{id,title,status,repo,agent,waits_for}:" \'  "900",Demo task,In progress,jyoka/demo,claude,""\'\n')
+  writeFileSync(join(home, 'show.json'), JSON.stringify({ task: { id: '900', title: 'Demo task', status: 'In review',
+    repo: 'jyoka/demo', base: 'main', agent: 'claude', url: 'https://github.com/jyoka/tasks/issues/900',
+    pr: 'https://github.com/jyoka/demo/pull/1', waits_for: '' }, body: 'Make **demo** work.',
+  report: '<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- Made **demo** work.\n\n## Please review\n\n- one\n',
+  reported: '2026-11-30T00:00:00Z', comments: [] }))
+  writeFileSync(join(home, '.local', 'bin', 'task'), '#!/bin/sh\n[ "$1" = show ] && exec cat "$HOME/show.json"\n' +
+    'printf \'%s\\n\' "counts: In progress=1" "tasks[1]{id,title,status,repo,agent,waits_for}:" ' +
+    '\'  "900",Demo task,In progress,jyoka/demo,claude,""\'\n')
   chmodSync(join(home, '.local', 'bin', 'task'), 0o755)
 
   // the runner extension (just a folder VS Code accepts as extensionDevelopmentPath) and the profile

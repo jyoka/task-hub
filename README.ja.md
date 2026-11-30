@@ -180,7 +180,7 @@ Goal の書き方、タスクの分け方、前後関係、調べもののタス
 | `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする。In review の通知の Merge と Reject のボタンも受ける([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
 | `task check <番号> [--no-write]` | Ready の前に Goal を確かめる。GO / NO-GO を Issue と Project の Readiness 欄に書く(`[runner] readiness` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
 | `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
-| `task show <番号> [--full \| --digest]` | Issue と最新のレポート |
+| `task show <番号> [--full \| --digest \| --json]` | Issue と最新のレポート(`--json` は Kiro の拡張などのプログラム向け) |
 | `task log <番号> [--full]` | このマシンでの実行の出力 |
 | `task open <番号>` | worktree を IDE で開く(`[ide] open`) |
 | `task events [--follow \| --next]` | 最近の出来事(列の移動、仕分け、長引いている実行) |

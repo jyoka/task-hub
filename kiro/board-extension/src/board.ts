@@ -5,16 +5,18 @@ import { base, failure, parseList, summary } from '../../../claude/task-board/ho
 import {
   STATUS_COLORS, details, elapsedText, groups, prLabel, repoTag, stage, verdictColor,
 } from '../../../claude/task-board/hooks/panel.ts'
+import { decidable } from './report.ts'
 
 export type Outcome = { exitCode: number; stdout: string; stderr: string }
 // The files besides `task list`; one that is missing or unreadable is ''.
 export type Files = { events: string; metrics: string; ini: string }
 // One node of the view, a TreeItem without `vscode`: `icon` a codicon ('' for none) and `color` a theme color id for
 // it, `markdown` a tooltip in Markdown (else `tooltip` as text), `open` whether a node with children starts expanded,
-// `link` the URL a click opens, `task` the card's id on a card's own node (its Goal, Changes and Log open from it).
+// `link` the URL a click opens, `task` the card's id on a card's own node (its Goal, Changes and Log open from it),
+// `decide` on a card waiting on you (In review, wait for merge, Blocked: its decision view opens from it).
 export type Node = {
   id: string; label: string; description: string; tooltip: string; markdown?: string; icon: string; color?: string
-  children?: Node[]; open?: boolean; link?: string; task?: string
+  children?: Node[]; open?: boolean; link?: string; task?: string; decide?: boolean
 }
 export type Bar = { text: string; tooltip: string; warning: boolean }
 export type Badge = { value: number; tooltip: string } | undefined
@@ -80,7 +82,7 @@ const cardNode = (c: Card, d: Detail, group: string): Node => {
     d.pr && http(d.pr) ? `[${prLabel(d.pr)}](${href(d.pr)})` : '',
   ].filter(s => s !== '').join('\n\n')
   return {
-    id, task: c.id, label: `#${c.id} ${c.title}`,
+    id, task: c.id, ...(decidable(c.status) ? { decide: true } : {}), label: `#${c.id} ${c.title}`,
     description: [repoTag(c.repo).name, label, time?.text ?? '', waits].filter(s => s !== '').join(' · '),
     tooltip: '', markdown, icon: ICONS[col] ?? 'question',
     color: col === 'In progress' && time?.color ? LATE[time.color] : THEME[STATUS_COLORS[col] ?? ''],

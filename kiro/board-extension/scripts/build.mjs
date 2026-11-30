@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const SOURCES = ['src/extension.ts', 'src/board.ts', 'src/picture.ts', 'src/tabs.ts', 'src/inspect.ts',
+  'src/task.ts', 'src/report.ts', 'src/page.ts', 'src/decide.ts',
   '../../claude/task-board/hooks/parse.ts',
   '../../claude/task-board/hooks/panel.ts', '../../claude/task-board/hooks/ship.ts',
   '../../claude/task-board/hooks/badges.ts'].map(f => join(ROOT, f))

@@ -1,5 +1,5 @@
 // Runs inside a real VS Code or Kiro extension host (--extensionTestsPath), started by check.mjs with a throwaway
-// HOME, profile and extensions folder. Drives the installed VSIX's Goal, Changes and Log commands and writes what it
+// HOME, profile and extensions folder. Drives the installed VSIX's Goal, Changes, Log and Decide commands and writes what it
 // saw to TASKHUB_HOST_RESULT. Not part of `npm test` (that runs test/*.test.ts against a stand-in vscode).
 const vscode = require('vscode')
 const { execFileSync } = require('node:child_process')
@@ -47,9 +47,17 @@ exports.run = async () => {
     await ext.activate()
     const commands = await vscode.commands.getCommands(true)
     for (const c of ['taskHub.task.goal', 'taskHub.task.changes', 'taskHub.task.log', 'taskHub.log.follow',
-      'taskHub.log.pause', 'taskHub.board.show', 'taskHub.board.refresh']) check(`command ${c}`, commands.includes(c))
+      'taskHub.log.pause', 'taskHub.board.show', 'taskHub.board.refresh', 'taskHub.task.decide']) {
+      check(`command ${c}`, commands.includes(c))
+    }
     const menus = ext.packageJSON.contributes.menus['view/item/context']
-    check('card context actions', menus.filter(m => m.when.includes('viewItem == taskHub.card')).length === 6)
+    check('card context actions', menus.filter(m => m.when.includes('viewItem =~ /^taskHub\\.card/')).length === 6 &&
+      menus.filter(m => m.when.includes('viewItem == taskHub.card.decide')).length === 2)
+    // The decision view draws Markdown with the IDE's own renderer when it has one (else as text)
+    const rendered = await step('markdown.api.render', vscode.commands.executeCommand('markdown.api.render', '**x**'), 10000)
+      .then(h => h, () => undefined)
+    check('this IDE renders Markdown for the decision view (markdown.api.render)',
+      typeof rendered === 'string' && rendered.includes('<strong>x</strong>'), String(rendered))
 
     // The providers alone (no editor shown): what each tab would read
     const doc = uri => step(`open ${uri}`, vscode.workspace.openTextDocument(vscode.Uri.parse(uri)))
@@ -143,6 +151,15 @@ exports.run = async () => {
     const reopened = () => vscode.workspace.textDocuments.find(d => d.uri.toString() === logUri.toString())
     check('Log: a tab back without the Log command follows new output',
       await until(() => reopened()?.getText().includes('appended after reopening')))
+
+    // The decision view: a Webview tab of its own, read with the stand-in's `task show 900 --json`. What the page
+    // shows is not visible to an extension; test/extension.test.ts checks that against a stand-in vscode.
+    await step('Decide command', vscode.commands.executeCommand('taskHub.task.decide', '900'))
+    const decideTab = () => vscode.window.tabGroups.all.flatMap(g => g.tabs)
+      .find(t => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith('taskHub.decide'))
+    check('Decide: a Webview tab', await until(() => Boolean(decideTab())), decideTab()?.label)
+    check('Decide: tab title', decideTab()?.label === '#900 判断', decideTab()?.label)
+    if (decideTab()) await vscode.window.tabGroups.close(decideTab())
 
     // Missing things say why
     await vscode.commands.executeCommand('taskHub.task.changes', '901')
