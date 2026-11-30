@@ -396,7 +396,7 @@ class InstallTest(unittest.TestCase):
         self.env.update(git_id, HOME=str(self.home), PATH=f"{self.fakebin}:{SYSTEM_PATH}",
                         TASK_INSTALL_GITHUB=self.server.url, TASK_INSTALL_REPO=f"file://{root}/origin.git",
                         TASK_INSTALL_KIRO_CLI=self.server.url + "/kiro", TASK_INSTALL_APPLICATIONS=str(self.applications),
-                        TASK_TEST_GH_DB=str(self.gh_db))
+                        TASK_TEST_GH_DB=str(self.gh_db), TASK_TEST_IDE_CLIS="")  # no IDE: this Mac's Kiro is not asked
 
     # --- helpers ---
 
@@ -1349,6 +1349,21 @@ class InstallTest(unittest.TestCase):
         after = self.snapshot()
         self.assertEqual({k: v for k, v in after.items() if ".kiro/skills" in k or ".kiro/steering" in k},
                          {k: v for k, v in before.items() if ".kiro/skills" in k or ".kiro/steering" in k})
+
+    def test_tells_of_the_board_extension_and_never_stops_for_it(self):
+        self.use_python3()
+        ide = self.root / "ide/bin/kiro"  # Kiro with an older board extension (docs/kiro-ide.md, section 10)
+        ide.parent.mkdir(parents=True)
+        ide.write_text('#!/bin/sh\n[ "$1" = --list-extensions ] && echo jyoka.task-hub-board@0.0.1\nexit 0\n')
+        ide.chmod(0o755)
+        self.env["TASK_TEST_IDE_CLIS"] = str(ide)
+        lines = self.install()  # this test's gh has no releases: the download fails, the install does not
+        line = next(line for line in lines if line.startswith("9. "))
+        self.assertRegex(line, r"。ボードの拡張: could not download task-hub-board-\d+\.\d+\.\d+\.vsix \(.+\); install "
+                               r"task-hub-board-[\d.]+\.vsix from https://github\.com/\S+/releases/tag/v[\d.]+ by hand")
+        self.env["TASK_TEST_IDE_CLIS"] = ""
+        line = next(line for line in self.install() if line.startswith("9. "))
+        self.assertNotIn("ボードの拡張", line)  # no IDE with the extension: not a word
 
     def test_keeps_a_link_to_another_checkout(self):
         self.use_python3()

@@ -708,7 +708,7 @@ class SetupTest(unittest.TestCase):
                     "TASK_INSTALL_PROGRAM_FILES": str(self.program_files),
                     "TASK_INSTALL_OPEN_WINDOW": str(root / "open-window.exe"),
                     "TASK_INSTALL_USER_ENV": self.reg + r"\user", "TASK_INSTALL_MACHINE_ENV": self.reg + r"\machine",
-                    "TASK_TEST_UV_LOG": str(self.uv_log), "TASK_TEST_GH_DB": str(self.db),
+                    "TASK_TEST_UV_LOG": str(self.uv_log), "TASK_TEST_GH_DB": str(self.db), "TASK_TEST_IDE_CLIS": "",
                     "TASK_TEST_KIRO_LOGGED_IN": str(self.kiro_logged_in), "TASK_TEST_WINDOWS": str(self.windows),
                     "PYTHONPATH": str(fakes), "APPDATA": str(self.home / "AppData" / "Roaming"),  # Kiro's settings.json
                     "TASK_INSTALL_AUTOSTART_DIR": str(root / "autostart")}  # not this PC's Task Scheduler or Startup

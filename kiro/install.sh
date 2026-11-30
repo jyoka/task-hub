@@ -696,6 +696,10 @@ stage_kiro() {
   fi
   [ -n "$kept" ] && detail="${detail}。${kept%、} は別のものを指しているので、そのままにしました"
   [ "$kind" = manual ] && detail="${detail}。${kept_note}"
+  # The board extension (docs/kiro-ide.md, section 10): this release's, from its GitHub release, in the IDEs that
+  # have an older one. Never stops the installer; what it did or why it could not is told here.
+  ext=$("$PY" "$LIB_DIR/bin/task" _kiro-extension 2>&1 | sed -n 's/^kiro_extension: //p' | paste -sd ';' -)
+  [ -n "$ext" ] && detail="${detail}。ボードの拡張: ${ext}"
   if [ -n "$did" ]; then ok 入れました "$detail"; else ok 済み "$detail"; fi
 }
 
