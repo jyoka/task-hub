@@ -1,20 +1,22 @@
 // The task-hub board in Kiro IDE (or VS Code): a view in its own activity bar container, and a status bar entry.
 // No LLM: it runs `task list` (read only) every minute and shows what it printed, with what task-hub's own files
 // (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
-// A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts).
+// A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card waiting on you opens in the
+// decision view (src/decide.ts), whose buttons run `task merge`, `task send-back` and `task comment` when you press them.
 import * as vscode from 'vscode'
-import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 
 import type { Board, Details } from '../../../claude/task-board/types'
 import type { Files, Node, Outcome } from './board.ts'
 import { badge, detailsOf, statusBar, toBoard, tree } from './board.ts'
 import { FRAMES, shipHtml, shipState, unlock } from './picture.ts'
 import { registerTabs } from './tabs.ts'
+import { registerDecide } from './decide.ts'
+import type { Exec } from './decide.ts'
+import { execTask } from './task.ts'
 
 const VIEW = 'taskHub.board'
 const REFRESH = 'taskHub.board.refresh'
@@ -28,36 +30,11 @@ const FRAME_MS = 300
 const HIDDEN_KEY = 'taskHub.shipHidden'
 const BADGES_KEY = 'taskHub.badges'
 
-// The one command this extension runs. Bare `task` would start Ready cards; `task list` starts nothing.
-// An absolute path, since Kiro started from the Dock may not have the login shell's PATH. On Windows it is
-// windows\install.ps1's task.cmd (~\.local\bin\task there is the one for Git Bash, a sh script).
-const WINDOWS = process.platform === 'win32'
-export const taskPath = (): string => join(homedir(), '.local', 'bin', WINDOWS ? 'task.cmd' : 'task')
-
-// `task list` calls gh, which the installer puts in ~/.local/bin: add the usual places after the PATH Kiro has.
-const childPath = (): string => {
-  const have = (process.env.PATH ?? '').split(delimiter).filter(p => p !== '')
-  const more = [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'].filter(p => !have.includes(p))
-  return [...have, ...more].join(delimiter)
-}
-
+// `task list` starts nothing; bare `task` would start Ready cards. src/task.ts runs it (an absolute path, and task.cmd
+// through cmd.exe on Windows).
 export type Run = (fresh?: boolean) => Promise<Outcome | { reason: string }>
 
-// Node runs a .cmd only through cmd.exe (shell), its path quoted, as it may have spaces; the arguments are fixed words.
-// cmd.exe says nothing Node can tell from an exit code when the file is not there, so that is looked at first.
-const runTask = (fresh: boolean): ReturnType<Run> => new Promise(resolve => {
-  const task = taskPath()
-  if (WINDOWS && !existsSync(task)) return resolve({ reason: `${task} がありません` })
-  execFile(WINDOWS ? `"${task}"` : task, ['list', ...(fresh ? ['--max-age', '0'] : [])], {
-    timeout: TIMEOUT_MS, env: { ...process.env, PATH: childPath() }, shell: WINDOWS,
-  }, (err, stdout, stderr) => {
-    if (!err) resolve({ exitCode: 0, stdout, stderr })
-    else if (typeof err.code === 'number') resolve({ exitCode: err.code, stdout, stderr })
-    else if (err.code === 'ENOENT') resolve({ reason: `${task} がありません` })
-    else if (err.killed) resolve({ reason: `${TIMEOUT_MS / 1000} 秒で終わりませんでした` })
-    else resolve({ reason: err.message.split('\n')[0] ?? '' })
-  })
-})
+const runTask = (fresh: boolean): ReturnType<Run> => execTask(['list', ...(fresh ? ['--max-age', '0'] : [])], TIMEOUT_MS)
 
 // The minute's look shows the board any task-hub command read in the last 90 seconds; the refresh button asks GitHub
 // (`--max-age 0`), and asks again without it when `bin/task` is older than the flag (it exits 2 on an unknown flag).
@@ -103,7 +80,8 @@ class BoardView implements vscode.TreeDataProvider<Node> {
       item.iconPath = new vscode.ThemeIcon(node.icon, node.color ? new vscode.ThemeColor(node.color) : undefined)
     }
     if (node.link) item.command = { command: OPEN, title: 'PR を開く', arguments: [node.link] }
-    if (node.task) item.contextValue = 'taskHub.card' // the Goal, Changes and Log actions (package.json menus)
+    // the Goal, Changes and Log actions (package.json menus), and Decide on a card waiting on you
+    if (node.task) item.contextValue = node.decide ? 'taskHub.card.decide' : 'taskHub.card'
     return item
   }
 
@@ -188,8 +166,10 @@ class ShipView implements vscode.WebviewViewProvider {
   }
 }
 
-// `run` and `read` are replaced in tests; Kiro calls activate(context) and gets the real `task list` and files.
-export function activate(context: vscode.ExtensionContext, run: Run = runTaskList, read: Read = readFiles): void {
+// `run`, `read` and `exec` are replaced in tests; Kiro calls activate(context) and gets the real `task list`, files
+// and `task` (the decision view's `task show`, `merge`, `send-back` and `comment`).
+export function activate(context: vscode.ExtensionContext, run: Run = runTaskList, read: Read = readFiles,
+  exec: Exec = execTask): void {
   const provider = new BoardView()
   const view = vscode.window.createTreeView(VIEW, { treeDataProvider: provider })
   const ship = new ShipView(context)
@@ -243,6 +223,7 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     vscode.window.registerWebviewViewProvider(SHIP, ship),
     { dispose: () => { clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
+  registerDecide(context, () => provider.board?.cards ?? [], () => refresh(true), exec)
   void refresh()
 }
 

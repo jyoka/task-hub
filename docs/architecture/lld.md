@@ -238,7 +238,7 @@ flowchart LR
 | `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review) | 読む、Status | merge-queue、events |
 | `task done <id>` | `cleanup`、`issue`、`set_status(Done)`、`delete_merged_branch`(In review、wait for merge、Blocked のカード)、`archive_overflow` | Issue を閉じる、Status、マージ済みの PR のブランチを消す、アーカイブ。つないだタスクはチームの Issue も閉じ、カードを Done に | runs を消す、events |
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
-| `task show` | `get`、`issue` | 読むだけ | なし |
+| `task show` | `get`、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む) | 読むだけ | なし |
 | `task log`、`task open` | `load_run`(手元の記録だけ) | なし | なし |
 | `task events`、`task stats` | `events_named`、`cmd_stats`、`flaky_lines` | なし | なし |
 | `task digest` | `digest_report`(`digest_groups`、`digest_item`、`run_totals`)、`board_url` | なし(ボードの URL は board-meta から) | なし |
@@ -877,6 +877,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 ### Kiro の拡張がタスクの中身を読むところ
 
 `kiro/board-extension/src/tabs.ts`(VS Code の API)と `src/inspect.ts`(ファイルと git)。何も書きません。
+判断の画面は下の「Kiro の拡張の判断の画面」。
 
 | タブ | URI | 読むもの | 見つからないとき |
 |---|---|---|---|
@@ -893,6 +894,26 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 - ログのタブは、タブがある間だけ `fs.watchFile`(1 秒ごと)で見ます(`tabGroups.onDidChangeTabs` で閉じたことを知る)。
   止めている間は中身を読み直しません。ログのコマンドを通らずに出てきたログのタブ(ウィンドウの復元など)は、
   `onDidChangeTabs`、拡張の起動、「追う」「止める」のときに見つけて、見はじめます
+
+### Kiro の拡張の判断の画面
+
+`kiro/board-extension/src/decide.ts`(VS Code の API、WebviewPanel)、`src/report.ts`(`task show --json` の読み、
+レポートの分け方、操作の決まり、チェック)、`src/page.ts`(HTML)、`src/task.ts`(`task` の子プロセス)、
+`media/decide.js` と `media/decide.css`(画面の中)。設計は [designs/kiro-review-loop.md](designs/kiro-review-loop.md)。
+
+| すること | 動かすもの | 決まり |
+|---|---|---|
+| 開く | `task show <id> --json` | 要対応のカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す |
+| レポートを分ける | `parseReport`(task-gpui の `report.rs` の `parse` と同じ分け方) | `## Blocked`、`## Report` の `### Summary`、`### How to check it yourself`、`### Details`(知らない `###` と `##` も Details へ)、`## Please review` の一番上の項目と `Learning route:`、`## Automated review` の機械が読む 1 行(なければ `Verdict:` の行)、最後の `PR:` の行。コードの囲みの中の見出しは見出しにしない |
+| チェック | globalState の `taskHub.ticks` | `{"<id>": {reported, ticked: [項目の文]}}`。`reported` が今のレポートの `createdAt` と同じものだけを付ける。付けると、そのカードの古いものを置き換える |
+| 操作 | `argsOf`: `merge <id>`、`send-back <id> -`、`comment <id> -` | `applies`: 承認は PR のある In review と Blocked、差し戻しは In review、wait for merge、Blocked、メモはどれでも。承認と差し戻しはモーダルで確かめる。文は標準入力で、差し戻しとメモは空なら動かさない。1 つのタブで同時に 1 つ |
+| 済んだあと | ボードの更新(`--max-age 0`)、`task show --json` | 成功: 結果を出し、文を消し、読み直す。失敗: `task` の出力を出し、文を残し、読み直さない。タブを閉じていたら通知 |
+
+- 画面が読むのは同梱の `decide.js` と `decide.css` だけ(CSP の `script-src` は nonce)。Markdown は `markdown.api.render`
+  (なければ `<pre>` の文字)で、その HTML からスクリプト、フォーム、枠、`on*` 属性、`javascript:` のリンクを除く(`clean`)
+- 画面からの知らせ(`tick`、`draft`、`act`、`open`、`command`)は形を確かめてから使う。`open` は `https:` だけ、`command` は
+  `goal`、`changes`、`log`、`reload` だけ
+- 拡張は手元のファイルを書かない(書くのは `task`)。チェックは Kiro の globalState で、task-hub のファイルではない
 
 ## 6. 並行と所有
 
@@ -941,7 +962,9 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 | revert: マージのあとの `gh pr view --json mergeCommit`、`gh run list --commit <sha>`(落ちたら直前のコミットにも 1 回)、`gh run list --branch <base>`(止めたリポジトリ)、作るときだけ `gh pr list --head`、`git fetch`、`revert`、`push`(新しいブランチ)、`gh pr create`、`gh issue comment` | gh(REST)、git | マージごとに 1 + 見ている間 1 分に 1。止めたリポジトリごとに 1 分に 1 | `[merge] revert = on`(既定)のとき、マージのあと `ci_minutes` まで。`resume = ack` なら止めたリポジトリは読まない |
 | チームの `PROJECT_QUERY`、`gh issue create`、`gh issue comment`(task-hub のコメントの数)、`gh project item-add`、`item-edit`(Status と既定の欄の数)、個人の Issue へのコメント、開いている PR があれば `gh pr view` と `gh pr edit` | GraphQL、gh | 1 回あたり GraphQL 1 + 内容を作る要求が数回 | `task share` だけ。watch と実行の呼び出しは増えない |
 | つないだタスクの写し(4.6): `TEAM_CARD_QUERY`、列が変わるときだけ `item-edit`、`gh issue edit`、`gh issue comment`、`gh issue close` | GraphQL、gh | Status の変化 1 回につき GraphQL 1 + mutation 0〜1。開始ごとに `issue edit` 1、task-hub のコメントごとに 1、閉じるとき 1 | つないだタスクの Status が変わるとき、開始、コメント、閉じるときだけ。つなぎ先は読み直さない。つないでいないタスクと、動かないタスクの毎分の同期では呼ばない |
-| `task list`(Kiro の拡張) | 子プロセス。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
+| `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
+| `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ(`issue()` の `gh issue view` 1 回とボードの読み) | 人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
+| `task merge <id>`、`task send-back <id> -`、`task comment <id> -`(Kiro の拡張の判断の画面) | 同じ子プロセス。文は標準入力。5 分で止める | それぞれのコマンドと同じ。済んだらボードの読み直し(`task list --max-age 0`)と `task show --json` を 1 回ずつ | 人がボタンを押して確かめたときだけ |
 | `git merge-base`、`diff`、`ls-files`、`cat-file` など(読むだけ) | git(Kiro の拡張。`src/inspect.ts` の `READ_ONLY` だけ、index の写しで) | - | 人が変更のタブを開いたとき |
 | エージェントの CLI(`[agents]` のコマンド) | 子プロセス(自分のプロセスグループ。stdout と stderr を 1 行ずつ読む) | エージェント側の課金 | 実行ごと(agent、retry、reviewer、replanner)。`[runner] review_mode = goldfish` ではレビューごとに視点の数(既定 2 体、順に)。差し戻しの後の `re_review = delta` のレビューは、どちらでも 1 体。文書だけの PR の `light_review = docs` のレビューも、どちらでも 1 体。`task check` ごとに Goldfish 5 体(批評の 3 体は同時に) |
 | `task check` の書き込み: `gh issue comment`、`gh project item-edit`(Readiness 欄。blocked は `--clear`)、欄がなければ `gh project field-create` を 1 回 | gh(GraphQL) | 判定ごとに 2〜3 | `task check` だけ(`--no-write` は 0) |
@@ -1134,6 +1157,9 @@ v2 のセッションのファイルに残ることを 2.28.0 で確かめた)�
     印のない Issue のコメントになり、次の実行のプロンプトに入る。`task comment` はほかを何も変えない。`task send-back` は
     In review、wait for merge、Blocked のカードだけを Ready に戻し、同じ PR を更新する(新しい PR を作らない)。キューにある PR は
     先にキューから出す。ほかの列と空の文は、何も書かずに断る
+27. Kiro の拡張が動かす `task` は、`list [--max-age 0]`、`show <id> --json`、`merge <id>`、`send-back <id> -`、`comment <id> -`
+    だけ(`<id>` は数字だけ)。コメントの文はいつも標準入力で、引数にもシェルにも入らない。承認と差し戻しは人が確かめたときだけ
+    動き、使えない列では動かない。チェックは最新のレポートの分だけが残る
 
 ## 10. テストの仕組み
 

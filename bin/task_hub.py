@@ -1576,6 +1576,8 @@ def issue(t):
             "reported": reported[-1] if reported else "", "replans": replans, "link": links[-1][0] if links else "",
             "link_project": project[1] if project else "",
             "own_comments": [c["body"] for c in data.get("comments", []) if c["body"].startswith((REPORT_MARK, REPLAN_MARK))],
+            "comments": [{"author": (c.get("author") or {}).get("login") or "", "createdAt": c.get("createdAt") or "",
+                          "body": c.get("body") or ""} for c in data.get("comments") or []],
             "readiness": latest_readiness(data.get("comments") or []),
             "readiness_comment": latest_readiness_comment(data.get("comments") or []),
             "research": any(label.get("name", "").lower() == RESEARCH_LABEL for label in data.get("labels") or [])}
@@ -7752,12 +7754,14 @@ def update_by_installer(current):
 
 
 def cmd_show(a):
-    if a["full"] and a["digest"]:
-        fail("--full and --digest do not go together", "usage: task show <id> [--full | --digest]", 2)
+    if sum(bool(a[k]) for k in ("full", "digest", "json")) > 1:
+        fail("--full, --digest and --json do not go together", "usage: task show <id> [--full | --digest | --json]", 2)
     t = get(a["id"])
     i = issue(t)
     if a["digest"]:
         return show_digest(t, i)
+    if a["json"]:
+        return show_json(t, i)
     lines = ["task:"] + [f"  {k}: {q(shown_status(t) if k == 'status' else t.get(k))}"
                          for k in ("id", "title", "status", "repo", "base", "agent", "url", "pr") if t.get(k)] \
         + ([f"  waits_for: {q(t['waits_for'])}"] if t.get("waits_for") else [])
@@ -7770,6 +7774,16 @@ def cmd_show(a):
     else:
         lines += ["body: |", *("  " + l for l in body.splitlines())]
     out(*lines)
+
+
+def show_json(t, i):
+    """What a program reads to show a card to decide on (the Kiro extension's decision view): the card, the Issue's
+    body, the latest task-hub report exactly as on the Issue and when it was written, and all its comments, oldest
+    first. From the one Issue read `task show` makes; nothing more is asked of GitHub."""
+    card = {k: shown_status(t) if k == "status" else t.get(k) or "" for k in
+            ("id", "title", "status", "repo", "base", "agent", "url", "pr", "waits_for")}
+    out(json.dumps({"task": card, "body": i["body"], "report": i["report"], "reported": i["reported"],
+                    "comments": i["comments"]}, ensure_ascii=False))
 
 
 def show_digest(t, i):
@@ -8513,8 +8527,9 @@ COMMANDS = {
     "watch": (cmd_watch, [], {}, f"task watch  # start Ready cards automatically (checks every {WATCH_SECONDS}s)"),
     "intake": (cmd_intake, [], {}, "task intake  # turn messages on the [intake] ntfy topic into Backlog cards (from "
                "the phone)"),
-    "show": (cmd_show, ["id"], {"full": False, "digest": False},
-             "task show <id> [--full | --digest]  # the Issue and its latest report; --digest: only what to decide from"),
+    "show": (cmd_show, ["id"], {"full": False, "digest": False, "json": False},
+             "task show <id> [--full | --digest | --json]  # the Issue and its latest report; --digest: only what to "
+             "decide from; --json: the card, the Issue's body, its latest report and its comments as one JSON object"),
     "log": (cmd_log, ["id"], {"full": False}, "task log <id> [--full]  # the run's output on this machine"),
     "open": (cmd_open, ["id"], {},
              "task open <id>  # open the task's worktree in your IDE ([ide] open), or print its path"),

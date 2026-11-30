@@ -35,7 +35,10 @@ const fakeVscode = () => {
     docs: new Map<string, any>(), provided: [] as string[], pending: [] as Promise<unknown>[],
     onChange: [] as Array<(e: any) => void>, editors: [] as any[],
     onTabs: [] as Array<() => void>, onVisible: [] as Array<(eds: any[]) => void>,
-    context: new Map<string, unknown>() }
+    context: new Map<string, unknown>(),
+    // the decision view: its panels, what a modal question is answered (one each, in order), the Markdown renderer
+    panels: [] as any[], answers: [] as Array<string | undefined>, asked: [] as any[],
+    render: undefined as undefined | ((md: string) => string) }
   class EventEmitter {
     listeners: Array<(v?: unknown) => void> = []
     event = (l: (v?: unknown) => void) => (this.listeners.push(l), { dispose: () => {
@@ -101,7 +104,35 @@ const fakeVscode = () => {
     },
     registerWebviewViewProvider: (id: string, provider: unknown) => (seen.webviews.set(id, provider), { dispose() {} }),
     showInformationMessage: async (text: string) => (seen.messages.push(text), undefined),
-    showWarningMessage: async (text: string) => (seen.warnings.push(text), undefined),
+    showWarningMessage: async (text: string, ...rest: any[]) => {
+      if (rest[0]?.modal) {
+        seen.asked.push({ text, detail: rest[0].detail, choices: rest.slice(1) })
+        return seen.answers.shift()
+      }
+      seen.warnings.push(text)
+      return undefined
+    },
+    // A WebviewPanel: what the extension posts is kept in `posted`; `send` is the page's script posting a message.
+    createWebviewPanel: (viewType: string, title: string, column: unknown, options: any) => {
+      const on = { message: [] as Array<(m: unknown) => void>, dispose: [] as Array<() => void> }
+      const panel = {
+        viewType, title, column, options, revealed: 0, disposed: false, posted: [] as any[],
+        webview: {
+          html: '', cspSource: 'vscode-webview://x',
+          asWebviewUri: (u: { path: string }) => ({ toString: () => `vscode-webview://x${u.path}` }),
+          postMessage: async (m: unknown) => (panel.posted.push(m), true),
+          onDidReceiveMessage: (l: (m: unknown) => void) => (on.message.push(l), { dispose() {
+            on.message = on.message.filter(x => x !== l)
+          } }),
+        },
+        reveal() { this.revealed++ },
+        onDidDispose: (l: () => void) => (on.dispose.push(l), { dispose() {} }),
+        dispose() { if (!this.disposed) { this.disposed = true; for (const l of on.dispose) l() } },
+        send: (m: unknown) => { for (const l of on.message) l(m) },
+      }
+      seen.panels.push(panel)
+      return panel
+    },
     showTextDocument: async (document: any, options: unknown) => {
       seen.shown.push({ uri: document.uri.toString(), options })
       const editor = { document, revealed: [] as number[], revealRange(r: Range) { this.revealed.push(r.start.line) } }
@@ -136,7 +167,7 @@ const fakeVscode = () => {
   const vscode = {
     EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString, Range, TabInputText, StatusBarAlignment: { Left: 1, Right: 2 },
     TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 }, TextEditorRevealType: { Default: 0 },
-    QuickPickItemKind: { Separator: -1 },
+    QuickPickItemKind: { Separator: -1 }, ViewColumn: { Active: -1 },
     Uri: {
       parse: (url: string) => ({ url }),
       joinPath: (base: { path: string }, ...parts: string[]) => ({ path: [base.path, ...parts].join('/') }),
@@ -170,6 +201,7 @@ const fakeVscode = () => {
         seen.executed.push([id, ...args])
         if (id === 'setContext') seen.context.set(args[0], args[1])
         if (id === 'vscode.diff') await Promise.all([openDoc(args[0]), openDoc(args[1])])
+        if (id === 'markdown.api.render') return seen.render?.(args[0])
       },
     },
   }
@@ -235,11 +267,14 @@ const eventsNow = (): string => {
 const FILES = async () => ({ events: eventsNow(), metrics: METRICS, ini: CONFIG })
 const NO_FILES = async () => ({ events: '', metrics: '', ini: '' })
 
-const start = (run: (fresh?: boolean) => Promise<unknown>, read: () => Promise<unknown> = NO_FILES, globalState = memento()) => {
+type Exec = (args: string[], timeoutMs: number, stdin?: string) => Promise<unknown>
+const NO_EXEC: Exec = async args => { throw new Error(`task ${args.join(' ')} was not expected`) }
+const start = (run: (fresh?: boolean) => Promise<unknown>, read: () => Promise<unknown> = NO_FILES, globalState = memento(),
+  exec: Exec = NO_EXEC) => {
   const { vscode, seen, close } = fakeVscode()
   const ext = load(vscode)
   const context = fakeContext(globalState)
-  ext.activate(context, run, read)
+  ext.activate(context, run, read, exec)
   const provider = () => seen.trees[0].provider
   // The top level, or the children of the node `path` names (labels, from the top).
   const view = (...path: string[]) => {
@@ -478,14 +513,23 @@ test('ステータスバーは位置を変えず(左、優先度 100)いつも�
   }
 })
 
-test('素の task を呼ぶコードがない: プロセスを起動するのは task list と、読むだけの git の 2 か所だけ', async () => {
+test('素の task を呼ぶコードがない: プロセスを起動するのは task(決まった語だけ)と、読むだけの git の 2 か所だけ', async () => {
   const dir = build(temp())
   const sources = [...readdirSync(join(ROOT, 'src')).map(f => join(ROOT, 'src', f)),
     ...readdirSync(dir).map(f => join(dir, f))]
   const calls = sources.flatMap(f => readFileSync(f, 'utf8').match(/\b(execFile|execFileSync|exec|execSync|spawn|spawnSync|fork)\(.*/g) ?? [])
-  assert.equal(calls.length, 4) // src/extension.ts, src/inspect.ts and their out/*.js
-  // the shell only on Windows, for task.cmd (cmd.exe), with the fixed words list and --max-age 0
-  assert.deepEqual(calls.filter(c => /^execFile\(WINDOWS \? `"\$\{task\}"` : task, \['list', \.\.\.\(fresh \? \['--max-age', '0'\] : \[\]\)\], \{$/.test(c)).length, 2)
+  assert.equal(calls.length, 4) // src/task.ts, src/inspect.ts and their out/*.js
+  // the shell only on Windows, for task.cmd (cmd.exe); the arguments are what execTask is given
+  assert.deepEqual(calls.filter(c => /^execFile\(WINDOWS \? `"\$\{task\}"` : task, args, \{$/.test(c)).length, 2)
+  // and execTask (or the decision view's taskCli, which is execTask) is given only these: list [--max-age 0],
+  // show <id> --json, and argsOf()'s merge <id>, send-back <id> -, comment <id> -
+  const given = sources.filter(f => f.endsWith('.ts')).flatMap(f =>
+    readFileSync(f, 'utf8').match(/\b(?:execTask|taskCli)\((?!args:).*?(?=, (?:TIMEOUT_MS|SHOW_MS|ACTION_MS)\b)/g) ?? [])
+  assert.deepEqual(given.sort(), ["execTask(['list', ...(fresh ? ['--max-age', '0'] : [])]",
+    "taskCli(['show', o.id, '--json']", 'taskCli(argsOf(action, t.id)'])
+  const report = createRequire(import.meta.url)(join(dir, 'report.js'))
+  assert.deepEqual(report.ACTIONS.map((a: string) => report.argsOf(a, '12')),
+    [['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-']])
   assert.deepEqual(calls.filter(c => /^execFile\('git', \[\.\.\.SAFE, '-C', wt, \.\.\.args\], \{$/.test(c)).length, 2)
   for (const f of sources) {
     const text = readFileSync(f, 'utf8')
@@ -746,7 +790,7 @@ test('カードの行に Goal・変更・ログの操作が出て、PR の行は
   for (const c of ['taskHub.task.goal', 'taskHub.task.changes', 'taskHub.task.log']) {
     assert.ok(p.contributes.commands.some((x: any) => x.command === c && x.category === 'task-hub'), c)
     assert.deepEqual(items.filter((m: any) => m.command === c).map((m: any) => m.when),
-      ['view == taskHub.board && viewItem == taskHub.card', 'view == taskHub.board && viewItem == taskHub.card'])
+      ['view == taskHub.board && viewItem =~ /^taskHub\\.card/', 'view == taskHub.board && viewItem =~ /^taskHub\\.card/'])
   }
   const titles = p.contributes.menus['editor/title'].map((m: any) => [m.command, m.when])
   assert.deepEqual(titles, [
@@ -757,7 +801,12 @@ test('カードの行に Goal・変更・ログの操作が出て、PR の行は
   try {
     await b.refresh()
     const review = b.view('要対応 3')
-    assert.deepEqual(review.map((i: any) => i.contextValue), ['taskHub.card', 'taskHub.card', 'taskHub.card'])
+    // the cards waiting on you also have Decide; the others only Goal, Changes and Log
+    assert.deepEqual(review.map((i: any) => i.contextValue), ['taskHub.card.decide', 'taskHub.card.decide', 'taskHub.card.decide'])
+    assert.deepEqual(b.view('実行中 2').map((i: any) => i.contextValue), ['taskHub.card', 'taskHub.card'])
+    assert.deepEqual(items.filter((m: any) => m.command === 'taskHub.task.decide').map((m: any) => [m.when, m.group]), [
+      ['view == taskHub.board && viewItem == taskHub.card.decide', 'inline@0'],
+      ['view == taskHub.board && viewItem == taskHub.card.decide', 'task@0']])
     assert.equal(review[1].command, undefined) // the card's own row opens nothing by itself, as before
     const children = b.view('要対応 3', '#75 Test kiro automation workflow')
     assert.deepEqual(children.map((i: any) => i.contextValue), [undefined, undefined]) // verdict and PR rows: no actions
@@ -1168,4 +1217,293 @@ test('ログ: 大きいログは最後の 1 MB だけを、そう書いて出す
       b.stop()
     }
   })
+})
+
+// ---------- the decision view (src/decide.ts) ----------
+
+const eventually = async (cond: () => boolean, what = 'the condition') => {
+  for (let i = 0; i < 500; i++) {
+    if (cond()) return
+    await settle()
+  }
+  throw new Error(`never: ${what}`)
+}
+const REPORT = '<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- 挨拶を足した。\n\n### How to check it yourself\n\n' +
+  '1. `hello` と打つ: Hello と出る\n\n## Please review\n\n- one\n- 二つ目\n\n## Automated review\n\n' +
+  '<!-- task-hub review: {"verdict": "pass", "blocking": 0, "minor": 1, "mode": "agent", "attempt": 1} -->\nVerdict: pass\n\n' +
+  'PR: https://github.com/jyoka/task-hub/pull/36\n'
+const showOf = (id: string, status: string, reported: string, pr = 'https://github.com/jyoka/task-hub/pull/36') => JSON.stringify({
+  task: { id, title: 'Test kiro automation workflow', status, repo: 'jyoka/task-hub', base: 'main', agent: 'kiro',
+    url: `https://github.com/jyoka/tasks/issues/${id}`, pr, waits_for: '' },
+  body: 'Goal', report: reported ? REPORT : '', reported,
+  comments: [{ author: 'joka', createdAt: '2026-11-02T00:00:00Z', body: 'Please add the key.' },
+    ...(reported ? [{ author: 'joka', createdAt: reported, body: REPORT }] : [])],
+})
+// A fake `task`: show --json answers with `shown()`, the actions with `acted` (an exit code and what it printed).
+const fakeTask = (shown: () => string) => {
+  const calls: Array<{ args: string[]; ms: number; stdin?: string }> = []
+  const t = {
+    calls, acted: { exitCode: 0, stdout: 'ok\n', stderr: '' } as unknown,
+    exec: async (args: string[], ms: number, stdin?: string) => {
+      calls.push({ args, ms, ...(stdin === undefined ? {} : { stdin }) })
+      return args[0] === 'show' ? { exitCode: 0, stdout: shown(), stderr: '' } : t.acted
+    },
+  }
+  return t
+}
+const listRun = async () => ({ exitCode: 0, stdout: LIST, stderr: '' })
+
+test('判断の画面: 要対応のカードから開き、task show --json で読み、task-gpui の順に出す。Markdown は IDE が描く', async () => {
+  const task = fakeTask(() => showOf('75', 'In review', '2026-11-03T00:00:00Z'))
+  const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  assert.ok(p.contributes.commands.some((c: any) => c.command === 'taskHub.task.decide' && c.category === 'task-hub'))
+  const b = start(listRun, NO_FILES, memento(), task.exec)
+  b.seen.render = md => `<p>${md.replace(/</g, '&lt;')}</p><script>bad()</script>`
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!(cardNode(b, '75'))
+    assert.deepEqual(task.calls, [{ args: ['show', '75', '--json'], ms: 60_000 }])
+    const [panel] = b.seen.panels
+    assert.equal(panel.viewType, 'taskHub.decide')
+    assert.equal(panel.title, '#75 判断')
+    assert.deepEqual(panel.options, { enableScripts: true, localResourceRoots: [{ path: '/ext/media' }], retainContextWhenHidden: true })
+    const html = panel.webview.html
+    assert.match(html, /<h1>#75 Test kiro automation workflow<\/h1>/)
+    assert.match(html, /自動レビュー: <strong>pass<\/strong> · blocking 0 · minor 1 \(agent、1 回目\)/)
+    assert.ok(html.indexOf('<h2>Summary') < html.indexOf('<h2>How to check it yourself'))
+    assert.ok(html.indexOf('<h2>How to check it yourself') < html.indexOf('<h2>Please review'))
+    assert.match(html, /<p>- 挨拶を足した。<\/p>/) // the IDE's Markdown renderer drew it
+    assert.doesNotMatch(html, /bad\(\)/) // and what it let through is cleaned
+    assert.match(html, /<summary>コメント 1 件<\/summary>/)
+    assert.match(html, /<script nonce="[0-9a-f]{32}" src="vscode-webview:\/\/x\/ext\/media\/decide\.js"><\/script>/)
+    // opened again: the same tab, read again
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    assert.equal(b.seen.panels.length, 1)
+    assert.equal(panel.revealed, 1)
+    assert.equal(task.calls.length, 2)
+    // links go through the extension, and only https ones open
+    panel.send({ type: 'open', url: 'https://github.com/jyoka/task-hub/pull/36' })
+    panel.send({ type: 'open', url: 'javascript:alert(1)' })
+    panel.send({ type: 'open', url: 'file:///etc/passwd' })
+    assert.deepEqual(b.seen.opened, ['https://github.com/jyoka/task-hub/pull/36'])
+    // the Goal, Changes and Log buttons open the card's own tabs
+    panel.send({ type: 'command', name: 'goal' })
+    panel.send({ type: 'command', name: 'rm -rf' })
+    assert.deepEqual(b.seen.executed.filter(e => e[0].startsWith('taskHub.task.')), [['taskHub.task.goal', '75']])
+    // no IDE Markdown extension: the text as it is
+    b.seen.render = undefined
+    panel.send({ type: 'command', name: 'reload' })
+    await eventually(() => task.calls.length === 3 && /<pre>- 挨拶を足した。<\/pre>/.test(panel.webview.html), 'drawn as text')
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: コマンドパレットからは要対応のカードを選ぶ。番号でないものは開かない', async () => {
+  const task = fakeTask(() => showOf('110', 'Blocked', ''))
+  const b = start(listRun, NO_FILES, memento(), task.exec)
+  let offered: any[] = []
+  b.vscode.window.showQuickPick = async (items: any[]) => (offered = items, items.find(i => i.id === '110'))
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!()
+    assert.deepEqual(offered.map(i => i.label), ['#110 画面, 検索', '#75 Test kiro automation workflow', '#90 merge を待つカード'])
+    assert.deepEqual(task.calls.map(c => c.args), [['show', '110', '--json']])
+    assert.match(b.seen.panels[0].webview.html, /まだレポートがありません/)
+    await b.seen.commands.get('taskHub.task.decide')!('12; rm -rf ~')
+    assert.equal(task.calls.length, 1)
+    assert.deepEqual(b.seen.warnings, ['タスクの番号ではありません: 12; rm -rf ~'])
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: 読めないときは理由、古い task には task update を案内する', async () => {
+  let answer: unknown = { exitCode: 2, stdout: 'error: unknown flag --json for `show`\n', stderr: '' }
+  const b = start(listRun, NO_FILES, memento(), async () => answer)
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    const panel = b.seen.panels[0]
+    assert.match(panel.webview.html, /読めませんでした: インストールされている task が古く、task show --json を知りません。`task update` で更新してください/)
+    assert.match(panel.webview.html, /data-cmd="reload"/)
+    answer = { reason: '/home/me/.local/bin/task がありません' }
+    panel.send({ type: 'command', name: 'reload' })
+    await eventually(() => /読めませんでした: \/home\/me\/\.local\/bin\/task がありません/.test(panel.webview.html))
+    panel.send({ type: 'act', action: 'note', text: 'x' }) // nothing read: nothing to act on
+    await settle()
+    assert.deepEqual(panel.posted, [])
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: Please review のチェックはこのマシンに残り、次に開いても付いている。新しいレポートでは消える', async () => {
+  let reported = '2026-11-03T00:00:00Z'
+  const task = fakeTask(() => showOf('75', 'In review', reported))
+  const kept = new Map<string, unknown>()
+  const b = start(listRun, NO_FILES, memento(kept), task.exec)
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    let panel = b.seen.panels[0]
+    panel.send({ type: 'tick', item: 1, on: true })
+    panel.send({ type: 'tick', item: 7, on: true }) // no such item
+    await settle()
+    assert.deepEqual(kept.get('taskHub.ticks'), { 75: { reported, ticked: ['二つ目'] } })
+    panel.dispose()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    panel = b.seen.panels[1]
+    assert.match(panel.webview.html, /data-item="0">/)
+    assert.match(panel.webview.html, /data-item="1" checked>/)
+    reported = '2026-11-04T00:00:00Z' // the card ran again
+    panel.send({ type: 'command', name: 'reload' })
+    await eventually(() => task.calls.length === 3 && /data-item="1">/.test(panel.webview.html), 'the newer report unticked')
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: 承認は確かめてから task merge、やめたら動かさない。済んだらボードとレポートを読み直す', async () => {
+  const task = fakeTask(() => showOf('75', 'In review', '2026-11-03T00:00:00Z'))
+  const fresh: boolean[] = []
+  const b = start(async f => (fresh.push(f === true), { exitCode: 0, stdout: LIST, stderr: '' }), NO_FILES, memento(), task.exec)
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    const panel = b.seen.panels[0]
+    b.seen.answers.push(undefined) // Esc
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.posted.length === 1)
+    assert.deepEqual(b.seen.asked, [{ text: '#75 Test kiro automation workflow を承認しますか?', detail: 'task merge 75', choices: ['承認する'] }])
+    assert.deepEqual(panel.posted[0], { type: 'status', kind: 'notrun', label: '動かしていません', text: '承認: やめました', busy: false, clear: false })
+    assert.equal(task.calls.length, 1)
+    b.seen.answers.push('承認する')
+    task.acted = { exitCode: 0, stdout: 'merge:\n  id: 75\n  position: 1\n', stderr: '' }
+    panel.send({ type: 'act', action: 'approve', text: 'ignored' })
+    await eventually(() => task.calls.length === 3, 'read again')
+    assert.deepEqual(task.calls[1], { args: ['merge', '75'], ms: 300_000 }) // no text on stdin for an approval
+    assert.equal(panel.posted[1].kind, 'busy')
+    assert.equal(panel.posted[1].busy, true)
+    assert.deepEqual(panel.posted[2], { type: 'status', kind: 'done', label: '済み', text: 'task merge 75\nmerge:\n  id: 75\n  position: 1',
+      busy: false, clear: false })
+    assert.deepEqual(fresh, [false, true]) // the board, from GitHub
+    assert.match(panel.webview.html, /class="result done"><span class="kind">済み<\/span><pre>task merge 75\nmerge:/)
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: 差し戻しとメモは文を標準入力にそのまま渡す。空なら動かさない。失敗は出力を出し、文を残す', async () => {
+  const task = fakeTask(() => showOf('75', 'In review', '2026-11-03T00:00:00Z'))
+  const b = start(listRun, NO_FILES, memento(), task.exec)
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    const panel = b.seen.panels[0]
+    panel.send({ type: 'act', action: 'sendBack', text: '  \n ' })
+    await eventually(() => panel.posted.length === 1)
+    assert.equal(panel.posted[0].text, '差し戻し: コメント欄が空です')
+    assert.deepEqual(b.seen.asked, [])
+    const text = '挨拶を大文字に。\n"quoted" `tick` $HOME & | ; %PATH%\n'
+    b.seen.answers.push('差し戻しする')
+    task.acted = { exitCode: 0, stdout: 'send-back:\n  id: 75\n  from: In review\n', stderr: '' }
+    panel.send({ type: 'draft', text })
+    panel.send({ type: 'act', action: 'sendBack', text })
+    await eventually(() => task.calls.length === 3, 'read again')
+    assert.equal(b.seen.asked[0].detail, `task send-back 75 - < コメント欄\n\n${text}`)
+    assert.deepEqual(task.calls[1], { args: ['send-back', '75', '-'], ms: 300_000, stdin: text })
+    assert.equal(panel.posted.at(-1).clear, true) // the box is emptied
+    assert.match(panel.webview.html, /<textarea[^>]*><\/textarea>/)
+    // a note asks nothing; a failure shows what task printed and keeps the text
+    task.acted = { exitCode: 1, stdout: 'error: HTTP 502: Bad Gateway\nhelp: try again\n', stderr: '' }
+    panel.send({ type: 'act', action: 'note', text: 'メモ' })
+    await eventually(() => task.calls.length === 4 && panel.posted.at(-1).kind === 'failed')
+    assert.equal(b.seen.asked.length, 1)
+    assert.deepEqual(task.calls[3], { args: ['comment', '75', '-'], ms: 300_000, stdin: 'メモ' })
+    assert.deepEqual(panel.posted.at(-1), { type: 'status', kind: 'failed', label: '失敗',
+      text: 'task comment 75 - < コメント欄\nerror: HTTP 502: Bad Gateway\nhelp: try again', busy: false, clear: false })
+    await settle()
+    assert.equal(task.calls.length, 4) // not read again
+    panel.send({ type: 'command', name: 'reload' })
+    await eventually(() => task.calls.length === 5 && /<textarea[^>]*>メモ<\/textarea>/.test(panel.webview.html), 'the text kept')
+    // an action that does not apply to the column is not run, whatever the page sends
+    task.acted = { exitCode: 0, stdout: '', stderr: '' }
+    panel.send({ type: 'act', action: 'done', text: 'x' })
+    await settle()
+    assert.equal(task.calls.length, 5)
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: wait for merge の承認は動かさない。動いている間はほかの操作を受けない。閉じても結果を知らせる', async () => {
+  const task = fakeTask(() => showOf('90', 'wait for merge', '2026-11-03T00:00:00Z'))
+  const b = start(listRun, NO_FILES, memento(), task.exec)
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('90')
+    const panel = b.seen.panels[0]
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.posted.length === 1)
+    assert.equal(panel.posted[0].text, '承認: #90 は wait for merge なので使えません')
+    let finish = (_: unknown) => {}
+    task.acted = new Promise(resolve => { finish = resolve }) // an action that has not answered yet
+    panel.send({ type: 'act', action: 'note', text: 'one' })
+    await eventually(() => panel.posted.some((m: any) => m.kind === 'busy'))
+    panel.send({ type: 'act', action: 'note', text: 'two' }) // pressed again while it runs
+    panel.send({ type: 'command', name: 'reload' })
+    await settle()
+    assert.deepEqual(task.calls.map(c => c.args), [['show', '90', '--json'], ['comment', '90', '-']])
+    panel.dispose()
+    finish({ exitCode: 1, stdout: 'error: task 90 not found on the board\n', stderr: '' })
+    await eventually(() => b.seen.warnings.length === 1)
+    assert.deepEqual(b.seen.warnings, ['#90 メモ: 失敗。error: task 90 not found on the board'])
+  } finally {
+    b.stop()
+  }
+})
+
+test('task の実行: 文は標準入力にそのまま、引数は渡したものだけ。終わらなければ止める', async () => {
+  const t = createRequire(import.meta.url)(join(build(temp()), 'task.js'))
+  const text = '挨拶を大文字に。\n"quoted" `tick` $HOME & | ; %PATH% $(id)\n'
+  await withHome(`#!/bin/sh\nprintf '%s\\n' "$@" > "$HOME/argv"\ncat > "$HOME/stdin"\necho 'comment:'\n`, async home => {
+    assert.deepEqual(await t.execTask(['comment', '12', '-'], 10_000, text), { exitCode: 0, stdout: 'comment:\n', stderr: '' })
+    assert.equal(readFileSync(join(home, 'argv'), 'utf8'), 'comment\n12\n-\n')
+    assert.equal(readFileSync(join(home, 'stdin'), 'utf8'), text)
+    // no text: stdin is empty and closed, so a `task` that reads it never waits
+    assert.deepEqual(await t.execTask(['merge', '12'], 10_000), { exitCode: 0, stdout: 'comment:\n', stderr: '' })
+    assert.equal(readFileSync(join(home, 'stdin'), 'utf8'), '')
+  })
+  await withHome(`#!/bin/sh\nexec sleep 5\n`, async () => {
+    assert.deepEqual(await t.execTask(['show', '12', '--json'], 200), { reason: '0 秒で終わらなかったので止めました' })
+  })
+  await withHome(`#!/bin/sh\necho 'error: unknown flag --json for \`show\`'\nexit 2\n`, async () => {
+    assert.deepEqual(await t.execTask(['show', '12', '--json'], 10_000),
+      { exitCode: 2, stdout: 'error: unknown flag --json for `show`\n', stderr: '' })
+  })
+})
+
+// The text never reaches cmd.exe's command line: it goes on stdin, which cmd.exe passes on untouched.
+test('Windows: task.cmd に文を標準入力で渡す(cmd.exe が展開しない)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const t = createRequire(import.meta.url)(join(build(temp()), 'task.js'))
+  const saved = process.env.USERPROFILE
+  const home = join(temp(), 'ユー ザー')
+  const bin = join(home, '.local', 'bin')
+  process.env.USERPROFILE = home
+  try {
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(join(bin, 'task.cmd'), '@echo off\r\n(echo %*)>> "%USERPROFILE%\\argv"\r\nfindstr "^" > "%USERPROFILE%\\stdin"\r\necho comment:\r\n')
+    const text = 'line one %PATH% & echo hacked | more\r\n"quoted" ^ <x>\r\n'
+    assert.deepEqual(await t.execTask(['comment', '12', '-'], 30_000, text), { exitCode: 0, stdout: 'comment:\r\n', stderr: '' })
+    assert.equal(readFileSync(join(home, 'argv'), 'utf8'), 'comment 12 -\r\n')
+    assert.equal(readFileSync(join(home, 'stdin'), 'utf8'), text)
+  } finally {
+    process.env.USERPROFILE = saved
+  }
+})
+
+test('判断の画面のスクリプト: 同梱のものだけで、外を読まず、HTML を文字列から作らない', () => {
+  const script = readFileSync(join(ROOT, 'media', 'decide.js'), 'utf8')
+  assert.doesNotMatch(script, /https?:|fetch\(|import\(|innerHTML|outerHTML|insertAdjacentHTML|eval\(|new Function/)
 })

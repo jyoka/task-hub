@@ -2,6 +2,9 @@
 
 設計メモです(2026-10-12、タスク 176)。実装と同じ PR で、hld.md、lld.md、kiro-ide.md も直しました。
 
+> 2026-11-30: 下の「やらないこと」の「Issue やボードの書き込み」は、[kiro-review-loop.md](kiro-review-loop.md) で変わりました。
+> 要対応のカードの判断の画面から、人が押したときだけ `task merge`、`task send-back`、`task comment` を動かします。
+
 ## 何を、なぜ
 
 - 困っていること: エージェントの仕事を確かめるのに、ファイルのサイドバーで worktree を探し、ターミナルで

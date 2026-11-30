@@ -1,7 +1,7 @@
 {
   "name": "task-hub-board",
   "displayName": "task-hub board",
-  "description": "task-hub のボードを task list から読んで、サイドバーとステータスバーに出す。カードの Goal、変更、ログを読み取り専用のタブで開く。船の絵と実績バッジつき(LLM を使わない)",
+  "description": "task-hub のボードを task list から読んで、サイドバーとステータスバーに出す。カードの Goal、変更、ログを読み取り専用のタブで開く。要対応のカードはレポートを読んで、承認、差し戻し、メモができる。船の絵と実績バッジつき(LLM を使わない)",
   "version": "0.1.0",
   "publisher": "jyoka",
   "license": "MIT",
@@ -12,7 +12,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "信頼していないワークスペースでは、カードの変更(git を動かす)を出しません。ボード、Goal、ログは出します。"
+      "description": "信頼していないワークスペースでは、カードの変更(git を動かす)を出しません。ボード、Goal、ログ、判断の画面は出します。"
     }
   },
   "contributes": {
@@ -24,6 +24,7 @@
     },
     "commands": [
       { "command": "taskHub.board.refresh", "title": "更新", "category": "task-hub", "icon": "$(refresh)" },
+      { "command": "taskHub.task.decide", "title": "判断する", "category": "task-hub", "icon": "$(comment-discussion)" },
       { "command": "taskHub.task.goal", "title": "Goal を開く", "category": "task-hub", "icon": "$(book)" },
       { "command": "taskHub.task.changes", "title": "変更を見る", "category": "task-hub", "icon": "$(diff)" },
       { "command": "taskHub.task.log", "title": "ログを開く", "category": "task-hub", "icon": "$(output)" },
@@ -34,12 +35,14 @@
     "menus": {
       "view/title": [{ "command": "taskHub.board.refresh", "when": "view == taskHub.board", "group": "navigation" }],
       "view/item/context": [
-        { "command": "taskHub.task.goal", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "inline@1" },
-        { "command": "taskHub.task.changes", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "inline@2" },
-        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "inline@3" },
-        { "command": "taskHub.task.goal", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "task@1" },
-        { "command": "taskHub.task.changes", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "task@2" },
-        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem == taskHub.card", "group": "task@3" }
+        { "command": "taskHub.task.decide", "when": "view == taskHub.board && viewItem == taskHub.card.decide", "group": "inline@0" },
+        { "command": "taskHub.task.decide", "when": "view == taskHub.board && viewItem == taskHub.card.decide", "group": "task@0" },
+        { "command": "taskHub.task.goal", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "inline@1" },
+        { "command": "taskHub.task.changes", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "inline@2" },
+        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "inline@3" },
+        { "command": "taskHub.task.goal", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@1" },
+        { "command": "taskHub.task.changes", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@2" },
+        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@3" }
       ],
       "editor/title": [
         { "command": "taskHub.log.pause", "when": "resourceScheme == taskhub-log && taskHub.logFollowing", "group": "navigation@1" },
