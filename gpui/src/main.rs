@@ -713,7 +713,7 @@ impl Board {
         let count = |s: &str| self.snap.tasks.iter().filter(|t| t.status == s).count();
         let needs: usize = NEEDS_USER.iter().map(|s| count(s)).sum();
         let age = if self.snap.fetched_at > 0.0 { data::ago(data::now() - self.snap.fetched_at) } else { "-".into() };
-        div().flex().items_center().gap_2().px_4().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(LINE))
+        div().flex().flex_wrap().items_center().gap_2().px_4().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(LINE))
             .child(div().text_color(rgb(ACCENT)).font_weight(gpui::FontWeight::BOLD).child("task-hub"))
             .children(STATUSES.iter().filter(|s| **s != "Done").map(|s| {
                 let n = count(s);
@@ -735,7 +735,7 @@ impl Board {
             range.map(|ix| {
                 let t = &this.snap.tasks[ix];
                 let selected = ix == this.selected;
-                div().id(ix).h(px(32.)).px_3().flex().items_center().gap_2().border_l_2()
+                div().id(ix).w_full().h(px(32.)).px_3().flex().items_center().gap_2().border_l_2()
                     .border_color(if selected { rgb(ACCENT) } else { rgba(0) })
                     .when(selected, |d| d.bg(rgb(LINE)))
                     .hover(|d| d.bg(rgba((LINE << 8) | 0x88)))
@@ -744,9 +744,9 @@ impl Board {
                         this.selected = ix;
                         cx.notify();
                     }))
-                    .child(div().w(px(40.)).text_color(rgb(MUTED)).child(format!("#{}", t.id)))
-                    .child(div().w(px(130.)).flex().child(badge(t.shown_status(), status_color(&t.status))))
-                    .child(div().flex_1().truncate().child(t.title.clone()))
+                    .child(div().w(px(40.)).flex_none().text_color(rgb(MUTED)).child(format!("#{}", t.id)))
+                    .child(div().w(px(130.)).flex_none().flex().child(badge(t.shown_status(), status_color(&t.status))))
+                    .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
                     .when(t.running, |d| d.child(badge("● running", 0xa6e3a1)))
             }).collect::<Vec<_>>()
         }))
@@ -780,18 +780,19 @@ impl Board {
             .child(div().flex().flex_col().gap_2().children(markdown::render(&t.doc, "details")))
     }
 
-    fn events(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn events(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div().h(px(180.)).flex_none().flex().flex_col().border_t_1().border_color(rgb(LINE)).bg(rgb(PANEL))
             .child(div().px_4().py_1().text_xs().text_color(rgb(MUTED)).child("EVENTS"))
-            .child(uniform_list("events", self.snap.events.len(), cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+            .child(uniform_list("events", self.snap.events.len(), cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
                 range.map(|ix| {
                     let e = &this.snap.events[ix];
-                    div().id(ix).h(px(24.)).px_4().flex().items_center().gap_3().text_sm()
+                    div().id(ix).w_full().h(px(24.)).px_4().flex().items_center().gap_3().text_sm()
                         .child(div().w(px(90.)).flex_none().text_color(rgb(MUTED)).child(e.time.clone()))
                         .child(div().w(px(40.)).flex_none().text_color(rgb(MUTED)).child(format!("#{}", e.id)))
                         .child(div().w(px(120.)).flex_none().flex().child(badge(e.event.clone(), status_color(&e.event))))
-                        .child(div().flex_1().truncate().child(e.title.clone()))
-                        .child(div().w(px(300.)).flex_none().truncate().text_xs().text_color(rgb(MUTED)).child(e.detail.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(e.title.clone()))
+                        .when(!narrow, |d| d.child(div().w(px(300.)).flex_none().truncate().text_xs().text_color(rgb(MUTED))
+                            .child(e.detail.clone())))
                 }).collect::<Vec<_>>()
             })).flex_1())
     }
@@ -803,13 +804,12 @@ impl Board {
     fn doc(&self, title: &SharedString, url: &str, doc: &Arc<Vec<markdown::Block>>) -> impl IntoElement {
         div().flex_1().min_h_0().flex().flex_col()
             .child(div().px_4().py_2().bg(rgb(PANEL)).border_b_1().border_color(rgb(LINE)).flex().gap_3()
-                .child(div().text_color(rgb(ACCENT)).child(title.clone()))
-                .child(div().flex_1())
-                .child(div().text_xs().text_color(rgb(MUTED)).child(url.to_string())))
+                .child(div().flex_1().min_w_0().truncate().text_color(rgb(ACCENT)).child(title.clone()))
+                .child(div().flex_none().max_w(relative(0.4)).truncate().text_xs().text_color(rgb(MUTED)).child(url.to_string())))
             .child(div().id("doc").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.doc_scroll)
                 // a reading column: long lines are hard to read, so at most ~760px wide, centered
                 .child(div().w_full().flex().justify_center().py_6()
-                    .child(div().w_full().max_w(px(760.)).px_6().flex().flex_col().gap_3().text_base()
+                    .child(div().w_full().min_w_0().max_w(px(760.)).px_6().flex().flex_col().gap_3().text_base()
                         .children(markdown::render(doc, "doc")))))
     }
 
@@ -1028,7 +1028,7 @@ impl Board {
         };
         div().flex().flex_col().gap_2()
             .child(self.comment.clone())
-            .child(div().flex().items_center().gap_2()
+            .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(button(Action::Approve, 0xa6e3a1))
                 .child(button(Action::SendBack, 0xfab387))
                 .child(button(Action::Note, ACCENT))
@@ -1133,7 +1133,7 @@ impl Render for Board {
                 .child(div().when(narrow, |d| d.h(relative(0.45)).w_full()).when(!narrow, |d| d.w(relative(0.5)).h_full())
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
-            .child(self.events(cx))
+            .child(self.events(narrow, cx))
             .child(self.footer("j/k move · enter decide (In review, Blocked, wait for merge) or issue · i issue · l log · b browser · r reload · q quit"))
     }
 }

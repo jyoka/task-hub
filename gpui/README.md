@@ -123,6 +123,10 @@ command the installed release does not have yet (`task comment` and `task send-b
 
 ## Things learned building it
 
+- **A narrow window needs `min_w_0` and full-width list rows.** As in CSS, a flex item does not shrink below its
+  content unless it has `min_w_0`, so a `flex_1().truncate()` title pushed the row past the window, and a centered
+  reading column wider than the window was cut on both sides. A `uniform_list` lays each row out on its own, so a row
+  without `w_full()` is as wide as its text. The text is clipped at its box without an ellipsis (gpui 0.2.2).
 - **Optimize dependencies in debug builds.** With gpui unoptimized, a key press took about 1 s to show. With
   `[profile.dev.package."*"] opt-level = 2` in `Cargo.toml`, it takes about 70 ms, measured key to screen. Zed's own
   repo does the same.
