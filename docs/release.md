@@ -67,11 +67,17 @@ task-hub の変更は、1 コミットごとではなく 1 リリースごとに
    そのタグのもので、作り方(`scripts/package.mjs`)は main のものを使うので、前のタグにも同じ名前で付けられます。
    「dry run」に印を付けると、作って確かめた `.vsix` をその実行の artifact に残すだけで、リリースは変えません
    (タグのほか、`main` のようなブランチでも試せます)。
+
+   同じ `release` が、macOS(Apple Silicon)でそのタグの `gpui/` から task-gpui(実験)を作り、
+   `task-gpui-aarch64-apple-darwin` としてリリースに付けます。Mac の人が Rust や Xcode なしで
+   入れるためで、`task update` は入れません([gpui/README.md](../gpui/README.md#install-the-binary-mac))。
+   「dry run」では、これもその実行の artifact に残すだけです。`gpui/` のない前のタグでは作らずに飛ばします。
 4. **確かめます。**
 
    ```
    git ls-remote --tags origin 'v*'                      # v0.7.0 が出ること
-   gh release view v0.7.0 -R jyoka/task-hub              # ノートが読めること。asset に task-hub-board-0.7.0.vsix があること
+   gh release view v0.7.0 -R jyoka/task-hub              # ノートが読めること。asset に task-hub-board-0.7.0.vsix と
+                                                         # task-gpui-aarch64-apple-darwin があること
    ```
 
 ## Windows を本物のボードで確かめる

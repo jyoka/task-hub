@@ -13,7 +13,7 @@ on:
         description: "The release's tag, e.g. v0.16.0 (with dry run, a branch such as main works too)"
         required: true
       dry_run:
-        description: "Dry run: build and check the VSIX and keep it as this run's artifact; attach nothing"
+        description: "Dry run: build and check the VSIX and task-gpui and keep them as this run's artifacts; attach nothing"
         type: boolean
         default: false
 permissions:
@@ -69,3 +69,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$VSIX" --clobber -R "$GITHUB_REPOSITORY"
+
+  # task-gpui (gpui/, an experiment) for Apple Silicon Macs on each release, so a Mac needs no Rust or Xcode to run it
+  # (gpui/README.md, "Install the binary"). Built at the release's tag; `task update` does not install it.
+  # runtime_shaders: gpui compiles its Metal shaders when the app starts, so the build needs no Metal Toolchain.
+  gpui-mac:
+    runs-on: macos-latest  # arm64
+    timeout-minutes: 45
+    permissions:
+      contents: write  # gh release upload
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      BIN: task-gpui-aarch64-apple-darwin
+    steps:
+      - name: Only a release tag is attached to
+        if: env.DRY_RUN != 'true'
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not a release tag (vX.Y.Z); use dry run for a branch"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: A tag before task-gpui has nothing to build
+        run: |
+          if [ ! -f gpui/Cargo.toml ]; then echo "::notice::$TAG has no gpui/: no task-gpui to attach"; echo "SKIP=true" >> "$GITHUB_ENV"; fi
+      - name: Build task-gpui
+        if: env.SKIP != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --manifest-path gpui/Cargo.toml --release --locked --features gpui/runtime_shaders
+          cp gpui/target/release/task-gpui "$BIN"
+          file "$BIN"
+          [ "$(lipo -archs "$BIN")" = arm64 ] || { echo "$BIN is not arm64"; exit 1; }
+          shasum -a 256 "$BIN"
+      - name: Keep it as this run's artifact (dry run)
+        if: env.SKIP != 'true' && env.DRY_RUN == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: task-gpui-mac
+          path: ${{ env.BIN }}
+          if-no-files-found: error
+      - name: Attach it to the release
+        if: env.SKIP != 'true' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$BIN" --clobber -R "$GITHUB_REPOSITORY"

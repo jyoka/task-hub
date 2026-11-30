@@ -4,8 +4,8 @@
   workflows, or Markdown the agents run on (worker/, skills/, ...) makes it a change for all the tests.
 - No base (a push to main, a run by hand) and no change run all the tests.
 - The docs tests named for tests/run.py are all there.
-- The release workflow attaches the board extension's VSIX to each published release (docs/release.md), with its
-  actions pinned to a commit, as a workflow that can write should.
+- The release workflow attaches the board extension's VSIX and the Mac task-gpui binary to each published release
+  (docs/release.md), with its actions pinned to a commit, as a workflow that can write should.
 - The workflows keep the jobs the branch rules and the merge queue wait for (macos test, windows test and
   standard-user): never skipped as a whole, never left out by a path filter, and only the docs tests step runs on
   docs alone.
@@ -179,19 +179,27 @@ class WorkflowTest(unittest.TestCase):
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
-    """.github/workflows/release.yml: the VSIX `task update` and the installers download (docs/kiro-ide.md 10)."""
+    """.github/workflows/release.yml: the VSIX `task update` and the installers download (docs/kiro-ide.md 10), and
+    task-gpui for Apple Silicon Macs (gpui/README.md)."""
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
 
-    def steps(self):
-        return ("\n" + self.text.split("\n    steps:\n", 1)[1]).split("\n      - ")[1:]
+    def job(self, name):
+        jobs = re.split(r"\n  (?=[\w-]+:\n)", "\n" + self.text.split("\njobs:\n", 1)[1])[1:]
+        [job] = [j for j in jobs if j.startswith(name + ":\n")]
+        return job
+
+    def steps(self, job="vsix"):
+        return ("\n" + self.job(job).split("\n    steps:\n", 1)[1]).split("\n      - ")[1:]
 
     def test_it_runs_on_a_published_release_or_by_hand_with_a_tag_and_a_dry_run(self):
         on = self.text.split("\njobs:\n", 1)[0]
         self.assertRegex(on, r"\n  release:\n    types: \[published\]\n")
         self.assertIn("  workflow_dispatch:", on)
         self.assertRegex(on, r"dry_run:\n(.*\n)*?        type: boolean\n        default: false\n")
-        self.assertIn("TAG: ${{ github.event.release.tag_name || inputs.tag }}", self.text)
-        self.assertIn("ref: ${{ env.TAG }}", self.text)  # built from the release's own commit
+        for job in ("vsix", "gpui-mac"):
+            with self.subTest(job):
+                self.assertIn("TAG: ${{ github.event.release.tag_name || inputs.tag }}", self.job(job))
+                self.assertIn("ref: ${{ env.TAG }}", self.job(job))  # built from the release's own commit
 
     def test_it_packages_the_tags_code_with_its_own_package_mjs(self):
         # an earlier tag's package.mjs did not version the VSIX after bin/task yet: this workflow's commit packages it
@@ -216,14 +224,43 @@ class ReleaseWorkflowTest(unittest.TestCase):
         [keep] = [s for s in self.steps() if "upload-artifact" in s]
         self.assertIn("if: env.DRY_RUN == 'true'", keep)
         self.assertIn("path: ${{ env.VSIX }}", keep)
-        self.assertIn("DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}", self.text)  # a release: never dry
+        for job in ("vsix", "gpui-mac"):  # a release: never dry
+            with self.subTest(job):
+                self.assertIn("DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}", self.job(job))
 
     def test_its_actions_are_pinned_to_a_commit(self):
         uses = re.findall(r"uses: (\S+)", self.text)
-        self.assertEqual(len(uses), 3)
+        self.assertEqual(len(uses), 5)
         for u in uses:
             with self.subTest(u):
                 self.assertRegex(u, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+
+    def test_a_release_tag_gets_task_gpui_for_apple_silicon(self):
+        job = self.job("gpui-mac")
+        self.assertIn("runs-on: macos-latest", job)
+        self.assertIn("BIN: task-gpui-aarch64-apple-darwin", job)  # the name gpui/README.md downloads
+        [build] = [s for s in self.steps("gpui-mac") if "cargo build" in s]
+        # no Metal Toolchain on the runner needed: gpui compiles its shaders when the app starts
+        self.assertIn("--release --locked --features gpui/runtime_shaders", build)
+        self.assertIn('[ "$(lipo -archs "$BIN")" = arm64 ]', build)
+        [guard] = [s for s in self.steps("gpui-mac") if s.startswith("name: Only a release tag")]
+        self.assertIn("if: env.DRY_RUN != 'true'", guard)
+        self.assertIn("^v[0-9]+\\.[0-9]+\\.[0-9]+$", guard)
+        [attach] = [s for s in self.steps("gpui-mac") if "gh release upload" in s]
+        self.assertIn("if: env.SKIP != 'true' && env.DRY_RUN != 'true'", attach)
+        self.assertIn('gh release upload "$TAG" "$BIN" --clobber', attach)
+        [keep] = [s for s in self.steps("gpui-mac") if "upload-artifact" in s]
+        self.assertIn("if: env.SKIP != 'true' && env.DRY_RUN == 'true'", keep)
+        self.assertIn("contents: write", job)
+
+    def test_a_tag_before_task_gpui_skips_it_instead_of_failing(self):
+        # a run by hand for an earlier tag still attaches its VSIX: the Mac job must not turn the run red
+        [skip] = [s for s in self.steps("gpui-mac") if "! -f gpui/Cargo.toml" in s]
+        self.assertIn('echo "SKIP=true" >> "$GITHUB_ENV"', skip)
+        for s in self.steps("gpui-mac"):
+            if "cargo build" in s or "upload" in s:
+                with self.subTest(s.split("\n", 1)[0]):
+                    self.assertIn("env.SKIP != 'true'", s)
 
 if __name__ == "__main__":
     unittest.main()
