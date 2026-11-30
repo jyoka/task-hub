@@ -224,7 +224,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         [keep] = [s for s in self.steps() if "upload-artifact" in s]
         self.assertIn("if: env.DRY_RUN == 'true'", keep)
         self.assertIn("path: ${{ env.VSIX }}", keep)
-        self.assertIn("DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}", self.text)  # a release: never dry
+        for job in ("vsix", "gpui-mac"):  # a release: never dry
+            with self.subTest(job):
+                self.assertIn("DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}", self.job(job))
 
     def test_its_actions_are_pinned_to_a_commit(self):
         uses = re.findall(r"uses: (\S+)", self.text)

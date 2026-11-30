@@ -188,7 +188,8 @@ chmod +x ~/.local/bin/task-gpui
 task-gpui
 ```
 
-To update, run the same `gh release download` again. If macOS refuses to open it (a file downloaded in
+To update, run the same `gh release download` again. Right after a release is published the binary is still being
+built for a while (`no assets match the file pattern`); try again later. If macOS refuses to open it (a file downloaded in
 a browser), run `xattr -d com.apple.quarantine ~/.local/bin/task-gpui` once.
 
 What the code already does for macOS and Windows:
