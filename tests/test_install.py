@@ -1352,6 +1352,9 @@ class InstallTest(unittest.TestCase):
 
     def test_tells_of_the_board_extension_and_never_stops_for_it(self):
         self.use_python3()
+        shutil.rmtree(self.root / "src")  # the real bin/task: stage 9 runs its `task _kiro-extension`
+        shutil.rmtree(self.root / "origin.git")
+        self.make_origin(task=TASK.read_text(), task_hub=TASK_HUB.read_text())
         ide = self.root / "ide/bin/kiro"  # Kiro with an older board extension (docs/kiro-ide.md, section 10)
         ide.parent.mkdir(parents=True)
         ide.write_text('#!/bin/sh\n[ "$1" = --list-extensions ] && echo jyoka.task-hub-board@0.0.1\nexit 0\n')
