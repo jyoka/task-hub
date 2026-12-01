@@ -2,7 +2,7 @@
 
 task-rs's board (`rust/`, ratatui) rebuilt with [GPUI](https://www.gpui.rs/), Zed's GPU UI framework, to learn it by
 comparison. The board reads the same local files as task-rs and never calls GitHub; only the decision view (below)
-reads an Issue's comments, and only when you open it. The app itself never writes to GitHub: its three
+reads an Issue's comments, and only when you open it. The app itself never writes to GitHub: its four
 [actions](#actions-and-the-comment-box) run the `task` CLI, which does. Not part of task-hub, not installed by
 `task update`, and `rust/` is untouched (the file reading in `src/data.rs` is a slimmed copy).
 
@@ -20,7 +20,7 @@ and redraws within a second when task-hub changes the local files.
 | Key | Does |
 |---|---|
 | j k, ↑ ↓ | Move between cards (lines, in the reader) |
-| Enter | In review, Blocked or wait for merge card: the [decision view](#the-decision-view). Other cards: the Issue as a document (markdown, in a reading column); j k and space scroll it |
+| Enter | In review, Blocked or wait for merge card: the [decision view](#the-decision-view). Backlog card: the same view, to [approve it](#approving-a-backlog-card). Other cards: the Issue as a document (markdown, in a reading column); j k and space scroll it |
 | i | Read the selected card's Issue (any status) |
 | l | Read the run's log (a virtualized list: a log of any length scrolls the same) |
 | b | Open the PR (or the Issue) in the browser |
@@ -33,8 +33,8 @@ The mouse works too: click a card. Under 1000 px wide, the details go under the 
 
 ## The decision view
 
-One screen to decide an In review, Blocked or wait for merge card from, for someone who does not read code. What matters comes first;
-the rest is folded away:
+One screen to decide an In review, Blocked or wait for merge card from, for someone who does not read code (a Backlog
+card opens it too, [to approve it](#approving-a-backlog-card)). What matters comes first; the rest is folded away:
 
 1. The header: status, how many other cards wait for a decision (`3 more to decide`), the automated review's verdict
    with its blocking / minor counts, and the PR link (click it)
@@ -60,6 +60,15 @@ the rest is folded away:
 | e, a, s, m | The comment box and the actions, [below](#actions-and-the-comment-box) |
 | Esc | Back to the board |
 
+### Approving a Backlog card
+
+Enter on a Backlog card opens the same view, with the card's Goal at the top in place of the report (a Backlog card
+has not run yet). The first button is **Approve (Ready)** (a) instead of Approve: it runs `task start <id>`, which
+moves the card to Ready and then checks the board, as `task` does. So the run starts on this machine at once when a
+slot is free (`[runner] parallel`) and the card waits for no other card; otherwise it stays Ready and `task watch`
+or the next `task` starts it. It asks first, as Approve does. Note (m) works here too; Send back does not apply.
+After it worked, the view moves on to the next In review, Blocked or wait for merge card, as after any action.
+
 The view reads the Issue's comments when it opens, on the background executor: first the copy saved last time
 (`~/.local/state/task-hub/task-gpui/comments-<owner>_<repo>-<number>.json`, the same shape as task-rs's), then GitHub
 through `gh api graphql` (a query, read only; the last 100 comments). The note at the top right says which you see:
@@ -69,17 +78,20 @@ why GitHub could not be read. The report is task-hub's latest `<!-- task-hub rep
 
 ### Actions and the comment box
 
-Under the decision view, always in sight: a comment box and three buttons. Each runs the installed `task` CLI as a
+Under the decision view, always in sight: a comment box and three buttons (the first is Approve, or Approve (Ready)
+on a Backlog card). Each runs the installed `task` CLI as a
 subprocess on the background executor (never the UI thread); all the logic stays in `bin/task`. A comment goes to
 `task` on stdin (`-`), never through a shell, so quotes, newlines and Japanese arrive as typed.
 
 | Action | Key | Runs | Applies to |
 |---|---|---|---|
 | Approve | a | `task merge <id>`: the PR joins the merge queue | In review or Blocked, with a PR |
+| Approve (Ready) | a | `task start <id>`: the card moves to Ready, and its run starts on this machine now when a slot is free and it waits for no other card (else `task watch` or the next `task` starts it) | Backlog (the button shows in place of Approve) |
 | Send back | s | `task send-back <id> -` with the box's text: the comment, then the card runs again with it | In review, wait for merge, Blocked |
 | Note | m | `task comment <id> -` with the box's text; nothing else changes | Any card |
 
-- Approve and Send back ask first: y or Enter (or Yes) runs it, Esc (or No) does not. Note runs at once.
+- Approve, Approve (Ready) and Send back ask first: y or Enter (or Yes) runs it, Esc (or No) does not. Note runs at
+  once.
 - Send back and Note need text in the box; with an empty box nothing runs. A button that does not apply is grey.
 - While it runs, the panel shows the command. After it, the board files are read again.
 - When it worked, the view moves on to the next card to decide: the next In review, Blocked or wait for merge card

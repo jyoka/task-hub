@@ -19,6 +19,13 @@ pub fn decides(status: &str) -> bool {
     matches!(status, "In review" | "Blocked" | "wait for merge")
 }
 
+/// The statuses whose Enter opens the decision view: those that wait for a decision, and Backlog, to approve (its
+/// Goal shown in place of a report). Backlog is not one of `decides`: after an action, the view moves on only to the
+/// cards that wait for a decision on a run's result.
+pub fn opens_decision(status: &str) -> bool {
+    decides(status) || status == "Backlog"
+}
+
 /// After a decision on the card at `current`, the card to decide next: the first one after it, in the board's order,
 /// that `needs` a decision, going round to the top after the last. None when no other card needs one. `current` is
 /// None when the card is not on the board any more: then the first one from the top.
@@ -384,6 +391,12 @@ mod next_tests {
         }
         for s in ["Backlog", "Ready", "In progress", "Done", ""] {
             assert!(!decides(s), "{s}");
+        }
+        for s in ["Backlog", "In review", "Blocked", "wait for merge"] {
+            assert!(opens_decision(s), "{s}");
+        }
+        for s in ["Ready", "In progress", "Done", ""] {
+            assert!(!opens_decision(s), "{s}");
         }
     }
 }
