@@ -14,7 +14,8 @@
 //!   9. a text input + IME     - the comment box (src/comment_box.rs) is its own Entity with its own focus and key
 //!                               context; the board's keys are bound in "Board && !CommentBox", so they type into it
 //!  10. a subprocess per action - Approve / Send back / Note run the `task` CLI on the background executor
-//!                               (src/actions.rs); the view shows what it printed, then reloads
+//!                               (src/actions.rs); the view shows what it printed, then reloads. When it worked,
+//!                               the view moves on to the next card to decide (data::next_to_decide)
 
 mod actions;
 mod comment_box;
@@ -24,7 +25,7 @@ mod report;
 
 use actions::Action;
 use comment_box::CommentBox;
-use data::{Snapshot, NEEDS_USER, STATUSES};
+use data::{decides, Snapshot, NEEDS_USER, STATUSES};
 use gpui::{
     actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, Entity,
     FocusHandle, KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle,
@@ -83,11 +84,6 @@ fn keymap() -> Vec<KeyBinding> {
     ];
     keys.extend(comment_box::keymap());
     keys
-}
-
-/// The statuses whose Enter opens the decision view.
-fn decides(status: &str) -> bool {
-    matches!(status, "In review" | "Blocked" | "wait for merge")
 }
 
 // ---------- colors (dark, Catppuccin-ish) ----------
@@ -253,6 +249,16 @@ enum Outcome {
 static SAVES: AtomicU64 = AtomicU64::new(0);
 static SAVED: Mutex<u64> = Mutex::new(0);
 
+/// The flash lines shown so far: each timer clears only its own.
+static FLASHES: AtomicU64 = AtomicU64::new(0);
+/// How long the last card's result stays over the next one.
+const FLASH: Duration = Duration::from_secs(8);
+
+/// A card's `owner/repo#num`: the decision view's key, the same across reloads.
+fn card_key(t: &data::Task) -> String {
+    format!("{}#{}", t.issues, t.num)
+}
+
 struct Board {
     snap: Snapshot,
     selected: usize,
@@ -266,6 +272,9 @@ struct Board {
     /// another card's decision view empties it.
     comment: Entity<CommentBox>,
     draft_for: String,
+    /// The last card's green result, one line over the next card's decision view (or the board) for a few seconds
+    /// after the view moved on. The number tells a newer one from the one a timer is about to clear.
+    flash: Option<(u64, SharedString)>,
     reloads: u64,
     /// Held so it lives as long as the Board: dropping a gpui Task cancels it.
     _watcher: Task<()>,
@@ -284,6 +293,7 @@ impl Board {
             decision: None,
             comment: cx.new(|cx| CommentBox::new("Write a comment: Send back (s) runs the card again with it, Note (m) only records it. Enter: new line · Esc: leave the box", cx)),
             draft_for: String::new(),
+            flash: None,
             reloads: 1,
             _watcher: Self::watch(cx),
         }
@@ -329,6 +339,42 @@ impl Board {
 
     fn task(&self) -> Option<&data::Task> {
         self.snap.tasks.get(self.selected)
+    }
+
+    /// How many cards wait for a decision, the card `key` left out (the decision view's "N more to decide").
+    fn left_to_decide(&self, key: &str) -> usize {
+        self.snap.tasks.iter().filter(|t| decides(&t.status) && card_key(t) != key).count()
+    }
+
+    /// Where the view goes after an action on the card `key` (`data::after_action`): the next card down `order`
+    /// (the board as it was shown, keys top to bottom) that waits for a decision in the current snapshot. An
+    /// `After::Open` here holds the card's index in the snapshot.
+    fn after_action(&self, worked: bool, order: &[String], key: &str) -> data::After {
+        let at = |k: &str| self.snap.tasks.iter().position(|t| card_key(t) == k);
+        // cards that came onto the board since: after the ones that were shown
+        let mut order = order.to_vec();
+        order.extend(self.snap.tasks.iter().map(card_key).filter(|k| !order.contains(k)).collect::<Vec<_>>());
+        let needs: Vec<bool> = order.iter().map(|k| at(k).is_some_and(|ix| decides(&self.snap.tasks[ix].status))).collect();
+        let current = order.iter().position(|k| k == key);
+        match data::after_action(worked, &needs, current) {
+            data::After::Open(i) => at(&order[i]).map_or(data::After::Board, data::After::Open),
+            other => other,
+        }
+    }
+
+    /// Shows the line over the view for a few seconds.
+    fn show_flash(&mut self, line: String, cx: &mut Context<Self>) {
+        let n = FLASHES.fetch_add(1, Ordering::SeqCst);
+        self.flash = Some((n, line.into()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |board, cx| {
+                if board.flash.as_ref().is_some_and(|(m, _)| *m == n) {
+                    board.flash = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     // ---------- action handlers: plain methods, wired up in render() with cx.listener ----------
@@ -447,7 +493,7 @@ impl Board {
     /// Opens the view at once (the card's own fields), then reads the comments on the background executor: the
     /// cached copy first, then GitHub. The board itself never reads the network; only this does, when asked.
     fn open_decision(&mut self, t: data::Task, cx: &mut Context<Self>) {
-        let key = format!("{}#{}", t.issues, t.num);
+        let key = card_key(&t);
         let (issues, num, task_key) = (t.issues.clone(), t.num, key.clone());
         let load = cx.spawn(async move |this, cx| {
             let k = task_key.clone();
@@ -663,13 +709,16 @@ impl Board {
         cx.notify();
     }
 
-    /// Runs `task <action> <id>` on the background executor (never the UI thread), then shows what it printed,
-    /// loads the board files again and reads the comments again. Detached, not held by the view: a command that
-    /// started finishes even if you leave the view; its result is then shown only if you are back on that card.
+    /// Runs `task <action> <id>` on the background executor (never the UI thread), then loads the board files
+    /// again. When it worked and the view is still on the card, the view moves on to the next card to decide
+    /// (`decide_next`); when it failed, it shows what `task` printed and reads the comments again. Detached, not
+    /// held by the view: a command that started finishes even if you leave the view; its result is then shown only
+    /// if you are back on that card.
     fn start_action(&mut self, action: Action, text: String, cx: &mut Context<Self>) {
         let Some(d) = self.decision.as_mut() else { return };
         let Ok(text) = actions::text_for(action, &text) else { return };
         let (id, key) = (d.task.id.clone(), d.key.clone());
+        let card = id.clone();
         d.running = Some(action);
         d.outcome = None;
         let program = actions::program();
@@ -679,11 +728,19 @@ impl Board {
                 (r, data::load())
             }).await;
             let _ = this.update(cx, |board, cx| {
+                let shown: Vec<String> = board.snap.tasks.iter().map(card_key).collect(); // the order on screen
                 board.apply(snap);
                 if result.is_ok() && action.takes_text() && board.draft_for == key {
                     board.comment.update(cx, |b, cx| b.clear(cx)); // posted: the box is empty for the next one
                 }
-                let fresh = board.snap.tasks.iter().find(|t| format!("{}#{}", t.issues, t.num) == key).cloned();
+                // the green line, kept to one: what `task` printed first
+                let done = result.as_ref().ok().map(|out| {
+                    match out.lines().map(str::trim).find(|l| !l.is_empty()) {
+                        Some(first) => format!("✓ #{card} {}: done · {first}", action.label()),
+                        None => format!("✓ #{card} {}: done", action.label()),
+                    }
+                });
+                let fresh = board.snap.tasks.iter().find(|t| card_key(t) == key).cloned();
                 let here = board.decision.as_ref().is_some_and(|d| d.key == key);
                 if let Some(d) = board.decision.as_mut().filter(|d| d.key == key) {
                     d.running = None;
@@ -695,11 +752,34 @@ impl Board {
                     eprintln!("task-gpui: {} on {key} failed: {e}", action.label());
                 }
                 if here && matches!(board.mode, Mode::Decision) {
-                    board.reread(cx); // the new comment, as GitHub has it now
+                    match board.after_action(done.is_some(), &shown, &key) {
+                        data::After::Stay => board.reread(cx), // failed: stay, with the comments as GitHub has them now
+                        next => board.decide_next(next, done.unwrap_or_default(), cx),
+                    }
                 }
                 cx.notify();
             });
         }).detach();
+        cx.notify();
+    }
+
+    /// After an action worked: the next card to decide opens, with `done`, the last card's result, in one line over
+    /// it. When no other card waits for a decision, the board, with the same line.
+    fn decide_next(&mut self, next: data::After, done: String, cx: &mut Context<Self>) {
+        match next {
+            data::After::Open(ix) => {
+                self.selected = ix;
+                self.list_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+                let t = self.snap.tasks[ix].clone();
+                self.show_flash(done, cx);
+                self.open_decision(t, cx);
+            }
+            _ => {
+                self.show_flash(format!("{done} · nothing else to decide"), cx);
+                self.mode = Mode::Board;
+                self.decision = None;
+            }
+        }
         cx.notify();
     }
 
@@ -797,6 +877,15 @@ impl Board {
             })).flex_1())
     }
 
+    /// The last card's result, one green line at the top, after the decision view moved on (`show_flash`).
+    fn flash_bar(&self) -> Option<gpui::AnyElement> {
+        const GREEN: u32 = 0xa6e3a1;
+        self.flash.as_ref().map(|(_, line)| {
+            div().flex_none().w_full().min_w_0().px_4().py_1().bg(tint(GREEN)).border_b_1().border_color(rgb(GREEN))
+                .text_color(rgb(GREEN)).truncate().child(line.clone()).into_any_element()
+        })
+    }
+
     fn footer(&self, hint: &'static str) -> impl IntoElement {
         div().px_4().py_1().text_xs().text_color(rgb(MUTED)).bg(rgb(PANEL)).border_t_1().border_color(rgb(LINE)).child(hint)
     }
@@ -818,6 +907,7 @@ impl Board {
     /// Every section is a direct child of the scroll column, so `ScrollHandle::scroll_to_item` can reach an item.
     fn decision_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.action_panel(window, cx);
+        let left = self.decision.as_ref().map_or(0, |d| self.left_to_decide(&d.key));
         let Some(d) = self.decision.as_mut() else { return div().into_any_element() };
         let t = &d.task;
         let parsed = d.loaded.as_ref().and_then(|l| l.report.as_ref());
@@ -846,8 +936,11 @@ impl Board {
                     .child(format!("#{} {}", t.id, t.title)))
                 .child(div().flex_1())
                 .child(div().text_xs().text_color(rgb(MUTED)).flex_none().child(d.note.clone())))
-            .child(div().flex().items_center().gap_2()
+            .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(badge(t.status.clone(), status_color(&t.status)))
+                // how many other cards wait for a decision: an action that works moves on to the next
+                .child(div().id("dv-left").flex_none().text_xs().text_color(rgb(if left > 0 { 0xf9e2af } else { MUTED }))
+                    .child(if left > 0 { format!("{left} more to decide") } else { "no other card to decide".into() }))
                 .children(verdict.as_ref().map(|v| badge(format!("review: {}", v.verdict), verdict_color(&v.verdict))))
                 .children(counts.map(|c| div().text_xs().text_color(rgb(MUTED)).child(c)))
                 .child(if pr.is_empty() {
@@ -1107,6 +1200,7 @@ impl Render for Board {
         if matches!(self.mode, Mode::Decision) {
             let typing = self.comment.read(cx).focus_handle.is_focused(window);
             return root
+                .children(self.flash_bar())
                 .child(self.decision_view(window, cx))
                 .child(self.footer(if typing {
                     "comment box: keys type into it · enter new line · ctrl-v paste · esc leave the box (the text stays)"
@@ -1128,7 +1222,8 @@ impl Render for Board {
 
         // 7. responsive layout: under 1000px wide the details go under the list, as in task-rs's TUI
         let narrow = window.viewport_size().width < px(1000.);
-        root.child(self.header())
+        root.children(self.flash_bar())
+            .child(self.header())
             .child(div().flex_1().min_h_0().flex().when(narrow, |d| d.flex_col())
                 .child(div().when(narrow, |d| d.h(relative(0.45)).w_full()).when(!narrow, |d| d.w(relative(0.5)).h_full())
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))

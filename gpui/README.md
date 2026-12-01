@@ -36,7 +36,8 @@ The mouse works too: click a card. Under 1000 px wide, the details go under the 
 One screen to decide an In review, Blocked or wait for merge card from, for someone who does not read code. What matters comes first;
 the rest is folded away:
 
-1. The header: status, the automated review's verdict with its blocking / minor counts, and the PR link (click it)
+1. The header: status, how many other cards wait for a decision (`3 more to decide`), the automated review's verdict
+   with its blocking / minor counts, and the PR link (click it)
 2. `## Blocked`: what the run needs from you, in a red box, when there is one
 3. Summary
 4. How to check it yourself: the steps to see the result yourself. Older reports do not have it; then it is left out
@@ -80,10 +81,13 @@ subprocess on the background executor (never the UI thread); all the logic stays
 
 - Approve and Send back ask first: y or Enter (or Yes) runs it, Esc (or No) does not. Note runs at once.
 - Send back and Note need text in the box; with an empty box nothing runs. A button that does not apply is grey.
-- While it runs, the panel shows the command. Then it shows what `task` printed: green when it worked, red with
-  `task`'s `error:` and `help:` lines when it did not. After it, the board files are read again and the view reads the
-  comments again, so a Note shows up in Comments. A Note or Send back that worked empties the box; a failed one
-  keeps the text.
+- While it runs, the panel shows the command. After it, the board files are read again.
+- When it worked, the view moves on to the next card to decide: the next In review, Blocked or wait for merge card
+  down the board, going round to the top after the last. Over that card, one green line says what the last one came
+  to (`✓ #12 Note: done · ...`) for a few seconds. When no other card waits for a decision, the board opens, with the
+  same line. A Note or Send back that worked empties the box.
+- When it failed, the view stays on the card and shows `task`'s `error:` and `help:` lines in red, then reads the
+  comments again. The box keeps the text.
 - One command at a time. It finishes even if you leave the view; a command that runs for 5 minutes is stopped.
 
 The comment box is many lines; long lines wrap at its width.
@@ -117,7 +121,7 @@ command the installed release does not have yet (`task comment` and `task send-b
 | Actions + keymap + focus | `actions!`, `keymap()`, `key_context` + `track_focus` + `on_action` | `match key.code` in the loop |
 | Async off the UI thread | `Board::watch`: `cx.spawn` + `background_executor().spawn` | Polling in the loop |
 | Async on demand | `Board::open_decision`: the cached comments, then GitHub, each on the background executor; the view holds the `Task`, so Esc cancels it | `fetch_comments` on a thread |
-| A subprocess per action | `Board::start_action`: `actions::run` on the background executor, the result back on the UI thread; detached, so leaving the view does not stop it | - |
+| A subprocess per action | `Board::start_action`: `actions::run` on the background executor, the result back on the UI thread; detached, so leaving the view does not stop it. Then `Board::decide_next` opens the next card (`data::next_to_decide`, plain Rust with tests) | - |
 | A text input | `src/comment_box.rs`: its own Entity, focus handle and key context (`CommentBox`); an `Element` that shapes and wraps the text, and `EntityInputHandler` for typing and the IME | - |
 | Virtualized lists | `uniform_list` for cards, events, reader | Slices the visible range by hand |
 | Layout | Flexbox via methods (`.flex().flex_col().w(relative(0.5))`) | `Layout::split` |

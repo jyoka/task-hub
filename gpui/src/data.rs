@@ -14,6 +14,37 @@ use std::{env, fs};
 pub const STATUSES: [&str; 7] = ["Backlog", "Ready", "In progress", "In review", "wait for merge", "Blocked", "Done"];
 pub const NEEDS_USER: [&str; 3] = ["Backlog", "In review", "Blocked"];
 
+/// The statuses that wait for your decision: Enter opens their decision view.
+pub fn decides(status: &str) -> bool {
+    matches!(status, "In review" | "Blocked" | "wait for merge")
+}
+
+/// After a decision on the card at `current`, the card to decide next: the first one after it, in the board's order,
+/// that `needs` a decision, going round to the top after the last. None when no other card needs one. `current` is
+/// None when the card is not on the board any more: then the first one from the top.
+pub fn next_to_decide(needs: &[bool], current: Option<usize>) -> Option<usize> {
+    let start = current.map_or(0, |c| c + 1);
+    (0..needs.len()).map(|i| (start + i) % needs.len()).find(|&i| needs[i] && Some(i) != current)
+}
+
+/// Where the decision view goes after an action on its card.
+#[derive(Debug, PartialEq, Eq)]
+pub enum After {
+    /// It failed: stay on the card, with what `task` printed and the text in the box.
+    Stay,
+    /// It worked: the card at this index (in `needs`) is the next to decide.
+    Open(usize),
+    /// It worked, and no other card waits for a decision: back to the board.
+    Board,
+}
+
+pub fn after_action(worked: bool, needs: &[bool], current: Option<usize>) -> After {
+    if !worked {
+        return After::Stay;
+    }
+    next_to_decide(needs, current).map_or(After::Board, After::Open)
+}
+
 #[derive(Clone, Debug)]
 pub struct Task {
     pub id: String,
@@ -303,6 +334,58 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod next_tests {
+    use super::*;
+
+    #[test]
+    fn the_next_card_to_decide_is_the_next_one_down_that_needs_a_decision() {
+        // In review, Ready, Blocked, wait for merge: from the first, the Ready card is skipped
+        let needs = [true, false, true, true];
+        assert_eq!(next_to_decide(&needs, Some(0)), Some(2));
+        assert_eq!(next_to_decide(&needs, Some(2)), Some(3));
+    }
+
+    #[test]
+    fn after_the_last_it_goes_round_to_the_top() {
+        let needs = [false, true, false, true, false];
+        assert_eq!(next_to_decide(&needs, Some(3)), Some(1));
+        assert_eq!(next_to_decide(&needs, Some(4)), Some(1));
+    }
+
+    #[test]
+    fn none_when_no_other_card_needs_a_decision() {
+        // the current card itself still needs one (an Approve leaves it in wait for merge): not offered again
+        assert_eq!(next_to_decide(&[false, true, false], Some(1)), None);
+        assert_eq!(next_to_decide(&[false, false], Some(0)), None);
+        assert_eq!(next_to_decide(&[], None), None);
+    }
+
+    #[test]
+    fn a_card_gone_from_the_board_starts_from_the_top() {
+        assert_eq!(next_to_decide(&[false, true, true], None), Some(1));
+    }
+
+    #[test]
+    fn a_failed_action_stays_and_one_that_worked_moves_on() {
+        let needs = [true, false, true];
+        assert_eq!(after_action(false, &needs, Some(0)), After::Stay);
+        assert_eq!(after_action(true, &needs, Some(0)), After::Open(2));
+        assert_eq!(after_action(true, &needs, Some(2)), After::Open(0));
+        assert_eq!(after_action(true, &[true, false], Some(0)), After::Board);
+    }
+
+    #[test]
+    fn which_statuses_wait_for_a_decision() {
+        for s in ["In review", "Blocked", "wait for merge"] {
+            assert!(decides(s), "{s}");
+        }
+        for s in ["Backlog", "Ready", "In progress", "Done", ""] {
+            assert!(!decides(s), "{s}");
+        }
+    }
 }
 
 #[cfg(test)]
