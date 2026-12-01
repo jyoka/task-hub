@@ -1,9 +1,10 @@
 //! The decision view's data: an Issue's comments (read from GitHub on demand, cached on disk), task-hub's latest
-//! report comment split into its parts, and the Please review ticks kept on this machine.
+//! report comment split into its parts, the PR's changed files (its size), and the Please review ticks kept on this
+//! machine.
 //!
 //! Plain Rust, no GPUI: it runs on the background executor (see `Board::open_decision`), and the tests below read it
 //! without a window. The report format is docs/task-format.md's; bin/task_hub.py's digest() reads the same parts.
-//! Read only toward GitHub: `gh api graphql` with a query, never a mutation.
+//! Read only toward GitHub: `gh api graphql` with a query, never a mutation, and `gh pr view` for a PR's changes.
 
 use crate::data::{now, state};
 use serde_json::Value;
@@ -278,21 +279,29 @@ pub fn saved_comments(issues: &str, number: u64) -> Option<Comments> {
     comments_from(&saved, issues, number)
 }
 
-/// `gh api graphql` with a query (read only). TASK_GH replaces `gh`, as in task-rs, for a fake in a test.
-fn graphql(query: &str, vars: &[(&str, &str, bool)]) -> Result<Value, String> {
+/// Runs `gh` with `args` and returns what it printed (read-only calls only). TASK_GH replaces `gh`, as in task-rs,
+/// for a fake in a test. On failure, gh's last error line.
+fn gh(args: &[String]) -> Result<Vec<u8>, String> {
     let gh = env::var("TASK_GH").unwrap_or_else(|_| "gh".into());
     let mut cmd = Command::new(gh);
     cmd.env("PATH", crate::data::child_path()); // where gh is when the app has no shell PATH (Homebrew, ~/.local/bin)
-    cmd.args(["api", "graphql", "-f", &format!("query={query}")]);
-    for (k, v, number) in vars {
-        cmd.args([if *number { "-F" } else { "-f" }, &format!("{k}={v}")]);
-    }
+    cmd.args(args);
     let o = cmd.output().map_err(|e| format!("cannot run gh: {e}"))?;
     if !o.status.success() {
         let err = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).to_string();
         return Err(err.trim().lines().last().unwrap_or("gh failed").to_string());
     }
-    let v: Value = serde_json::from_slice(&o.stdout).map_err(|e| format!("gh printed no JSON: {e}"))?;
+    Ok(o.stdout)
+}
+
+/// `gh api graphql` with a query (read only).
+fn graphql(query: &str, vars: &[(&str, &str, bool)]) -> Result<Value, String> {
+    let mut args: Vec<String> = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}")];
+    for (k, v, number) in vars {
+        args.push(if *number { "-F" } else { "-f" }.into());
+        args.push(format!("{k}={v}"));
+    }
+    let v: Value = serde_json::from_slice(&gh(&args)?).map_err(|e| format!("gh printed no JSON: {e}"))?;
     Ok(v["data"].clone())
 }
 
@@ -319,6 +328,51 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+// ---------- the PR's changes: GitHub, read only ----------
+
+/// One changed file of a PR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// How big a PR is: `gh pr view --json files,additions,deletions,changedFiles`. `files` can be shorter than
+/// `changed_files` (gh lists at most the first 100); the view then says how many it shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrDiff {
+    pub changed_files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    pub files: Vec<FileChange>,
+}
+
+/// Reads gh's JSON (`{"additions", "deletions", "changedFiles", "files": [{"path", "additions", "deletions"}]}`).
+/// Plain, so `cargo test` checks it: an error, not a guess, when it is not that shape.
+pub fn parse_pr_diff(json: &[u8]) -> Result<PrDiff, String> {
+    let v: Value = serde_json::from_slice(json).map_err(|e| format!("gh printed no JSON: {e}"))?;
+    let num = |o: &Value, k: &str| o[k].as_u64().ok_or_else(|| format!("no \"{k}\" in gh's answer"));
+    let files = match &v["files"] {
+        Value::Null => vec![],
+        Value::Array(list) => list.iter().map(|f| Ok(FileChange {
+            path: f["path"].as_str().ok_or("a file without a path in gh's answer")?.to_string(),
+            additions: num(f, "additions")?,
+            deletions: num(f, "deletions")?,
+        })).collect::<Result<_, String>>()?,
+        _ => return Err("\"files\" in gh's answer is not a list".into()),
+    };
+    Ok(PrDiff { changed_files: num(&v, "changedFiles")?, additions: num(&v, "additions")?,
+                deletions: num(&v, "deletions")?, files })
+}
+
+/// Reads a PR's changed files and line counts from GitHub (one `gh pr view`, read only). `pr` is the PR's URL, so
+/// it needs no repository checked out here.
+pub fn fetch_pr_diff(pr: &str) -> Result<PrDiff, String> {
+    let args = ["pr", "view", pr, "--json", "files,additions,deletions,changedFiles"].map(String::from);
+    parse_pr_diff(&gh(&args)?)
 }
 
 // ---------- the Please review ticks: this machine only, per task and per report ----------
@@ -469,6 +523,38 @@ PR: https://github.com/you/app/pull/41
         assert_eq!(c.list[1].author, "ghost");
         assert_eq!(c.latest_report().unwrap().created_at, "2026-11-03T00:00:00Z");
         assert!(comments_from(&saved, "o/r", 8).is_none(), "another Issue's file is not this one's");
+    }
+
+    #[test]
+    fn a_pr_diff() {
+        let json = br#"{"additions": 120, "changedFiles": 3, "deletions": 40, "files": [
+            {"path": "gpui/src/main.rs", "additions": 100, "deletions": 30, "changeType": "MODIFIED"},
+            {"path": "gpui/README.md", "additions": 20, "deletions": 0},
+            {"path": "old.txt", "additions": 0, "deletions": 10}]}"#;
+        let d = parse_pr_diff(json).unwrap();
+        assert_eq!((d.changed_files, d.additions, d.deletions), (3, 120, 40));
+        assert_eq!(d.files[0], FileChange { path: "gpui/src/main.rs".into(), additions: 100, deletions: 30 });
+        assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                   ["gpui/src/main.rs", "gpui/README.md", "old.txt"]);
+    }
+
+    #[test]
+    fn a_pr_diff_with_no_files() {
+        let d = parse_pr_diff(br#"{"additions": 0, "changedFiles": 0, "deletions": 0, "files": []}"#).unwrap();
+        assert_eq!(d, PrDiff::default());
+        // gh leaves "files" out when asked only for the counts: still no files, not an error
+        assert_eq!(parse_pr_diff(br#"{"additions": 0, "changedFiles": 0, "deletions": 0}"#).unwrap(), PrDiff::default());
+    }
+
+    #[test]
+    fn a_broken_pr_diff_is_an_error() {
+        assert!(parse_pr_diff(b"").unwrap_err().starts_with("gh printed no JSON"));
+        assert!(parse_pr_diff(b"{\"additions\": 1,").unwrap_err().starts_with("gh printed no JSON"));
+        assert!(parse_pr_diff(b"[]").unwrap_err().contains("changedFiles"));
+        assert!(parse_pr_diff(br#"{"additions": 1, "changedFiles": 1, "deletions": 0, "files": [{"additions": 1}]}"#)
+            .unwrap_err().contains("path"));
+        assert!(parse_pr_diff(br#"{"additions": 1, "changedFiles": 1, "deletions": 0, "files": "x"}"#)
+            .unwrap_err().contains("not a list"));
     }
 
     #[test]
