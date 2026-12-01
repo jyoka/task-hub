@@ -20,8 +20,8 @@ and redraws within a second when task-hub changes the local files.
 | Key | Does |
 |---|---|
 | j k, ↑ ↓ | Move between cards (lines, in the reader) |
-| Enter | In review, Blocked or wait for merge card: the [decision view](#the-decision-view). Backlog card: the same view, to [approve it](#approving-a-backlog-card). Other cards: the Issue as a document (markdown, in a reading column); j k and space scroll it |
-| i | Read the selected card's Issue (any status) |
+| Enter | In review, Blocked or wait for merge card: the [decision view](#the-decision-view). Backlog card: the same view, to [approve it](#approving-a-backlog-card). Other cards (Ready, In progress, Done): the same view, to [write a note](#a-note-on-any-card) |
+| i | Read the selected card's Issue as a document (any status; markdown, in a reading column); j k and space scroll it |
 | l | Read the run's log (a virtualized list: a log of any length scrolls the same) |
 | b | Open the PR (or the Issue) in the browser |
 | space, PgUp, PgDn, g, G | Page, top, bottom |
@@ -34,7 +34,8 @@ The mouse works too: click a card. Under 1000 px wide, the details go under the 
 ## The decision view
 
 One screen to decide an In review, Blocked or wait for merge card from, for someone who does not read code (a Backlog
-card opens it too, [to approve it](#approving-a-backlog-card)). What matters comes first; the rest is folded away:
+card opens it too, [to approve it](#approving-a-backlog-card), and any other card [for a note](#a-note-on-any-card)).
+What matters comes first; the rest is folded away:
 
 1. The header: status, how many other cards wait for a decision (`3 more to decide`), the automated review's verdict
    with its blocking / minor counts, and the PR link (click it)
@@ -69,6 +70,15 @@ slot is free (`[runner] parallel`) and the card waits for no other card; otherwi
 or the next `task` starts it. It asks first, as Approve does. Note (m) works here too; Send back does not apply.
 After it worked, the view moves on to the next In review, Blocked or wait for merge card, as after any action.
 
+### A note on any card
+
+Enter on any other card (Ready, In progress, Done) opens the same view for a Note only: to tell a running agent
+something, or to leave a memo on a card. The card's Goal is at the top and its comments are open under it (an
+earlier run's report is one of them, not a checklist). Under them are the comment box and one button, **Note** (m):
+Approve and Send back do not apply to these cards, so they are not shown. After a Note worked, the view stays on the
+card and reads the comments again, so the note shows at the bottom of the list. It does not move on to the next card
+to decide.
+
 The view reads the Issue's comments when it opens, on the background executor: first the copy saved last time
 (`~/.local/state/task-hub/task-gpui/comments-<owner>_<repo>-<number>.json`, the same shape as task-rs's), then GitHub
 through `gh api graphql` (a query, read only; the last 100 comments). The note at the top right says which you see:
@@ -79,7 +89,8 @@ why GitHub could not be read. The report is task-hub's latest `<!-- task-hub rep
 ### Actions and the comment box
 
 Under the decision view, always in sight: a comment box and three buttons (the first is Approve, or Approve (Ready)
-on a Backlog card). Each runs the installed `task` CLI as a
+on a Backlog card). A card not to decide or approve (Ready, In progress, Done) gets the same box with the Note
+button only ([above](#a-note-on-any-card)). So you can write a note from any card. Each runs the installed `task` CLI as a
 subprocess on the background executor (never the UI thread); all the logic stays in `bin/task`. A comment goes to
 `task` on stdin (`-`), never through a shell, so quotes, newlines and Japanese arrive as typed.
 
@@ -88,7 +99,7 @@ subprocess on the background executor (never the UI thread); all the logic stays
 | Approve | a | `task merge <id>`: the PR joins the merge queue | In review or Blocked, with a PR |
 | Approve (Ready) | a | `task start <id>`: the card moves to Ready, and its run starts on this machine now when a slot is free and it waits for no other card (else `task watch` or the next `task` starts it) | Backlog (the button shows in place of Approve) |
 | Send back | s | `task send-back <id> -` with the box's text: the comment, then the card runs again with it | In review, wait for merge, Blocked |
-| Note | m | `task comment <id> -` with the box's text; nothing else changes | Any card |
+| Note | m | `task comment <id> -` with the box's text; nothing else changes | Any card (the only button on Ready, In progress and Done) |
 
 - Approve, Approve (Ready) and Send back ask first: y or Enter (or Yes) runs it, Esc (or No) does not. Note runs at
   once.
@@ -97,7 +108,8 @@ subprocess on the background executor (never the UI thread); all the logic stays
 - When it worked, the view moves on to the next card to decide: the next In review, Blocked or wait for merge card
   down the board, going round to the top after the last. Over that card, one green line says what the last one came
   to (`✓ #12 Note: done · ...`) for a few seconds. When no other card waits for a decision, the board opens, with the
-  same line. A Note or Send back that worked empties the box.
+  same line. A Note or Send back that worked empties the box. A Note on a Ready, In progress or Done card is the
+  exception: the view stays on the card and reads the comments again, so the note shows there.
 - When it failed, the view stays on the card and shows `task`'s `error:` and `help:` lines in red, then reads the
   comments again. The box keeps the text.
 - One command at a time. It finishes even if you leave the view; a command that runs for 5 minutes is stopped.

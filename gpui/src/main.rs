@@ -9,7 +9,7 @@
 //!   5. render()               - rebuilds the whole element tree from state, every time (cheap: elements are throwaway)
 //!   6. uniform_list           - virtualized: only the visible rows are built, so a 50k-line log costs the same as 50
 //!   7. flexbox styling        - Tailwind-like methods, laid out by Taffy; the narrow layout is one `.when(narrow, ..)`
-//!   8. on-demand async        - the decision view reads comments when it opens: the cached copy first, then GitHub,
+//!   8. on-demand async        - the card view reads comments when it opens: the cached copy first, then GitHub,
 //!                               both on the background executor; the Task is held by the view, so leaving cancels it
 //!   9. a text input + IME     - the comment box (src/comment_box.rs) is its own Entity with its own focus and key
 //!                               context; the board's keys are bound in "Board && !CommentBox", so they type into it
@@ -128,7 +128,8 @@ enum Mode {
     /// `from_decision`: opened from the decision view, so Esc and i go back there, not to the board.
     Doc { title: SharedString, url: String, doc: Arc<Vec<markdown::Block>>, from_decision: bool },
     /// An In review, Blocked or wait for merge card's result, to decide from, or a Backlog card's Goal, to approve.
-    /// Its state is `Board::decision`.
+    /// Any other card (Ready, In progress, Done) opens it too, for a Note only: its Goal and comments, the box and
+    /// Note (`Decision::note_only`). Its state is `Board::decision`.
     Decision,
 }
 
@@ -222,8 +223,14 @@ impl Decision {
         self.cursor = self.cursor.min(self.items().saturating_sub(1));
     }
 
+    /// A card that is not one to decide or approve (Ready, In progress, Done): the view is for a Note only. Its
+    /// Goal and comments show; an older run's report is only one of the comments, not a checklist to decide from.
+    fn note_only(&self) -> bool {
+        !opens_decision(&self.task.status)
+    }
+
     fn parsed(&self) -> Option<&Parsed> {
-        self.loaded.as_ref().and_then(|l| l.report.as_ref())
+        self.loaded.as_ref().and_then(|l| l.report.as_ref()).filter(|_| !self.note_only())
     }
 
     fn items(&self) -> usize {
@@ -255,6 +262,10 @@ static SAVED: Mutex<u64> = Mutex::new(0);
 static FLASHES: AtomicU64 = AtomicU64::new(0);
 /// How long the last card's result stays over the next one.
 const FLASH: Duration = Duration::from_secs(8);
+
+/// The comment box's grey text on a card to decide or approve, and on any other card (Note only).
+const BOX_HINT: &str = "Write a comment: Send back (s) runs the card again with it, Note (m) only records it. Enter: new line · Esc: leave the box";
+const BOX_HINT_NOTE: &str = "Write a note for the Issue: Note (m) records it, nothing else changes. Enter: new line · Esc: leave the box";
 
 /// A card's `owner/repo#num`: the decision view's key, the same across reloads.
 fn card_key(t: &data::Task) -> String {
@@ -293,7 +304,7 @@ impl Board {
             reader_scroll: UniformListScrollHandle::new(),
             doc_scroll: ScrollHandle::new(),
             decision: None,
-            comment: cx.new(|cx| CommentBox::new("Write a comment: Send back (s) runs the card again with it, Note (m) only records it. Enter: new line · Esc: leave the box", cx)),
+            comment: cx.new(|cx| CommentBox::new(BOX_HINT, cx)),
             draft_for: String::new(),
             flash: None,
             reloads: 1,
@@ -351,14 +362,14 @@ impl Board {
     /// Where the view goes after an action on the card `key` (`data::after_action`): the next card down `order`
     /// (the board as it was shown, keys top to bottom) that waits for a decision in the current snapshot. An
     /// `After::Open` here holds the card's index in the snapshot.
-    fn after_action(&self, worked: bool, order: &[String], key: &str) -> data::After {
+    fn after_action(&self, worked: bool, decided: bool, order: &[String], key: &str) -> data::After {
         let at = |k: &str| self.snap.tasks.iter().position(|t| card_key(t) == k);
         // cards that came onto the board since: after the ones that were shown
         let mut order = order.to_vec();
         order.extend(self.snap.tasks.iter().map(card_key).filter(|k| !order.contains(k)).collect::<Vec<_>>());
         let needs: Vec<bool> = order.iter().map(|k| at(k).is_some_and(|ix| decides(&self.snap.tasks[ix].status))).collect();
         let current = order.iter().position(|k| k == key);
-        match data::after_action(worked, &needs, current) {
+        match data::after_action(worked, decided, &needs, current) {
             data::After::Open(i) => at(&order[i]).map_or(data::After::Board, data::After::Open),
             other => other,
         }
@@ -435,7 +446,8 @@ impl Board {
         cx.notify();
     }
 
-    /// Enter: an In review, Blocked, wait for merge or Backlog card opens the decision view; any other card, its Issue.
+    /// Enter: an In review, Blocked, wait for merge or Backlog card opens the decision view; any other card the same
+    /// view for a Note only (its Goal, its comments, the box and Note).
     fn open_issue(&mut self, _: &OpenIssue, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.mode, Mode::Decision) {
             self.confirm(&Confirm, window, cx); // Enter answers a confirmation
@@ -445,11 +457,7 @@ impl Board {
             return;
         }
         let Some(t) = self.task().cloned() else { return };
-        if opens_decision(&t.status) {
-            self.open_decision(t, cx);
-        } else {
-            self.show_issue(&t, false, cx);
-        }
+        self.open_decision(t, cx);
     }
 
     /// TASK_GPUI_OPEN=<card number>: start with that card selected and opened as Enter would (for trying a view).
@@ -458,7 +466,7 @@ impl Board {
         if let Some(ix) = self.snap.tasks.iter().position(|t| t.id == id) {
             self.selected = ix;
             let t = self.snap.tasks[ix].clone();
-            if opens_decision(&t.status) { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
+            self.open_decision(t, cx);
         }
     }
 
@@ -494,8 +502,11 @@ impl Board {
 
     /// Opens the view at once (the card's own fields), then reads the comments on the background executor: the
     /// cached copy first, then GitHub. The board itself never reads the network; only this does, when asked.
+    /// A card that is not one to decide opens with its comments unfolded: they are what there is to read, and a
+    /// Note shows there after it is posted.
     fn open_decision(&mut self, t: data::Task, cx: &mut Context<Self>) {
         let key = card_key(&t);
+        let note_only = !opens_decision(&t.status);
         let (issues, num, task_key) = (t.issues.clone(), t.num, key.clone());
         let load = cx.spawn(async move |this, cx| {
             let k = task_key.clone();
@@ -540,9 +551,10 @@ impl Board {
             self.comment.update(cx, |b, cx| b.clear(cx));
             self.draft_for = key.clone();
         }
+        self.comment.update(cx, |b, cx| b.set_placeholder(if note_only { BOX_HINT_NOTE } else { BOX_HINT }, cx));
         self.decision = Some(Decision {
             task: t, key, loaded: None, checked: BTreeSet::new(), note: "reading the local copy…".into(),
-            open: [false; 3], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, confirm: None, running: None,
+            open: [false, false, note_only], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, confirm: None, running: None,
             outcome: None, _load: load,
         });
         self.mode = Mode::Decision;
@@ -717,13 +729,15 @@ impl Board {
 
     /// Runs `task <action> <id>` on the background executor (never the UI thread), then loads the board files
     /// again. When it worked and the view is still on the card, the view moves on to the next card to decide
-    /// (`decide_next`); when it failed, it shows what `task` printed and reads the comments again. Detached, not
+    /// (`decide_next`); when it failed, or it was a Note on a card not to decide (`Decision::note_only`), it stays
+    /// and reads the comments again, so what `task` printed and the posted note show. Detached, not
     /// held by the view: a command that started finishes even if you leave the view; its result is then shown only
     /// if you are back on that card.
     fn start_action(&mut self, action: Action, text: String, cx: &mut Context<Self>) {
         let Some(d) = self.decision.as_mut() else { return };
         let Ok(text) = actions::text_for(action, &text) else { return };
         let (id, key) = (d.task.id.clone(), d.key.clone());
+        let decided = !d.note_only(); // as the card was when the action started
         let card = id.clone();
         d.running = Some(action);
         d.outcome = None;
@@ -758,8 +772,9 @@ impl Board {
                     eprintln!("task-gpui: {} on {key} failed: {e}", action.label());
                 }
                 if here && matches!(board.mode, Mode::Decision) {
-                    match board.after_action(done.is_some(), &shown, &key) {
-                        data::After::Stay => board.reread(cx), // failed: stay, with the comments as GitHub has them now
+                    match board.after_action(done.is_some(), decided, &shown, &key) {
+                        // failed, or a note on a card not to decide: stay, with the comments as GitHub has them now
+                        data::After::Stay => board.reread(cx),
                         next => board.decide_next(next, done.unwrap_or_default(), cx),
                     }
                 }
@@ -915,8 +930,10 @@ impl Board {
         let panel = self.action_panel(window, cx);
         let left = self.decision.as_ref().map_or(0, |d| self.left_to_decide(&d.key));
         let Some(d) = self.decision.as_mut() else { return div().into_any_element() };
+        let note_only = d.note_only();
         let t = &d.task;
-        let parsed = d.loaded.as_ref().and_then(|l| l.report.as_ref());
+        // a card not to decide shows no report sections: an older run's report is one of its comments
+        let parsed = d.loaded.as_ref().and_then(|l| l.report.as_ref()).filter(|_| !note_only);
         // a checklist item's text gets a definite width: in a flex row, gpui laid it out wider than its box.
         // The column (at most COLUMN) less the section's padding (2 x 24), the box (28), the gap (8), the item's
         // padding and border (2 x 4 + 2 x 1).
@@ -944,9 +961,11 @@ impl Board {
                 .child(div().text_xs().text_color(rgb(MUTED)).flex_none().child(d.note.clone())))
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(badge(t.status.clone(), status_color(&t.status)))
-                // how many other cards wait for a decision: an action that works moves on to the next
-                .child(div().id("dv-left").flex_none().text_xs().text_color(rgb(if left > 0 { 0xf9e2af } else { MUTED }))
-                    .child(if left > 0 { format!("{left} more to decide") } else { "no other card to decide".into() }))
+                // how many other cards wait for a decision: an action that works moves on to the next (not from a
+                // card not to decide, where a Note stays)
+                .when(!note_only, |h| h.child(div().id("dv-left").flex_none().text_xs()
+                    .text_color(rgb(if left > 0 { 0xf9e2af } else { MUTED }))
+                    .child(if left > 0 { format!("{left} more to decide") } else { "no other card to decide".into() })))
                 .children(verdict.as_ref().map(|v| badge(format!("review: {}", v.verdict), verdict_color(&v.verdict))))
                 .children(counts.map(|c| div().text_xs().text_color(rgb(MUTED)).child(c)))
                 .child(if pr.is_empty() {
@@ -966,6 +985,9 @@ impl Board {
         if backlog {
             col.push(section().child(title("Goal: approving moves the card to Ready (a)"))
                 .child(md(&t.doc, "dv-goal")).into_any_element());
+        } else if note_only {
+            col.push(section().child(title(&format!("Goal · {}: write a note below (m), nothing else changes", t.status)))
+                .child(md(&t.doc, "dv-goal")).into_any_element());
         }
         let Some(l) = d.loaded.as_ref() else {
             col.push(section().text_color(rgb(MUTED)).child(d.note.clone()).into_any_element());
@@ -973,7 +995,7 @@ impl Board {
             return Self::decision_frame(header, col, &d.scroll, panel, window).into_any_element();
         };
         match parsed {
-            None if backlog => {}
+            None if backlog || note_only => {}
             None => col.push(section().text_color(rgb(MUTED))
                 .child("No task-hub report on this Issue yet. The comments are below.").into_any_element()),
             Some(p) => {
@@ -1081,6 +1103,7 @@ impl Board {
     /// confirmation, the running command or the last result.
     fn action_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(d) = self.decision.as_ref() else { return div().into_any_element() };
+        let note_only = d.note_only();
         let program = actions::program();
         let has_pr = !d.pr().is_empty();
         let busy = d.running.is_some();
@@ -1139,9 +1162,10 @@ impl Board {
         div().flex().flex_col().gap_2()
             .child(self.comment.clone())
             .child(div().flex().flex_wrap().items_center().gap_2()
-                // Approve (Ready) on a Backlog card, Approve (merge) on the rest: one first button, one key (a)
-                .child(button(Action::approval(&d.task.status), 0xa6e3a1))
-                .child(button(Action::SendBack, 0xfab387))
+                // Approve (Ready) on a Backlog card, Approve (merge) on the rest: one first button, one key (a).
+                // A card not to decide gets Note only: neither of the others applies to it
+                .when(!note_only, |r| r.child(button(Action::approval(&d.task.status), 0xa6e3a1))
+                    .child(button(Action::SendBack, 0xfab387)))
                 .child(button(Action::Note, ACCENT))
                 .child(div().flex_1())
                 .child(div().text_xs().text_color(rgb(MUTED)).child(if focused {
@@ -1218,6 +1242,7 @@ impl Render for Board {
         if matches!(self.mode, Mode::Decision) {
             let typing = self.comment.read(cx).focus_handle.is_focused(window);
             let backlog = self.decision.as_ref().is_some_and(|d| d.task.status == "Backlog");
+            let note_only = self.decision.as_ref().is_some_and(|d| d.note_only());
             return root
                 .children(self.flash_bar())
                 .child(self.decision_view(window, cx))
@@ -1225,6 +1250,8 @@ impl Render for Board {
                     "comment box: keys type into it · enter new line · ctrl-v paste · esc leave the box (the text stays)"
                 } else if backlog {
                     "a approve (Ready) · e write · m note · c comments · i Goal · b Issue · r re-read · esc back"
+                } else if note_only {
+                    "e write · m note · c comments · i Goal · b PR or Issue · r re-read · esc back"
                 } else {
                     "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · i Goal · b PR · r re-read · esc back"
                 }));
@@ -1250,7 +1277,7 @@ impl Render for Board {
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
             .child(self.events(narrow, cx))
-            .child(self.footer("j/k move · enter decide (Backlog, In review, Blocked, wait for merge) or issue · i issue · l log · b browser · r reload · q quit"))
+            .child(self.footer("j/k move · enter decide (Backlog, In review, Blocked, wait for merge) or note (the rest) · i issue · l log · b browser · r reload · q quit"))
     }
 }
 
