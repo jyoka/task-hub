@@ -803,7 +803,7 @@ sequenceDiagram
 | `state/board-cache.json` | `fetch_items`(開いているカードを読んだとき) | `task list`、Kiro の拡張(Goal のタブ。`items[].content.body`) | `{key, fetched_at, items}` |
 | `state/board-cache.stale` | `gh()`(ボードを変える呼び出しのあと) | `cached_items` | UNIX 時刻 |
 | `state/board-meta.json` | `board()` | `task list` だけ | `{key, at, board}` |
-| `state/asked/<id>.json` | `task new`、`task`、`task start` | `task_workspace` | herdr の workspace |
+| `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
 | `state/update.json` | `UpdateCheck`、`review_default_notice` | `task list`、`task watch`、`sync` | 新しい版。`review_default_noted`: 既定の自動レビューを知らせた時刻(`reviewer` を省略した設定で、最初にカードを始めた `sync` が 1 回だけ `note:` の行を出す) |
 | `state/triggers.json` | `check_triggers`(`task watch` だけ) | `check_triggers` | `{checked_at, seen: {キー: {at, issue}}, default_branch: {repo: [名前, UNIX 時刻]}}` |
 | `state/digest.json` | `daily_digest`(送る前に書く) | `daily_digest` | `{sent: このマシンの日付, time}` |
@@ -928,6 +928,8 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
   キューを進めるのは `merge-queue.work.lock` を取れた 1 つの task-hub だけです
 - JSON はすべて `write_atomic`(一時ファイルから置き換え。Windows は置き換えを試し直す)で書きます。読む側は
   古いか新しいかの完全なファイルだけを見ます
+- 開始の道で読む手元の JSON(`runs/<id>.json`、`asked/<id>.json` など)は、読めない、壊れているときはないものとして
+  扱います。1 つの壊れたファイルで、そのカードの開始を毎回止めません
 - 追記のファイル(events、metrics)は 1 行ずつ書きます。書けなくても実行もコマンドも止めません
 - 同じタスクの実行は 1 つだけです。プロセスが生きているタスク(`alive`)は、Status が何でも開始しません
 - 同じマシンの 2 つの task-hub(`task watch` と `task start` など)が同じ Ready のカードを読んでも、開始するのは

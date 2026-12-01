@@ -1861,12 +1861,29 @@ def remember_where_asked(t, keep=False):
     The label is kept too, because herdr can hand the same id to another workspace after a restart.
     """
     ws = os.environ.get("HERDR_WORKSPACE_ID", "") if os.environ.get("HERDR_ENV") == "1" else ""
-    if keep and (ASKED / f"{t['id']}.json").exists():
+    if keep and read_asked(t):  # a broken file is no workspace to keep
         return
     info = herdr_json("workspace", "get", ws) if ws and herdr_available() else None
-    if info:
-        ASKED.mkdir(parents=True, exist_ok=True)
-        (ASKED / f"{t['id']}.json").write_text(json.dumps({"workspace": ws, "label": info["workspace"]["label"]}))
+    if info:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
+        write_atomic(ASKED / f"{t['id']}.json", json.dumps({"workspace": ws, "label": info["workspace"]["label"]}))
+
+
+def read_asked(t):
+    """The task's asked/<id>.json as {"workspace", "label"} (remember_where_asked), or {} when there is none.
+    A file that is empty, cut short, or of another shape counts as none and is removed: one bad file must not
+    block every start of the card (#47)."""
+    f = ASKED / f"{t['id']}.json"
+    try:
+        data = json.loads(f.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and all(isinstance(data.get(k), str) for k in ("workspace", "label")):
+        return data
+    with contextlib.suppress(OSError):  # Windows: a pane may have it open for a moment
+        f.unlink(missing_ok=True)
+    return {}
 
 
 def task_workspace(t):
@@ -1875,8 +1892,7 @@ def task_workspace(t):
     "" when there is none: the task then gets a workspace of its own.
     """
     workspaces = {w["workspace_id"]: w for w in (herdr_json("workspace", "list") or {}).get("workspaces", [])}
-    f = ASKED / f"{t['id']}.json"
-    asked = json.loads(f.read_text()) if f.exists() else {}
+    asked = read_asked(t)
     if asked.get("workspace") in workspaces and workspaces[asked["workspace"]]["label"] == asked.get("label"):
         return asked["workspace"]
     checked = set()
