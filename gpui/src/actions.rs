@@ -1,4 +1,4 @@
-//! The decision view's three actions: Approve, Send back and Note. Each runs the installed `task` CLI as a
+//! The decision view's actions: Approve, Approve (Ready), Send back and Note. Each runs the installed `task` CLI as a
 //! subprocess; all the logic stays in bin/task, the app only calls it and shows what it printed.
 //!
 //! Plain Rust, no GPUI: `run` blocks, so the view calls it on the background executor (see `Board::start_action`),
@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 pub enum Action {
     /// `task merge <id>`: the PR joins the merge queue.
     Approve,
+    /// `task start <id>` on a Backlog card: the card moves to Ready, then the same command checks the board and
+    /// starts it on this machine when a slot is free and it waits for no other card (bin/task_hub.py `cmd_start`,
+    /// then `sync`); otherwise `task watch` or the next `task` starts it later.
+    Start,
     /// `task send-back <id> -`: the comment, then the card runs again with it.
     SendBack,
     /// `task comment <id> -`: the comment on the Issue; nothing else changes.
@@ -30,34 +34,37 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Approve => "Approve",
+            Action::Start => "Approve (Ready)",
             Action::SendBack => "Send back",
             Action::Note => "Note",
         }
     }
 
-    /// The key that starts it in the decision view.
+    /// The key that starts it in the decision view. Approve and Approve (Ready) share `a`: no card takes both
+    /// (`approval`).
     pub fn key(self) -> &'static str {
         match self {
-            Action::Approve => "a",
+            Action::Approve | Action::Start => "a",
             Action::SendBack => "s",
             Action::Note => "m",
         }
     }
 
-    /// Approve and Send back change the card, so they ask first; a Note only adds a comment.
+    /// Approve, Approve (Ready) and Send back change the card, so they ask first; a Note only adds a comment.
     pub fn confirms(self) -> bool {
         !matches!(self, Action::Note)
     }
 
     /// Whether it takes the comment box's text (then the text must not be empty).
     pub fn takes_text(self) -> bool {
-        !matches!(self, Action::Approve)
+        !matches!(self, Action::Approve | Action::Start)
     }
 
     /// The arguments after the program. The text, when there is one, goes on stdin (`-`).
     pub fn args(self, id: &str) -> Vec<String> {
         let a: &[&str] = match self {
             Action::Approve => &["merge", id],
+            Action::Start => &["start", id],
             Action::SendBack => &["send-back", id, "-"],
             Action::Note => &["comment", id, "-"],
         };
@@ -65,14 +72,22 @@ impl Action {
     }
 
     /// Whether the action applies to a card in this status: Approve on In review or Blocked with a PR (a research
-    /// card has nothing to merge; wait for merge is approved already); Send back on In review, wait for merge and
-    /// Blocked (as `task send-back` accepts); Note on any card.
+    /// card has nothing to merge; wait for merge is approved already); Approve (Ready) on Backlog only (`task start`
+    /// also re-runs a Blocked card, which Send back does here); Send back on In review, wait for merge and Blocked (as
+    /// `task send-back` accepts); Note on any card.
     pub fn applies(self, status: &str, has_pr: bool) -> bool {
         match self {
             Action::Approve => has_pr && matches!(status, "In review" | "Blocked"),
+            Action::Start => status == "Backlog",
             Action::SendBack => matches!(status, "In review" | "wait for merge" | "Blocked"),
             Action::Note => true,
         }
+    }
+
+    /// The approval a card in this status asks for, behind `a` and the first button: Approve (Ready) for a Backlog
+    /// card, Approve (merge) for the rest.
+    pub fn approval(status: &str) -> Action {
+        if status == "Backlog" { Action::Start } else { Action::Approve }
     }
 
     /// What the view shows while it runs and in the confirmation: the command as you would type it.
@@ -272,6 +287,16 @@ mod tests {
     }
 
     #[test]
+    fn approve_ready_runs_task_start_without_text() {
+        let t = fake("start", "task:\n  id: 8\n  status: Ready", 0);
+        let r = run(t.to_str().unwrap(), Action::Start, "8", "ignored", Duration::from_secs(10));
+        assert!(r.unwrap().contains("status: Ready"));
+        assert_eq!(read(&t, "args"), "start\n8\n");
+        assert_eq!(read(&t, "stdin"), ""); // stdin is /dev/null: no text goes to `task start`
+        assert_eq!(Action::Start.command_line("/Users/ana/.local/bin/task", "8"), "task start 8");
+    }
+
+    #[test]
     fn a_failure_returns_what_task_printed() {
         let t = fake("fail", "error: the merge queue is off\nhelp: set  [merge]  queue = on", 1);
         let r = run(t.to_str().unwrap(), Action::Approve, "5", "", Duration::from_secs(10));
@@ -311,12 +336,25 @@ mod tests {
         assert!(!Approve.applies("Blocked", false));
         assert!(Approve.applies("Blocked", true));
         assert!(!Approve.applies("wait for merge", true));
+        assert!(!Approve.applies("Backlog", true));
+        // Approve (Ready): Backlog only, with or without a PR
+        assert!(Start.applies("Backlog", false) && Start.applies("Backlog", true));
+        for s in ["Ready", "In progress", "In review", "wait for merge", "Blocked", "Done", ""] {
+            assert!(!Start.applies(s, false) && !Start.applies(s, true), "{s}");
+        }
+        assert_eq!(Action::approval("Backlog"), Start);
+        for s in ["In review", "Blocked", "wait for merge", "Ready"] {
+            assert_eq!(Action::approval(s), Approve, "{s}");
+        }
+        assert!(!SendBack.applies("Backlog", false));
+        assert!(Note.applies("Backlog", false));
         for s in ["In review", "wait for merge", "Blocked"] {
             assert!(SendBack.applies(s, false));
         }
         assert!(!SendBack.applies("In progress", true));
         assert!(Note.applies("In progress", false));
-        assert!(Approve.confirms() && SendBack.confirms() && !Note.confirms());
+        assert!(Approve.confirms() && Start.confirms() && SendBack.confirms() && !Note.confirms());
+        assert!(!Start.takes_text() && Start.key() == "a" && Start.label() == "Approve (Ready)");
         assert_eq!(SendBack.command_line("/home/x/bin/task", "3"), "task send-back 3 - < the comment box");
     }
 }

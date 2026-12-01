@@ -13,7 +13,7 @@
 //!                               both on the background executor; the Task is held by the view, so leaving cancels it
 //!   9. a text input + IME     - the comment box (src/comment_box.rs) is its own Entity with its own focus and key
 //!                               context; the board's keys are bound in "Board && !CommentBox", so they type into it
-//!  10. a subprocess per action - Approve / Send back / Note run the `task` CLI on the background executor
+//!  10. a subprocess per action - Approve / Approve (Ready) / Send back / Note run the `task` CLI on the background executor
 //!                               (src/actions.rs); the view shows what it printed, then reloads. When it worked,
 //!                               the view moves on to the next card to decide (data::next_to_decide)
 
@@ -25,7 +25,7 @@ mod report;
 
 use actions::Action;
 use comment_box::CommentBox;
-use data::{decides, Snapshot, NEEDS_USER, STATUSES};
+use data::{decides, opens_decision, Snapshot, NEEDS_USER, STATUSES};
 use gpui::{
     actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, Entity,
     FocusHandle, KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle,
@@ -72,7 +72,8 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("shift-l", FoldRoute, c),
         KeyBinding::new("c", FoldComments, c),
         KeyBinding::new("q", Quit, c),
-        // the decision view's actions; Approve and Send back ask first (y or Enter)
+        // the decision view's actions; Approve, Approve (Ready) and Send back ask first (y or Enter). a is the
+        // approval the card asks for: Approve (Ready) on a Backlog card, Approve on the rest
         KeyBinding::new("e", EditComment, c),
         KeyBinding::new("a", Approve, c),
         KeyBinding::new("s", SendBack, c),
@@ -126,7 +127,8 @@ enum Mode {
     /// One task's Issue, rendered as markdown. Variable-height blocks, so a plain scrolling div, not a uniform_list.
     /// `from_decision`: opened from the decision view, so Esc and i go back there, not to the board.
     Doc { title: SharedString, url: String, doc: Arc<Vec<markdown::Block>>, from_decision: bool },
-    /// An In review or Blocked card's result, to decide from. Its state is `Board::decision`.
+    /// An In review, Blocked or wait for merge card's result, to decide from, or a Backlog card's Goal, to approve.
+    /// Its state is `Board::decision`.
     Decision,
 }
 
@@ -198,7 +200,7 @@ struct Decision {
     /// The index of the first Please review item among the scroll column's children (set by render), for scrolling
     /// to the cursor.
     first_item: usize,
-    /// Approve or Send back waiting for y / Enter (Esc cancels).
+    /// Approve, Approve (Ready) or Send back waiting for y / Enter (Esc cancels).
     confirm: Option<Action>,
     /// The action whose `task` command is running now (one at a time).
     running: Option<Action>,
@@ -433,7 +435,7 @@ impl Board {
         cx.notify();
     }
 
-    /// Enter: an In review or Blocked card opens the decision view; any other card, its Issue.
+    /// Enter: an In review, Blocked, wait for merge or Backlog card opens the decision view; any other card, its Issue.
     fn open_issue(&mut self, _: &OpenIssue, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.mode, Mode::Decision) {
             self.confirm(&Confirm, window, cx); // Enter answers a confirmation
@@ -443,7 +445,7 @@ impl Board {
             return;
         }
         let Some(t) = self.task().cloned() else { return };
-        if decides(&t.status) {
+        if opens_decision(&t.status) {
             self.open_decision(t, cx);
         } else {
             self.show_issue(&t, false, cx);
@@ -456,7 +458,7 @@ impl Board {
         if let Some(ix) = self.snap.tasks.iter().position(|t| t.id == id) {
             self.selected = ix;
             let t = self.snap.tasks[ix].clone();
-            if decides(&t.status) { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
+            if opens_decision(&t.status) { self.open_decision(t, cx) } else { self.show_issue(&t, false, cx) }
         }
     }
 
@@ -671,12 +673,16 @@ impl Board {
         cx.notify();
     }
 
-    fn approve(&mut self, _: &Approve, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::Approve, w, cx) }
+    /// a: the approval the card asks for (Approve (Ready) on a Backlog card, Approve on the rest).
+    fn approve(&mut self, _: &Approve, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(status) = self.decision.as_ref().map(|d| d.task.status.clone()) else { return };
+        self.request(Action::approval(&status), w, cx)
+    }
     fn send_back(&mut self, _: &SendBack, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::SendBack, w, cx) }
     fn note(&mut self, _: &Note, w: &mut Window, cx: &mut Context<Self>) { self.request(Action::Note, w, cx) }
 
-    /// A key or a button asked for an action: check it applies and has its text, then ask (Approve, Send back) or
-    /// run it (Note).
+    /// A key or a button asked for an action: check it applies and has its text, then ask (Approve, Approve (Ready),
+    /// Send back) or run it (Note).
     fn request(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.comment.read(cx).text().to_string();
         let Some(d) = self.decision.as_mut().filter(|_| matches!(self.mode, Mode::Decision)) else { return };
@@ -955,12 +961,19 @@ impl Board {
         let section = || div().w_full().px_6().flex().flex_col().gap_2();
         let title = |s: &str| div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(rgb(MUTED)).child(s.to_uppercase());
         let md = |doc: &Md, scope: &str| div().flex().flex_col().gap_2().children(markdown::render(doc, scope));
+        // a Backlog card has no run yet: what you approve is its Goal, shown first, before the comments are read
+        let backlog = t.status == "Backlog";
+        if backlog {
+            col.push(section().child(title("Goal: approving moves the card to Ready (a)"))
+                .child(md(&t.doc, "dv-goal")).into_any_element());
+        }
         let Some(l) = d.loaded.as_ref() else {
             col.push(section().text_color(rgb(MUTED)).child(d.note.clone()).into_any_element());
             d.first_item = usize::MAX / 2;
             return Self::decision_frame(header, col, &d.scroll, panel, window).into_any_element();
         };
         match parsed {
+            None if backlog => {}
             None => col.push(section().text_color(rgb(MUTED))
                 .child("No task-hub report on this Issue yet. The comments are below.").into_any_element()),
             Some(p) => {
@@ -1085,6 +1098,10 @@ impl Board {
         let status = if let Some(a) = d.confirm {
             let what = match a {
                 Action::Approve => format!("Approve #{}: its PR joins the merge queue.", d.task.id),
+                // what `task start` does to a Backlog card (bin/task_hub.py cmd_start, then sync)
+                Action::Start => format!("Approve #{}: the card moves to Ready, and its run starts on this machine now \
+                    if a slot is free and it waits for no other card; otherwise it starts later (task watch or the \
+                    next task).", d.task.id),
                 _ => format!("Send #{} back: your comment goes on the Issue and the card runs again with it.", d.task.id),
             };
             div().p_2().rounded_md().border_1().border_color(rgb(0xfab387)).bg(tint(0xfab387)).flex().flex_col().gap_1()
@@ -1122,7 +1139,8 @@ impl Board {
         div().flex().flex_col().gap_2()
             .child(self.comment.clone())
             .child(div().flex().flex_wrap().items_center().gap_2()
-                .child(button(Action::Approve, 0xa6e3a1))
+                // Approve (Ready) on a Backlog card, Approve (merge) on the rest: one first button, one key (a)
+                .child(button(Action::approval(&d.task.status), 0xa6e3a1))
                 .child(button(Action::SendBack, 0xfab387))
                 .child(button(Action::Note, ACCENT))
                 .child(div().flex_1())
@@ -1199,11 +1217,14 @@ impl Render for Board {
 
         if matches!(self.mode, Mode::Decision) {
             let typing = self.comment.read(cx).focus_handle.is_focused(window);
+            let backlog = self.decision.as_ref().is_some_and(|d| d.task.status == "Backlog");
             return root
                 .children(self.flash_bar())
                 .child(self.decision_view(window, cx))
                 .child(self.footer(if typing {
                     "comment box: keys type into it · enter new line · ctrl-v paste · esc leave the box (the text stays)"
+                } else if backlog {
+                    "a approve (Ready) · e write · m note · c comments · i Goal · b Issue · r re-read · esc back"
                 } else {
                     "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · i Goal · b PR · r re-read · esc back"
                 }));
@@ -1229,7 +1250,7 @@ impl Render for Board {
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
             .child(self.events(narrow, cx))
-            .child(self.footer("j/k move · enter decide (In review, Blocked, wait for merge) or issue · i issue · l log · b browser · r reload · q quit"))
+            .child(self.footer("j/k move · enter decide (Backlog, In review, Blocked, wait for merge) or issue · i issue · l log · b browser · r reload · q quit"))
     }
 }
 
