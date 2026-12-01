@@ -21,7 +21,8 @@ pub fn decides(status: &str) -> bool {
 
 /// The statuses whose Enter opens the decision view: those that wait for a decision, and Backlog, to approve (its
 /// Goal shown in place of a report). Backlog is not one of `decides`: after an action, the view moves on only to the
-/// cards that wait for a decision on a run's result.
+/// cards that wait for a decision on a run's result. Any other card (Ready, In progress, Done) opens the same view
+/// for a Note only: its Goal and comments, the comment box, and Note.
 pub fn opens_decision(status: &str) -> bool {
     decides(status) || status == "Backlog"
 }
@@ -37,7 +38,8 @@ pub fn next_to_decide(needs: &[bool], current: Option<usize>) -> Option<usize> {
 /// Where the decision view goes after an action on its card.
 #[derive(Debug, PartialEq, Eq)]
 pub enum After {
-    /// It failed: stay on the card, with what `task` printed and the text in the box.
+    /// It failed: stay on the card, with what `task` printed and the text in the box. Or it was a Note on a card that
+    /// is not one to decide (`opens_decision` is false): stay, so the note shows in the comments read again.
     Stay,
     /// It worked: the card at this index (in `needs`) is the next to decide.
     Open(usize),
@@ -45,8 +47,9 @@ pub enum After {
     Board,
 }
 
-pub fn after_action(worked: bool, needs: &[bool], current: Option<usize>) -> After {
-    if !worked {
+/// `decided`: the card opened as one to decide or approve (`opens_decision`), not for a Note only.
+pub fn after_action(worked: bool, decided: bool, needs: &[bool], current: Option<usize>) -> After {
+    if !worked || !decided {
         return After::Stay;
     }
     next_to_decide(needs, current).map_or(After::Board, After::Open)
@@ -378,10 +381,19 @@ mod next_tests {
     #[test]
     fn a_failed_action_stays_and_one_that_worked_moves_on() {
         let needs = [true, false, true];
-        assert_eq!(after_action(false, &needs, Some(0)), After::Stay);
-        assert_eq!(after_action(true, &needs, Some(0)), After::Open(2));
-        assert_eq!(after_action(true, &needs, Some(2)), After::Open(0));
-        assert_eq!(after_action(true, &[true, false], Some(0)), After::Board);
+        assert_eq!(after_action(false, true, &needs, Some(0)), After::Stay);
+        assert_eq!(after_action(true, true, &needs, Some(0)), After::Open(2));
+        assert_eq!(after_action(true, true, &needs, Some(2)), After::Open(0));
+        assert_eq!(after_action(true, true, &[true, false], Some(0)), After::Board);
+    }
+
+    #[test]
+    fn a_note_on_a_card_not_to_decide_stays_on_it() {
+        // an In progress card at 1, with others waiting: a Note that worked does not move on, so it shows there
+        let needs = [true, false, true];
+        assert_eq!(after_action(true, false, &needs, Some(1)), After::Stay);
+        assert_eq!(after_action(false, false, &needs, Some(1)), After::Stay);
+        assert_eq!(after_action(true, false, &[false], Some(0)), After::Stay);
     }
 
     #[test]

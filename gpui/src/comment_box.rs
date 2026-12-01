@@ -121,6 +121,14 @@ impl CommentBox {
         &self.content
     }
 
+    /// The grey text shown while the box is empty: it says what the box's text is for on this card.
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = placeholder.to_string().into();
+            cx.notify();
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content.clear();
         self.selected_range = 0..0;
