@@ -489,8 +489,9 @@ fn diff_lines(t: &Task) -> Vec<Line<'static>> {
         Some(_) => git.run(args, copied).or_else(|_| git.run(args, None)).unwrap_or_default(),
         None => git.text(args),
     };
-    let by = if user.is_empty() { String::new() } else { format!(", git run as {user}") };
-    let mut lines = vec![Line::from(format!("changes since {base} ({short}) in {}{by}", tilde(&PathBuf::from(wt)))).dim()];
+    // before the path, so a long worktree path never pushes who ran git off the screen
+    let by = if user.is_empty() { String::new() } else { format!(", git run as {user},") };
+    let mut lines = vec![Line::from(format!("changes since {base} ({short}){by} in {}", tilde(&PathBuf::from(wt)))).dim()];
     lines.extend(read(&["diff", "--stat", &fork, "--"]).lines().map(|l| Line::from(l.to_string())));
     let untracked = read(&["ls-files", "--others", "--exclude-standard"]);
     let new: Vec<&str> = untracked.lines().filter(|f| !f.starts_with(".task-")).collect();
