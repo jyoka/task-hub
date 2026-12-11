@@ -111,12 +111,11 @@ fn board_config() -> (String, String, String) {
     try_board_config().unwrap_or_else(|e| fail(&e, BOARD_HELP, 1))
 }
 
-/// The [board] project and issues of config.ini: just enough of configparser for that section. An Err, not an end:
-/// the TUI reads it again on every reload, and an exit there would leave the terminal in raw mode.
-fn try_board_config() -> Result<(String, String, String), String> {
+/// One section of config.ini as key -> value: just enough of configparser for the keys task-rs reads.
+fn config_section(name: &str) -> HashMap<String, String> {
     let path = PathBuf::from(home_dir()).join(".config/task-hub/config.ini");
     let text = fs::read_to_string(&path).unwrap_or_default();
-    let (mut section, mut project, mut issues) = (String::new(), String::new(), String::new());
+    let (mut section, mut values) = (String::new(), HashMap::new());
     for line in text.trim_start_matches('\u{feff}').lines() {
         if line.starts_with(|c: char| c.is_whitespace()) {
             continue; // a continuation line of a multi-line value
@@ -126,7 +125,7 @@ fn try_board_config() -> Result<(String, String, String), String> {
             section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
-        if section != "board" || line.starts_with(';') || line.starts_with('#') {
+        if section != name || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
         if let Some(at) = line.find(|c| c == '=' || c == ':') {
@@ -138,13 +137,19 @@ fn try_board_config() -> Result<(String, String, String), String> {
                     break;
                 }
             }
-            match key.as_str() {
-                "project" => project = value.trim().to_string(),
-                "issues" => issues = value.trim().to_string(),
-                _ => {}
-            }
+            values.insert(key, value.trim().to_string());
         }
     }
+    values
+}
+
+/// The [board] project and issues of config.ini. An Err, not an end: the TUI reads it again on every reload, and an
+/// exit there would leave the terminal in raw mode.
+fn try_board_config() -> Result<(String, String, String), String> {
+    let path = PathBuf::from(home_dir()).join(".config/task-hub/config.ini");
+    let board = config_section("board");
+    let project = board.get("project").cloned().unwrap_or_default();
+    let issues = board.get("issues").cloned().unwrap_or_default();
     let name = |s: &str| !s.is_empty() && s.chars().all(|c| is_word(c) || c == '.' || c == '-');
     let ok_project = project.split_once('/').map_or(false, |(o, n)| name(o) && !n.is_empty()
         && n.chars().all(|c| c.is_ascii_digit()));

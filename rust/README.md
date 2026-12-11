@@ -172,6 +172,13 @@ Lazygit, look at the Commits panel.
 open in it. Quit Lazygit and look at the PR instead (`b`). task-rs never opens another checkout instead: when the
 worktree is missing, is not a Git worktree, or is a main checkout or inside one, `g` only says so in the status line.
 
+**Under task-hub's sandbox.** With `[sandbox]` in task-hub's config (Linux, [docs/sandbox.md](../docs/sandbox.md)),
+task-rs never runs git as you in an agent's worktree, since the agent could have planted Git config or hooks there.
+It asks `task _sandbox` each time. With `mode = user`, `d` runs its read-only git as the sandbox user through
+`task _git`, and the header says `git run as task-agent`. After going back to `mode = off`, until the shared folders
+are deleted, `d` shows the PR's diff from GitHub (`gh pr diff`) instead. `g` does not open Lazygit in either case,
+and the status line says why.
+
 If Lazygit is not on your PATH or cannot start, the status line says so in yellow. If Lazygit exits with an error,
 its message stays on the screen until you press Enter. The board takes the terminal back either way: raw mode, its
 screen, and the terminal mode from before Lazygit.

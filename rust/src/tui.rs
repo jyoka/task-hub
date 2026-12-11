@@ -3,9 +3,10 @@
 //! It reads only local files and redraws when they change. GitHub is read only when the user presses `f`, and for the
 //! comments of an Issue opened in the reader.
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
+//! Under task-hub's [sandbox] (docs/sandbox.md) neither the diff nor `g` runs git as you in a task's worktree.
 
-use super::{alive, ago, board_config, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json, saved_comments,
-            shown_status, state, tasks, text, tilde, try_board_config, Task};
+use super::{alive, ago, board_config, config_section, epoch, fail, fetch, fetch_comments, fetched_line, home_dir, load_local, now,
+            read_json, saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableMouseCapture, Event,
                                 KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::crossterm::terminal::{enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen};
@@ -343,18 +344,92 @@ fn draw_rows(f: &mut Frame, area: Rect, lines: &[Line<'static>], rows: &[usize],
     f.render_widget(if wrap { p } else { p.scroll((0, at(left))) }, area);
 }
 
-fn git(wt: &str, args: &[&str]) -> String {
-    git_with(wt, args, None).unwrap_or_default()
+/// How task-hub's [sandbox] lets task-rs run git in a task's worktree, which the agent may control: its git config,
+/// hooks and attributes would run with the rights of whoever runs git there (docs/sandbox.md).
+enum Sandbox {
+    Off,            // no sandbox: git as you, as before
+    User(String),   // mode = user: git only as that user, through `task _git`
+    Refuse(String), // "off after user", or task-hub could not say: no git there at all (why)
 }
 
-/// git in the worktree, on another index file when one is given; None when it fails.
-fn git_with(wt: &str, args: &[&str], index: Option<&Path>) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(wt).args(args).stdin(Stdio::null());
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
+/// The task CLI: ~/.local/bin/task, where the installer puts it (the Kiro extension runs that one too), else `task`.
+fn task_cli() -> PathBuf {
+    let installed = PathBuf::from(home_dir()).join(".local/bin/task");
+    if installed.is_file() { installed } else { PathBuf::from("task") }
+}
+
+/// Asks `task _sandbox`, which reads [sandbox] as bin/task does: the policy stays in one place. When task-hub cannot
+/// be asked, git runs as you only if config.ini sets no sandbox mode and mode = user never ran here (bin/task's
+/// sandbox-used marker); otherwise none runs.
+fn sandbox() -> Sandbox {
+    if cfg!(windows) {
+        return Sandbox::Off; // mode = user is for Linux only (bin/task refuses it elsewhere)
     }
-    cmd.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    let why = match Command::new(task_cli()).arg("_sandbox").stdin(Stdio::null()).output() {
+        Ok(o) if o.status.success() => {
+            let said = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string();
+            match said.split_once(' ').unwrap_or((said.as_str(), "")) {
+                ("off", "") => return Sandbox::Off,
+                ("user", user) if !user.trim().is_empty() => return Sandbox::User(user.trim().to_string()),
+                ("refuse", why) => return Sandbox::Refuse(why.trim().to_string()),
+                _ => format!("task _sandbox said {said:?}"),
+            }
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).to_string();
+            format!("task _sandbox failed: {}", err.trim().lines().last().unwrap_or(""))
+        }
+        Err(e) => format!("cannot run task: {e}"),
+    };
+    let mode = config_section("sandbox").get("mode").map(|m| m.to_lowercase()).unwrap_or_default();
+    let used = PathBuf::from(home_dir()).join(".local/share/task-hub/sandbox-used").exists();
+    if (mode.is_empty() || mode == "off") && !used {
+        return Sandbox::Off;
+    }
+    Sandbox::Refuse(format!("task-hub could not say how [sandbox] lets git run here ({why})"))
+}
+
+/// Who runs git in a task's worktree: you, with no sandbox (`git -C <worktree>`), or the sandbox user, through
+/// `task _git <id>`, which runs it as bin/task's as_agent does, on a copy of the index that user makes.
+enum Git<'a> {
+    Mine(&'a str),  // the worktree
+    Agent(&'a str), // the task id
+}
+
+impl Git<'_> {
+    /// git with args (as you, on another index file when one is given); its output, or why it failed.
+    fn run(&self, args: &[&str], index: Option<&Path>) -> Result<String, String> {
+        let mut cmd = match self {
+            Git::Mine(wt) => {
+                let mut c = Command::new("git");
+                c.arg("-C").arg(wt);
+                if let Some(index) = index {
+                    c.env("GIT_INDEX_FILE", index);
+                }
+                c
+            }
+            Git::Agent(id) => {
+                let mut c = Command::new(task_cli());
+                c.args(["_git", id]);
+                c
+            }
+        };
+        let o = cmd.args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if o.status.success() {
+            return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
+        }
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        Err(err.trim().lines().last().unwrap_or("git failed").to_string())
+    }
+
+    fn text(&self, args: &[&str]) -> String {
+        self.run(args, None).unwrap_or_default()
+    }
+}
+
+/// git as you in the worktree: only where no sandbox is (sandbox() is Off).
+fn git(wt: &str, args: &[&str]) -> String {
+    Git::Mine(wt).text(args)
 }
 
 /// A copy of an index file in the temporary directory, made as a new file: never through a link someone left there.
@@ -371,29 +446,51 @@ fn index_copy(index: &Path) -> Option<PathBuf> {
 }
 
 /// What the agent changed in the task's worktree since it left its base, committed or not. Reads only: unlike
-/// bin/task's staged_diff, it never runs `git add`.
+/// bin/task's staged_diff, it never runs `git add`. Under [sandbox], git runs only as the sandbox user, or not at all
+/// and the diff comes from the PR.
 fn diff_lines(t: &Task) -> Vec<Line<'static>> {
     if t.worktree.is_empty() || !PathBuf::from(&t.worktree).is_dir() {
         return vec![Line::from("no worktree for this task on this machine"), Line::default(),
                     Line::from("task-hub makes one when the task runs here and removes it when the task is Done.").dim()];
     }
     let wt = t.worktree.as_str();
+    let (git, user) = match sandbox() {
+        Sandbox::Off => (Git::Mine(wt), String::new()),
+        Sandbox::User(user) => (Git::Agent(&t.id), user),
+        Sandbox::Refuse(why) => return pr_diff_lines(t, &why),
+    };
+    if !user.is_empty() {
+        if let Err(e) = git.run(&["rev-parse", "--git-dir"], None) {
+            return vec![Line::from(format!("cannot run git as {user} in {}: {e}", tilde(&PathBuf::from(wt)))).red(),
+                        Line::default(),
+                        Line::from(format!("[sandbox] mode = user: task-rs runs git there only as {user} (task _git, \
+                                            docs/sandbox.md)")).dim()];
+        }
+    }
     let base = if t.base.is_empty() {
-        Some(git(wt, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).trim().to_string())
+        Some(git.text(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).trim().to_string())
             .filter(|b| !b.is_empty()).unwrap_or_else(|| "origin/main".into())
     } else {
         format!("origin/{}", t.base)
     };
-    let fork = Some(git(wt, &["merge-base", &base, "HEAD"]).trim().to_string())
+    let fork = Some(git.text(&["merge-base", &base, "HEAD"]).trim().to_string())
         .filter(|f| !f.is_empty()).unwrap_or_else(|| "HEAD".into());
     let short: String = fork.chars().take(7).collect();
     // git diff refreshes the file times in the index and writes it back, under index.lock, where a running agent's
-    // own git add or commit could fail: it reads a copy of the index (the index itself when no copy can be made)
-    let index = git(wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-    let copy = index_copy(Path::new(index.trim()));
+    // own git add or commit could fail: it reads a copy of the index (the index itself when no copy can be made).
+    // task _git makes its own copy, as the sandbox user.
+    let copy = match git {
+        Git::Mine(_) => index_copy(Path::new(git.text(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
+                                             .trim())),
+        Git::Agent(_) => None,
+    };
     let copied = copy.as_deref();
-    let read = |args: &[&str]| git_with(wt, args, copied).or_else(|| git_with(wt, args, None)).unwrap_or_default();
-    let mut lines = vec![Line::from(format!("changes since {base} ({short}) in {}", tilde(&PathBuf::from(wt)))).dim()];
+    let read = |args: &[&str]| match copied {
+        Some(_) => git.run(args, copied).or_else(|_| git.run(args, None)).unwrap_or_default(),
+        None => git.text(args),
+    };
+    let by = if user.is_empty() { String::new() } else { format!(", git run as {user}") };
+    let mut lines = vec![Line::from(format!("changes since {base} ({short}) in {}{by}", tilde(&PathBuf::from(wt)))).dim()];
     lines.extend(read(&["diff", "--stat", &fork, "--"]).lines().map(|l| Line::from(l.to_string())));
     let untracked = read(&["ls-files", "--others", "--exclude-standard"]);
     let new: Vec<&str> = untracked.lines().filter(|f| !f.starts_with(".task-")).collect();
@@ -406,23 +503,63 @@ fn diff_lines(t: &Task) -> Vec<Line<'static>> {
     if diff.trim().is_empty() && new.is_empty() {
         lines.push(Line::from("no changes").dim());
     }
-    for l in diff.lines() {
-        let style = if l.starts_with("diff --git") {
-            Style::new().yellow().bold()
-        } else if l.starts_with("@@") {
-            Style::new().cyan()
-        } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("index ") {
-            Style::new().dim()
-        } else if l.starts_with('+') {
-            Style::new().green()
-        } else if l.starts_with('-') {
-            Style::new().red()
-        } else {
-            Style::new()
-        };
-        lines.push(Line::styled(l.replace('\t', "    "), style));
+    lines.extend(diff.lines().map(diff_line));
+    lines
+}
+
+/// The task PR's diff from GitHub, where git must not run in the worktree at all ("off after user": the sandbox
+/// user's setup may be undone, and what it left there would run as you). gh reads it from the API, outside the
+/// worktree. It shows what was pushed, not the worktree's uncommitted work.
+fn pr_diff_lines(t: &Task, why: &str) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from("the PR's diff from GitHub: task-rs runs no git in this task's worktree").dim(),
+                         Line::from(why.to_string()).dim(), Line::default()];
+    let run = read_json(&state(&format!("runs/{}.json", t.id)));
+    let branch = Some(text(&run, "branch")).filter(|b| !b.is_empty()).unwrap_or_else(|| format!("task/{}", t.id));
+    let mut args = vec!["pr".to_string(), "diff".into()];
+    if !t.pr.is_empty() {
+        args.push(t.pr.clone());
+    } else if !t.repo.is_empty() {
+        args.extend([branch, "--repo".into(), t.repo.clone()]);
+    } else {
+        lines.push(Line::from("no PR and no repo known for this task: nothing to show").yellow());
+        return lines;
+    }
+    args.extend(["--color".into(), "never".into()]);
+    let gh = env::var("TASK_GH").unwrap_or_else(|_| "gh".into());
+    match Command::new(gh).args(&args).current_dir(env::temp_dir()).stdin(Stdio::null()).output() {
+        Ok(o) if o.status.success() => {
+            let diff = String::from_utf8_lossy(&o.stdout).to_string();
+            if diff.trim().is_empty() {
+                lines.push(Line::from("no changes in the PR").dim());
+            }
+            lines.extend(diff.lines().map(diff_line));
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).to_string();
+            lines.push(Line::from(format!("cannot read the PR's diff: {}", err.trim().lines().last().unwrap_or("")))
+                .yellow());
+        }
+        Err(e) => lines.push(Line::from(format!("cannot run gh: {e}")).yellow()),
     }
     lines
+}
+
+/// One line of a diff, colored by what it is.
+fn diff_line(l: &str) -> Line<'static> {
+    let style = if l.starts_with("diff --git") {
+        Style::new().yellow().bold()
+    } else if l.starts_with("@@") {
+        Style::new().cyan()
+    } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("index ") {
+        Style::new().dim()
+    } else if l.starts_with('+') {
+        Style::new().green()
+    } else if l.starts_with('-') {
+        Style::new().red()
+    } else {
+        Style::new()
+    };
+    Line::styled(l.replace('\t', "    "), style)
 }
 
 /// Where `g` would open Lazygit: the worktree that task-hub recorded for the task, read again from runs/<id>.json.
@@ -445,6 +582,17 @@ fn lazygit_target(id: &str) -> Result<Target, String> {
     if !worktree.is_dir() {
         return Err(format!("the worktree of #{id} is gone ({}): task-hub removes it when the task is Done. \
                             Lazygit not opened", tilde(&worktree)));
+    }
+    match sandbox() {
+        Sandbox::Off => {}
+        Sandbox::User(user) => {
+            return Err(format!("[sandbox] mode = user: Lazygit would run git as you in #{id}'s worktree, which {user} \
+                                controls. Not opened: d shows the diff, with git run as {user}"));
+        }
+        Sandbox::Refuse(_) => {
+            return Err(format!("[sandbox]: task-rs runs no git in #{id}'s worktree (docs/sandbox.md). Lazygit not \
+                                opened: d shows the PR's diff"));
+        }
     }
     let top = git(&wt, &["rev-parse", "--show-toplevel"]);
     let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);

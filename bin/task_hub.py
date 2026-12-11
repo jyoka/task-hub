@@ -1007,6 +1007,31 @@ def shared_unlink(path):
         run(*as_agent(["rm", "-f", "--", path]), check=True)
 
 
+# The git subcommands the board viewers run in a task's worktree (task-rs's diff pane, the Kiro extension's Changes):
+# reads only. Under [sandbox] mode = user, `task _git` runs them as the sandbox user (viewer_sandbox).
+VIEWER_GIT = ("rev-parse", "merge-base", "symbolic-ref", "diff", "ls-files", "cat-file")
+# What `task _git` runs as the sandbox user, in the worktree: git on a copy of the index that that user makes, so a
+# `git diff` that refreshes the index never takes the worktree's index.lock while the agent commits. The copy is
+# that user's own read: an index the agent turned into a link leads only to what the agent could read itself.
+VIEWER_GIT_SH = ('d=$(mktemp -d) || exit 1; '
+                 'i=$(git rev-parse --path-format=absolute --git-path index 2>/dev/null) && test -f "$i" '
+                 '&& cp -- "$i" "$d/index" 2>/dev/null && export GIT_INDEX_FILE="$d/index"; '
+                 'git "$@"; s=$?; rm -rf -- "$d"; exit $s')
+
+
+def viewer_sandbox():
+    """How the board viewers may run git in a task's worktree, which the agent may control: ("off", "") as you, as
+    before; ("user", name) only as the sandbox user, through `task _git`; ("refuse", why) not at all, in the "off
+    after user" state, where bin/task refuses its own git there too (refuse_after_user). docs/sandbox.md"""
+    if sandbox_mode() == "user":
+        return "user", sandbox_user()
+    try:
+        refuse_after_user()
+    except RuntimeError as e:
+        return "refuse", str(e)
+    return "off", ""
+
+
 def run_input(argv, data):
     r = subprocess.run(argv, input=data, capture_output=True)
     if r.returncode != 0:
@@ -7949,6 +7974,39 @@ def cmd_open(a):
     out(f"opening {home(wt)} with: {template}")
 
 
+def cmd_sandbox(a):
+    """One line for the board viewers (task-rs, the Kiro extension): off, user <name> or refuse <why>."""
+    mode, detail = viewer_sandbox()
+    out(f"{mode} {detail}".rstrip())
+
+
+def cmd_viewer_git(argv):
+    """task _git <id> [-c key=value ...] <subcommand> [args]: one read-only git command in the task's worktree, as
+    [sandbox] mode = user runs git there: as the sandbox user, never as you. Its output and exit code are git's."""
+    def refuse(msg):
+        print(f"error: {msg}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if not argv or not re.fullmatch(r"[1-9]\d{0,9}", argv[0]):
+        refuse("usage: task _git <id> [-c key=value ...] <subcommand> [args]")
+    tid, args = argv[0], argv[1:]
+    i = 0
+    while i + 1 < len(args) and args[i] == "-c":  # config for this command only; no other global option
+        i += 2
+    if i >= len(args) or args[i] not in VIEWER_GIT:
+        refuse(f"task _git runs only these git subcommands: {', '.join(VIEWER_GIT)}")
+    mode, detail = viewer_sandbox()
+    if mode != "user":
+        refuse("task _git runs git only as the [sandbox] user (mode = user): "
+               + (detail if mode == "refuse" else "with no sandbox, the viewers run git themselves"))
+    wt = load_run(tid).get("worktree", "")
+    if not wt or not Path(wt).is_dir():
+        refuse(f"task {tid} has no worktree on this machine")
+    sys.stdout.flush()
+    r = subprocess.run(as_agent(["env", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "sh", "-c", VIEWER_GIT_SH,
+                                 "sh", *args], wt), stdin=subprocess.DEVNULL)
+    sys.exit(r.returncode)
+
+
 def os_description():
     """This machine for a bug report: the OS, its version and CPU, and the Python that runs task."""
     import platform
@@ -8715,6 +8773,12 @@ COMMANDS = {
     "_kiro-extension": (cmd_kiro_extension, [], {},
                         "task _kiro-extension  # internal, for kiro/install.sh and windows/install.ps1: installs this "
                         "release's board extension in the IDEs that have an older one"),
+    "_sandbox": (cmd_sandbox, [], {}, "task _sandbox  # internal, for task-rs and the Kiro extension: how [sandbox] "
+                 "lets them run git in a task's worktree (off, user <name> or refuse <why>)"),
+    # flags None: the arguments go to the handler as they are (git's own options)
+    "_git": (cmd_viewer_git, ["id", "args..."], None,
+             "task _git <id> <git args>  # internal, for task-rs and the Kiro extension: read-only git in the task's "
+             "worktree as the [sandbox] user"),
     "_home": (cmd_home, [], {}, "task  # sync with the board, start Ready tasks, show what needs you"),
 }
 
@@ -8733,6 +8797,9 @@ def main(argv):
     if name not in COMMANDS:
         fail(f"unknown command {name!r}", "commands: " + ", ".join(n for n in COMMANDS if not n.startswith("_")), 2)
     handler, positional, flags, usage = COMMANDS[name]
+    if flags is None:
+        handler(rest)
+        return
     if "--help" in rest:
         out(f"usage: {usage}")
         return

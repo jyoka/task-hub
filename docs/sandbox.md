@@ -58,6 +58,36 @@ task-hub は、共有のフォルダ(clone と worktree)の上では、自分の
 `task _run`)は、worktree ではなく `~/.local/share/task-hub` で動きます。git を見るシェルのプロンプト(starship など)が、
 worktree の中であなたの権限で git を動かさないようにするためです。
 
+## ボードの画面(task-rs、Kiro の拡張)
+
+task-rs のカードの diff の欄と、Kiro の拡張の「変更」の画面も、エージェントの worktree ではあなたのユーザーで git を
+動かしません。どちらも、開くたびに `task _sandbox` に聞いて決めます(`[sandbox]` の読み方と決まりは `bin/task` の
+1 か所だけにあり、画面はそれをまねて書き直しません)。
+
+| 状態 | task-rs の diff の欄 | task-rs の `g`(Lazygit) | Kiro の拡張の「変更」 |
+|---|---|---|---|
+| `[sandbox]` なし(`off`) | これまでどおり、あなたの git で読む | これまでどおり開く | これまでどおり、あなたの git で読む |
+| `mode = user` | `task-agent` の git で読む(`task _git`)。見出しに `git run as task-agent` と出る | 開かない。理由を下の行に出す | `task-agent` の git で読む(`task _git`) |
+| `off` に戻したあと(両方のフォルダを消すまで) | git を動かさず、GitHub の PR の diff(`gh pr diff`)を出す | 開かない | git を動かさず、理由と PR を出す |
+| `task` に聞けない | config に `mode` がなく、`sandbox-used` の印もなければ、これまでどおり。そうでなければ `off` に戻したあとと同じ | 同じ | 同じ |
+
+- `task _git <番号> <git の引数>` は、`runs/<番号>.json` の worktree で、読むだけの git(`rev-parse`、`merge-base`、
+  `symbolic-ref`、`diff`、`ls-files`、`cat-file`)を `as_agent` と同じ `sudo -n -u task-agent -H -D <worktree> --` で
+  動かします。ほかのサブコマンドと、`-c` のほかの git の全体のオプションは、git を動かす前に断ります。`git diff` は
+  index を書き直すことがあるので、`task-agent` が作った index の写しを読ませます。エージェントの `git add` や
+  `commit` の index.lock とぶつかりません
+- `mode = user` で git を `task-agent` で動かすのは、PR にまだ push していない作業(コミットしていない変更、
+  新しいファイル)も、今までと同じように見せるためです。エージェントの仕込んだ設定は `task-agent` の権限でしか
+  動きません
+- `off` に戻したあとは、`task-agent` のセットアップが戻されているかもしれず、`sudo -u task-agent` に頼れません。
+  そこで worktree では誰の git も動かさず、GitHub の PR を読みます。見えるのは push したものだけです。
+  task-rs は `gh pr diff` を worktree の外(一時フォルダ)で動かします。Kiro の拡張は `task` と git のほかは
+  動かさない作りなので、差分は出さずに、理由と PR の URL を出します。この状態では `bin/task` もカードを始めないので、
+  上の手順で片付けるまでの間だけです
+- Lazygit は git を自由に動かすので、`task-agent` で動かす道はありません。`[sandbox]` があるときは開かず、
+  `d` の diff の欄を使うよう、下の行で知らせます
+- 拡張が worktree のファイル(差分の右側)を読むのは、git ではなくファイルとして読むだけです。何も実行しません
+
 ## 確かめ方
 
 テスト `test_agent_run_as_the_sandbox_user_sees_only_its_worktree_yet_the_run_opens_a_pr`(`tests/test_task.py`)が、
@@ -123,16 +153,8 @@ sudo -u task-agent -H npx playwright install chromium     # /var/lib/task-agent/
   (`/var/lib/task-agent/.claude/projects`)にあり、あなたからは読めないからです
 - worktree を **あなたのユーザーで** 開く(`task open`、エディタ、git を見るシェルのプロンプトで `cd` する)と、
   エディタやプロンプトの git があなたの権限で動き、エージェントの仕込んだ設定(`core.fsmonitor` など)を動かします。
-  中を見るときは `sudo -u task-agent -H git -C <worktree> diff` のように、`task-agent` で見るか、PR で見ます
-- **task-hub のボードの画面にも、あなたのユーザーで worktree に git を動かすものがあります。`mode = user` の間
-  (と、`off` に戻して両方のフォルダを消すまで)は、エージェントの worktree では使いません。**
-  - task-rs のカードの diff の欄と、`g`(Lazygit)。`git diff` や Lazygit があなたの権限で動き、エージェントが
-    clone の `.git/config` に書いた `core.fsmonitor` や、`diff.<名前>.textconv`(`.gitattributes` と組み合わせたもの)を動かします
-  - Kiro の拡張の inspect の画面。`core.fsmonitor` は切っていますが、`git diff` はあなたで動くので、仕込まれた
-    textconv や外部の diff のコマンドは動きます
-
-  これらを `task-agent` で動かすか、`mode = user` では断るようにするのは、別のタスク(フォローアップ)で直します。
-  それまでは、上のように `task-agent` で見るか、PR で見ます
+  中を見るときは、ボードの画面(task-rs の `d`、Kiro の拡張の「変更」。[上](#ボードの画面task-rskiro-の拡張))か、
+  `sudo -u task-agent -H git -C <worktree> diff` のように `task-agent` で見るか、PR で見ます
 - **`user` から `off` に戻すときは、次の順で、あなたが手で行います**(task-hub はどれも自分では動かしません)。
   1. `sudo scripts/setup_agent_user.sh uninstall`(workenv_setting)でセットアップを戻す
   2. エージェントが裏に残したプロセス(`nohup … &` など)を止める(たとえば `sudo pkill -u task-agent`)

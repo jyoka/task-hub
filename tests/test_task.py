@@ -923,6 +923,30 @@ else:
     fail(f"fake herdr: unsupported {a}")
 '''
 
+# sudo for the board viewers' tests ([sandbox] mode = user): notes its arguments, then runs what follows -- in -D's
+# folder with FAKE_SUDO_USER set to -u's user. The tests cannot switch users, so that variable stands for the user.
+FAKE_SUDO = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$TASK_TEST_SUDO_CALLS"
+user= dir=/
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u) user=$2; shift 2 ;;
+    -D) dir=$2; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+cd "$dir" || exit 1
+FAKE_SUDO_USER=$user exec "$@"
+'''
+
+# git that notes who ran it (FAKE_SUDO_USER, or "me"), in which folder, with which index file and arguments, then
+# runs the real one (REAL_GIT)
+FAKE_GIT_NOTES = r'''#!/bin/sh
+printf '%s\t%s\t%s\t%s\n' "${FAKE_SUDO_USER:-me}" "$(pwd)" "${GIT_INDEX_FILE:-}" "$*" >> "$TASK_TEST_GIT_CALLS"
+exec "$REAL_GIT" "$@"
+'''
+
 FAKE_OSASCRIPT = r'''#!/usr/bin/env python3
 # macOS's notifier, so the tests never show a real notification; it notes the arguments it got.
 import json, os, sys
@@ -2918,6 +2942,73 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(self.status(tid), "Blocked")
         self.assertEqual(self.agent_calls(), [])
         self.assertIn("user no-such-task-agent does not exist", self.comments(tid)[-1])
+
+    def viewer_fakes(self):
+        """A task worktree with work in it, runs/7.json naming it, and a fake sudo and a git that notes who ran it."""
+        fakebin = self.root / "fakebin"
+        for name, src in (("sudo", FAKE_SUDO), ("git", FAKE_GIT_NOTES)):
+            (fakebin / name).write_text(src)
+            (fakebin / name).chmod(0o755)
+        self.env.update(TASK_TEST_SUDO_CALLS=str(self.root / "sudo-calls"),
+                        TASK_TEST_GIT_CALLS=str(self.root / "git-calls"), REAL_GIT=shutil.which("git"))
+        wt = self.root / ".local/share/task-hub/worktrees/7"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(wt)], check=True)
+        (wt / "a.txt").write_text("one\n")
+        subprocess.run(["git", "-C", str(wt), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-qm", "base"], check=True, env=self.env)
+        (wt / "a.txt").write_text("one\ntwo\n")
+        runs = self.root / ".local/state/task-hub/runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "7.json").write_text(json.dumps({"repo": "jyoka/app", "branch": "task/7", "worktree": str(wt)}))
+        (self.root / "git-calls").unlink(missing_ok=True)  # the test's own commit
+        return wt
+
+    def git_calls(self):
+        f = self.root / "git-calls"
+        return [line.split("\t") for line in f.read_text().splitlines()] if f.exists() else []
+
+    def test_board_viewers_ask_how_to_run_git_and_task_git_runs_it_only_as_the_sandbox_user(self):
+        """task _sandbox tells task-rs and the Kiro extension how [sandbox] lets them run git in a task's worktree;
+        task _git runs their read-only git there as the sandbox user, never as you (docs/sandbox.md)."""
+        wt = self.viewer_fakes()
+        self.assertEqual(self.task("_sandbox"), "off\n")  # no [sandbox]: the viewers run git as before
+        self.task("_git", "7", "diff", "--", code=2)  # and task _git never runs git as you
+        self.write_config("\n[sandbox]\nmode = user\nuser = task-agent\n")
+        self.assertEqual(self.task("_sandbox"), "user task-agent\n")
+        index = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-path", "index"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        before = Path(index).read_bytes(), os.stat(index).st_mtime_ns
+        out = self.task("_git", "7", "-c", "core.quotepath=false", "diff", "--stat", "HEAD", "--")
+        self.assertIn("a.txt | 1 +", out)
+        self.assertIn("+two", self.task("_git", "7", "diff", "HEAD", "--"))
+        self.assertEqual(self.task("_git", "7", "ls-files"), "a.txt\n")
+        sudo = (self.root / "sudo-calls").read_text().splitlines()
+        self.assertTrue(sudo and all(line.startswith(f"-n -u task-agent -H -D {wt} -- ") for line in sudo), sudo)
+        calls = self.git_calls()
+        self.assertTrue(calls)
+        self.assertEqual({c[0] for c in calls}, {"task-agent"}, calls)  # every git in the worktree: as task-agent
+        self.assertEqual({c[1] for c in calls}, {str(wt)})
+        # on a copy of the index that task-agent made: the worktree's own index is never written
+        self.assertTrue(all(c[2] and c[2] != index for c in calls if not c[3].startswith("rev-parse")), calls)
+        self.assertEqual((Path(index).read_bytes(), os.stat(index).st_mtime_ns), before)
+        # reads only: other subcommands, global options and unknown tasks are refused before git runs
+        (self.root / "git-calls").unlink()
+        for argv in (["add", "."], ["-C", "/", "diff"], ["--git-dir=/x", "diff"], ["-c"], ["commit", "-m", "x"], []):
+            self.task("_git", "7", *argv, code=2)
+        self.task("_git", "8", "diff", code=2)  # no run of #8 here
+        self.task("_git", "../7", "diff", code=2)
+        self.assertEqual(self.git_calls(), [])
+        # off after user: neither as you nor as the agent's user (its setup may be undone): the viewers run no git
+        self.write_config("\n[sandbox]\nmode = off\nuser = task-agent\n")
+        (self.root / ".local/share/task-hub/repos").mkdir(parents=True)
+        (self.root / ".local/share/task-hub/sandbox-used").touch()
+        said = self.task("_sandbox")
+        self.assertTrue(said.startswith("refuse [sandbox] mode = off, but ~/.local/share/task-hub/repos is still there"),
+                        said)
+        self.task("_git", "7", "diff", code=2)
+        self.assertEqual(self.git_calls(), [])
+        self.write_config("\n[sandbox]\nmode = bwrap\n")
+        self.task("_sandbox", code=1)  # the viewers then run no git either (inspect.ts, tui.rs)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("setfacl"), "ACLs as the setup gives them")
     def test_mode_off_refuses_the_clones_while_the_agent_user_still_has_an_acl_on_them(self):

@@ -277,9 +277,11 @@
     `user` のときと、`off` で ACL を見つけたときにだけ作るので、印ができる前に `user` を使ったマシンも ACL から
     拾えます。断るメッセージの手順(uninstall、プロセスを止める、フォルダを消す)は人がするもので、task-hub は
     どれも動かしません。
-    task-hub のボードの画面のうち、task-rs の diff の欄と `g`、Kiro の拡張の inspect の画面は、まだあなたの
-    ユーザーで worktree に git を動かします。`user` の間はエージェントの worktree で使わないよう sandbox.md に
-    書き、直すのは別のタスクにしました。
+    task-hub のボードの画面(task-rs の diff の欄と `g`、Kiro の拡張の「変更」)も、エージェントの worktree では
+    あなたのユーザーで git を動かしません。`[sandbox]` の決まりを画面ごとに書き直さず、`task _sandbox` に聞きます。
+    `user` の間は `task _git` が読むだけの git を `task-agent` で動かします(push していない作業も見せるため)。
+    `off` に戻したあとは `task-agent` に頼れないので、誰の git も動かさず、task-rs は PR の diff(`gh pr diff`)、
+    拡張は理由と PR を出します。Lazygit は `task-agent` で動かせないので、`[sandbox]` があるときは開きません。
     詳しくは [sandbox.md](sandbox.md)。
 29. **タスクごとの決まりは、Goal の `Rules` に書き、Claude Code には権限の設定として渡します。** OpenAI の「dots」の
     Custom Rules(ひとりでしてよい、承認が要る、禁止)と同じ 3 段階を、`can:` / `ask:` / `never:` の行で書きます。
