@@ -28,7 +28,8 @@
 ```mermaid
 flowchart TB
     commands["commands<br/>cmd_home、cmd_list、cmd_start、cmd_comment、cmd_send_back、cmd_new、cmd_done、cmd_merge、cmd_share、cmd_watch、<br/>cmd_show、cmd_log、cmd_open、cmd_events、cmd_stats、cmd_update、cmd_feedback"]
-    mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、revert_merge、push_revert、base_green"]
+    mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>merge_gate、launch_premerge、cmd_premerge、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、revert_merge、push_revert、base_green"]
+    tiers["risk tiers<br/>read_tier_rules、tier_rules、tier_rules_or_none、final_reviewer、path_rule、risky_files、diff_lines、<br/>tier_of、human_asks、pr_changed_files、merge_tier、phone_merge_allowed、tier_merge"]
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
     readiness["readiness<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
@@ -247,6 +248,7 @@ flowchart LR
 | `task feedback` | `cmd_feedback`、`open_in_browser` | なし(ブラウザで Issue の画面を開くだけ) | なし |
 | `task _run <id>` | `cmd_run` | 3.3 の図 | runs、logs、metrics、events |
 | `task _fix <id> <base>` | `cmd_fix`、`fix_conflicts`、`build_fix_prompt`(`launch_fix` が起動) | `issue`(Goal)、git push、Issue にコメント、Blocked のときだけ Status | runs、logs、events |
+| `task _premerge <id> <base> <sha>` | `cmd_premerge`、`review_by`(`launch_premerge` が起動) | `issue`(Goal、レポート)、Issue にコメント | runs、logs、events、merge-queue(その `sha` の項目の `final`) |
 
 新しいコマンドは `COMMANDS` の表に `名前: (関数, 位置引数, フラグ, 使い方)` を 1 行足し、`cmd_<名前>(a)` を書きます。
 引数の解析、`--help`、エラーの形(`error:` と `help:` を stdout)は `main` が共通で行います。
@@ -580,6 +582,44 @@ stateDiagram-v2
   してから、最後にキューから外します(GitHub の失敗のときは残して、次に試し直す)
 - マージしたら、`sync` のマージの確認と同じ `close_merged`(Issue を閉じる、Done、`delete_merged_branch`、`cleanup`)を
   呼びます。キューは、マージした PR の `headRefName` と `headRefOid` を `delete_merged_branch` に渡します
+- `merge_ci` はチェックが通ったあと、`gh pr merge` の前に `merge_gate` を呼びます(下の「リスクの段階」)。`None` ならマージし、
+  それ以外はその 1 行を返して待つか、`merge_block` で止めます
+
+#### リスクの段階(`tier_merge`、`merge_gate`、`[merge.<owner/name>]` があるときだけ)
+
+- `read_tier_rules` は `[merge.<owner/name>]` を `{小文字の owner/name: {repo, tier, auto_paths, auto_lines, human_paths}}` に
+  読みます。読めない値は ValueError で、`tier_rules`(`sync` と `cmd_watch` の最初)が `fail` にします。`tier = auto` の
+  リポジトリがあるのに `[merge] queue` がオフ、`helper_agent(reviewer)` がない、`final_reviewer` がない、も `fail` です。
+  止まれないところ(実行の終わり、通知、`task intake`)は `tier_rules_or_none` で読み、`None` ならすべてのリポジトリを
+  `human` として扱います
+- `tier_of(rules, files, asks, verdict, ci, goal_off)` は次の順で決めます: `files` が `None` → `human`、`risky_files`
+  (`HUMAN_PATHS` と `human_paths`、名前を変えたファイルは前の名前も)→ `human`、`asks` が `None` か空でない → `human`、
+  `tier` が `human` か `tap` → それ、判定が `pass` でない、`goal_off`、`ci` が `green` か `later` でない、ファイルがない → `tap`、
+  すべてが `auto_paths`(`path_rule(p, True)`: 根から、大文字と小文字を区別)→ `auto`、`diff_lines` が `auto_lines` 以下 → `auto`、
+  ほかは `tap`。`diff_lines` は、`patch` のないファイル(バイナリ、大きすぎる。中身の変わらない名前の変更は除く)があれば `None`
+- `pr_changed_files(url, sha)` は `pulls/<番号>` の `head.sha` が `sha` で、`changed_files` が 0〜`PR_FILES_MAX`(3000)のときだけ
+  `pulls/<番号>/files?per_page=100&page=<k>` を読み、数が合い、読んだあとの `head.sha` もまだ `sha` なら一覧を返します。
+  ほかは `None`(読めない)、GitHub の失敗は RuntimeError です
+- `finish` は In review にするとき `merge_tier` で段階を決め、In review の出来事の `tier`(`{tier, why, asks}`)に入れます。
+  `ntfy_post` の `review_actions` は `phone_merge_allowed` のときだけ Merge ボタンを付け、`action_message` の merge は、
+  同じ `sha` の一番新しい In review の出来事の `tier` で同じ判定をして、`human` なら断ります(もうキューにあれば
+  `already queued`)
+- `tier_merge` は `sync` で `autopilot_merge` の前に呼びます(`autopilot_merge` には `[merge.<owner/name>]` のない
+  リポジトリだけを渡す)。対象と「1 回」の判定は `autopilot_merge` と同じで、`tier` の出来事も 1 回に数えます。
+  `asks` は In review の出来事の `tier` から、なければ Issue のレポート(`human_asks`)から読みます。`auto` なら
+  `enqueue(t, {"tier": "auto", "asks": asks})`
+- `merge_ci` は、項目の `tier` が `auto` なら `checks = required` でもすべてのチェックを読み、通ったものが 1 つもなければ
+  止め、`UNSTABLE` ではマージしません
+- `merge_gate` は、`auto` の項目と `[merge] final_review = all` のときだけ動きます。`auto` は今の `[merge.<owner/name>]` と
+  最後のコミット(`headRefOid`)の `pr_changed_files`、項目の `asks`、判定 `pass`、チェックの結果で `tier_of` を呼び、`auto` で
+  なければ止めます。次に、項目の `final.sha` がそのコミットでなければ、`launch_lock` を持って `final` を
+  `{sha, verdict: "", since}` にしてから `launch_premerge` します(`task _premerge` は同じ `sha` の項目にだけ判定を書く)。
+  そのコミットの `final` があって `task _premerge` が生きていなければ、`verdict` が `pass` のときだけマージします
+- `cmd_premerge` は worktree の `HEAD` がその `sha` であることを確かめ、`git diff origin/<base>...HEAD` を `review_by` に渡します
+  (自動レビューと同じ部品。指示に `PREMERGE_NOTE` を足す)。走れなかったら `blocked` を書きます。worktree の書き換えは
+  `snapshot` と `restore` で戻します
+- マージしたら、`auto` の項目は `merged` のあとに `auto-merged` を書きます。`notify` は `ALWAYS_NOTIFY` で `[notify] events` に
+  関係なく出し、`digest_report` は `auto_merged` の組と見出しの `+ N auto-merged` にします
 
 #### マージしたあとの GitHub のブランチ(`delete_merged_branch`)
 
@@ -789,7 +829,7 @@ sequenceDiagram
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
-| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun}], watch: [{id, title, repo, pr, base, sha, since}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`。`result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
+| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く)、`cmd_premerge`(その `sha` の項目の `final` だけ) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, tier, asks, why, final}], watch: [{id, title, repo, pr, base, sha, since}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`。`result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`tier` は `tier_merge` が入れた項目だけ `auto`(人が入れた項目にはない)、`asks` はそのときのレポートの判断を求める行、`why` は最後に決めた auto のわけ、`final` はマージ前のレビュー(`{sha, verdict, line, since}`。`verdict` が空なら走っている)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `share/run/<id>.sh` | `launch`(herdr のときだけ。0600) | ペインの `sh`(読んだら自分を消す) | シェルスクリプト |
@@ -844,7 +884,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 利用の上限で止まった `limit`(`agent`、`stage`、`until`、`reason` にエージェントの言った 1 行。カードの Blocked が通知されるので、
 既定の `[notify] events` には入れない)、
 マージキューの `queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、`ci-rerun-result`(この 2 つは既定の `[notify] events` には入れない)、
-`merged`、`conflict`、`reverted`、オートパイロットの `autopilot`
+`merged`、`conflict`、`reverted`、リスクの段階の `tier`(`tier`、`action` が `queued` か `left`、`sha`)、`final-review`(`sha`、終わったら `verdict`)、`auto-merged`(`[notify] events` に関係なく通知する)、オートパイロットの `autopilot`
 (`action` は `ready` か `merge`)、マージしたあとの GitHub のブランチの `branch`(`action` は `deleted`、`kept`、`failed`。
 既定の `[notify] events` には入れない)のどれかです。
 `reverted` の `pr` は revert の PR(作れなかったときはなし)、`reason` に元の PR と落ちた実行のリンクが入ります。`conflict` と
@@ -855,7 +895,8 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 `ci-rerun-result`(ファイルの順で、その `ci-rerun` のあと)が `passed` なら `passed_again` にも数えます(Blocked のあと
 `task merge` でまた入れると、同じコミットで 2 回走らせ直すことがあるため)。`metrics.jsonl` に入れないのは、そこを読むものが実行を数えるためです。
 空の欄は書きません。`digest` のキーは `DIGEST_KEYS` の順で、中身は [operations.md の「判断用の要点」](../operations.md#判断用の要点digest)。
-`check`(レポートの `### How to check it yourself` の最初の手順)は、その節のないレポートでは入りません。task-rs の TUI
+`[merge.<owner/name>]` のリポジトリの In review の出来事には `tier`(`{tier, why, asks}`)が入り、通知の本文に
+`tier: <段階>: <わけ>` の行が付きます。`check`(レポートの `### How to check it yourself` の最初の手順)は、その節のないレポートでは入りません。task-rs の TUI
 (`rust/src/tui.rs`)も詳細の欄に出します。
 
 ### 実行の集計(metrics.jsonl の 1 行)
@@ -923,7 +964,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
   同じく、`launch_lock` を持って実行が生きていないことを確かめてから書きます(`resumes`、`resume_stage`、`resumed_at`、
   空の `pid`)。そのあとは、起動した `task _run` だけが書きます。マージキューも同じで、実行が
   生きていないときに `merge_worktree` か `launch_fix` が書き、そのあとは `task _fix` だけが書きます。`alive` は
-  `_run <id>` と `_fix <id> <base>` のどちらも、そのタスクの実行と見なします
+  `_run <id>`、`_fix <id> <base>`、`_premerge <id> <base> <sha>` のどれも、そのタスクの実行と見なします
 - `merge-queue.json` だけは `task merge` と同期の 2 者が書くので、読んで変えて書く間 `merge-queue.lock` を持ちます。
   キューを進めるのは `merge-queue.work.lock` を取れた 1 つの task-hub だけです
 - JSON はすべて `write_atomic`(一時ファイルから置き換え。Windows は置き換えを試し直す)で書きます。読む側は
@@ -985,6 +1026,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 | ボタンの文(`task intake`) | `gh pr view`(PR の今の先頭のコミット)、Merge は `cmd_merge` と同じ呼び出し、Reject は `gh pr close --comment`、`gh issue comment`、Status | ボタン 1 回につき ボードの読み 1 + GraphQL 1 + 操作の分 | 人がボタンを押したときだけ。合わないトークン、使ったトークンは GitHub を呼ばない |
 | `sudo -n -u <user> -H -D <dir> --`(`[sandbox] mode = user` のときだけ) | エージェントの CLI、`[check]`、`[setup]`、clone と worktree への git、そこのファイルの読み書き(`as_agent`)。開始の前に `check_sandbox` が共有のフォルダに書けるかを試す | - | エージェントの起動ごと、git ごと |
 | `ps -A -o pid=,ppid=,pgid=,stat=,time=,comm=`(Windows にはない) | `agent_descendants`: watchdog がエージェントの子孫と CPU 時間を読む | - | エージェントの出力が 45 分近く途切れている間だけ、60 秒ごと |
+| リスクの段階(`pr_changed_files`): `gh api repos/<repo>/pulls/<番号>`(`head.sha`、`changed_files`)を 2 回と `pulls/<番号>/files?per_page=100&page=<k>` | REST | 2 + 100 ファイルごとに 1 | `[merge.<owner/name>]` のリポジトリで、実行が In review で終わるとき、レビューごとに 1 回(`tier_merge`)、auto の項目のマージの直前 |
 | `gh api repos/<repo>/compare/<base>...<branch>`(`[sandbox] mode = user` のときだけ) | `branch_compare`: 専用ユーザーが push したあと、先に進んでいるか(`ahead_by`)と PR の大きさ(`files`)を GitHub から読む | REST 1 回 | 実行の終わりに 2 回 |
 
 GraphQL は 1 時間 5000 ポイント、REST は 1 時間 5000 回です(アカウント全体で共有)。
@@ -1167,6 +1209,10 @@ v2 のセッションのファイルに残ることを 2.28.0 で確かめた)�
 28. `task update` は、ボードの拡張が入っていて版が古い IDE にだけ、そのリリースの VSIX を入れる。拡張のない IDE には
     何もしない。VSIX が取れない、入れられないときも更新は成功し、手で入れる案内を出す。VSIX の版は `bin/task` の
     `VERSION` と同じ(`npm run package`)
+29. `[merge.<owner/name>]` がなければ、段階は決めず、何も変わらない。いつも人が見るファイル、`human_paths`、判断を求める
+    レポート、読めない材料(ファイルの一覧、設定、レポート)は、`auto_paths` や `tier` に関係なく `human` になり、Merge
+    ボタンが付かず、ボタンの文も断る。`auto` の PR は人なしでキューに入ってマージされるが、通ったチェックがない、最後の
+    コミットで `auto` でない、マージ前のレビューが `pass` でない、のどれかなら止まる。人なしのマージはいつも通知する
 
 ## 10. テストの仕組み
 

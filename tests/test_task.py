@@ -334,6 +334,23 @@ elif a[:3] == ["api", "-X", "DELETE"] and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/g
     if git("-C", bare(f"{repo} {branch}"), "update-ref", "-d", f"refs/heads/{branch}").returncode:
         fail("gh: Reference does not exist (HTTP 422)")
     db.setdefault("deleted_branches", []).append(f"{repo} {branch}")
+elif a[0] == "api" and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/pulls/\d+/files\?per_page=100&page=\d+", a[1]):
+    # REST: a PR's changed files, a page of 100 at a time, from the real branches in the bare repo (no renames);
+    # db["pr_files"][url]: what GitHub says instead (renames, a binary file); db["pr_files_fail"]: GitHub fails
+    repo, number, page = re.fullmatch(r"repos/([\w.-]+/[\w.-]+)/pulls/(\d+)/files\?per_page=100&page=(\d+)", a[1]).groups()
+    if db.get("pr_files_fail"):
+        fail("HTTP 502: Bad Gateway")
+    key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
+    db.setdefault("pr_files_reads", []).append(pr["url"])
+    if pr["url"] in db.get("pr_files", {}):
+        files = db["pr_files"][pr["url"]]
+    else:
+        head, base = key.split(" ", 1)[1], pr.get("base") or "main"
+        stat = git("-C", bare(key), "diff", "--numstat", "--no-renames", f"{base}...{head}").stdout.splitlines()
+        files = [{"filename": n, "status": "modified", "additions": int(p) if p.isdigit() else 0,
+                  "deletions": int(m) if m.isdigit() else 0, **({"patch": "@@"} if p.isdigit() else {})}
+                 for p, m, n in (line.split("\t", 2) for line in stat)]
+    out = files[(int(page) - 1) * 100:int(page) * 100]
 elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<number>
     repo, number = a[1].split("/", 1)[1].rsplit("/pulls/", 1)
     if repo in db.get("broken_repos", []):
@@ -341,6 +358,11 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
     out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr)},
            "base": {"ref": pr.get("base") or "main"}}
+    if pr["url"] in db.get("pr_files", {}) or os.path.isdir(bare(key)):  # how many files GitHub says it changes
+        out["changed_files"] = db.get("changed_files", {}).get(pr["url"], len(
+            db["pr_files"][pr["url"]] if pr["url"] in db.get("pr_files", {}) else
+            git("-C", bare(key), "diff", "--name-only", "--no-renames",
+                f"{pr.get('base') or 'main'}...{key.split(' ', 1)[1]}").stdout.split()))
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
 elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a branch
@@ -638,6 +660,12 @@ if mode == "route":  # review items, then the learning route worker/PROMPT.md as
                "  - Trace: `hello.txt` -> `README.md`\n"
                "  - Check: n/a: no tests in this repo (not run)\n"
                "  - Explain yourself: why is the greeting a file, not code?\n")
+for path in dict.fromkeys(re.findall(r"WRITE=(\S+)", prompt)):  # WRITE=<path>: changes that file too
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(f"written by the agent: {path}\n")
+if "DECIDE" in prompt:  # a report whose Summary asks the human to decide something (worker/PROMPT.md)
+    report = report.replace("## Report\n\n", "## Report\n\n### Summary\n\n- Decide: should hello be capitalized?\n"
+                            "- People see hello.\n\n### Details\n\n", 1)
 if mode in ("blocked", "stuck"):  # stuck = blocked before changing anything
     report = "## Blocked\n\nNeed the Stripe test key.\n\n" + report
 if mode == "utf16":  # what PowerShell 5.1's `>` and Out-File write on Windows
@@ -702,6 +730,14 @@ if kind:
     if kind in ("minor", "needs"):
         body += "\n## Known issues\n\n- `hello.txt` has no newline check\n"
     Path(".task-review.md").write_text(body)
+    sys.exit(0)
+if "# Pre-merge review" in prompt:  # the merge queue's last look at the final diff: FINAL=<kind> picks its verdict
+    final = (re.findall(r"FINAL=(\w+)", prompt) or ["pass"])[-1]
+    body = {"pass": "## Verdict\n\npass\n\n## Review\n\nthe final diff is fine\n",
+            "needs": "## Verdict\n\nneeds changes\n\n## Review\n\nthe merge of main broke the greeting\n\n"
+                     "## Please fix\n\n- hello.txt: the greeting lost its newline\n"}.get(final)
+    if body:
+        Path(".task-review.md").write_text(body)
     sys.exit(0)
 forced = re.findall(r"REVIEW=(\w+)", prompt)  # a goal word that picks the verdict, when present
 if forced == ["boldpass"]:
@@ -4178,7 +4214,8 @@ class TaskTest(unittest.TestCase):
         url = self.ntfy_server()
         self.intake_config(url, "topic = phone\nsecret = s3cret-phone-0123456789\n")
         cfg = self.root / ".config" / "task-hub" / "config.ini"
-        cfg.write_text(cfg.read_text().replace("events = Done", "events = In review, Done") + "\n[merge]\nqueue = on\n")
+        cfg.write_text(cfg.read_text().replace("events = Done", "events = In review, Done")
+                       .replace("reviewer = off", "reviewer = reviewer") + "\n[merge]\nqueue = on\n")
         first, second = self.new("first", "Task first"), self.new("second", "Task second")
         for tid in (first, second):
             self.task("start", tid)
@@ -9848,6 +9885,280 @@ class TaskTest(unittest.TestCase):
             self.assertIn(why, self.task("watch", code=1))
             self.env.pop("TASK_WATCH_ONCE")
         self.assertEqual(self.status(tid), "Backlog")
+
+    # --- risk tiers: [merge.<owner/name>] says which In review PRs merge with no human (docs/operations.md) ---
+
+    def tiers(self, section="tier = auto\nauto_paths = hello.txt\n", merge="queue = on\n", reviewer=True, extra=""):
+        self.write_config(extra + (f"[merge]\n{merge}" if merge else "") + (f"[merge.jyoka/app]\n{section}" if section
+                                                                           else ""), reviewer=reviewer)
+
+    def green(self, tid):
+        """The PR's CI passed (the fake GitHub's checks)."""
+        db = self.gh()
+        db.setdefault("checks", {})[self.pr(tid)["url"]] = [{"name": "test", "bucket": "pass",
+                                                             "link": "https://ci.example/1"}]
+        self.save_db(db)
+
+    def tier_events(self, tid):
+        return [e for e in self.events_of(tid) if e["event"] == "tier"]
+
+    def queue(self):
+        f = self.root / ".local/state/task-hub/merge-queue.json"
+        return json.loads(f.read_text())["queue"] if f.exists() else []
+
+    def test_tier_classifier_assigns_each_tier_by_its_rules(self):
+        task = self.load_bin()
+        rules = {"repo": "jyoka/app", "tier": "auto", "auto_paths": ["docs/", "tests/**/*.py"], "auto_lines": 10,
+                 "human_paths": ["bin/"]}
+
+        def f(name, lines=1, **extra):
+            return {"filename": name, "status": "modified", "additions": lines, "deletions": 0, "patch": "@@", **extra}
+
+        def tier(files, asks=(), verdict="pass", ci="green", off=False, **changes):
+            return task.tier_of({**rules, **changes}, files, None if asks is None else list(asks), verdict, ci, off)
+
+        # auto: every file in auto_paths (from the repo's root), or a diff within auto_lines
+        self.assertEqual(tier([f("docs/guide.md", 500), f("tests/unit/test_a.py", 500)])[0], "auto")
+        self.assertEqual(tier([f("src/app.py", 3), f("src/b.py", 7)]), ("auto", "it changes 10 lines, within auto_lines (10)"))
+        self.assertEqual(tier([f("docs/guide.md")], ci="later")[0], "auto")  # before the queue, which waits for green
+        # tap: outside auto_paths and past auto_lines, or a size GitHub does not show (a binary file: no patch)
+        self.assertEqual(tier([f("src/app.py", 11)]), ("tap", "it changes src/app.py, outside auto_paths, and 11 lines, "
+                                                            "past auto_lines (10)"))
+        self.assertEqual(tier([{**f("src/logo.png", 0), "patch": None} | {}])[0], "auto")  # a patch key, even empty
+        binary = {k: v for k, v in f("src/logo.png", 0).items() if k != "patch"}
+        self.assertIn("an unknown number of lines", tier([binary])[1])
+        self.assertEqual(tier([f("src/docs/x.md", 50)])[0], "tap")  # docs/ is the root's, not any folder's
+        self.assertEqual(tier([f("Docs/x.md", 50)])[0], "tap")  # auto_paths mind the case: a miss is never auto
+        self.assertEqual(tier([f("tests/data.txt", 50)])[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], verdict="needs changes")[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], verdict="")[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], ci="not green")[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], off=True), ("tap", "its Goal says `Autopilot: off`"))
+        self.assertEqual(tier([])[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], tier="tap")[0], "tap")
+        self.assertEqual(tier([f("docs/a.md")], tier="human"), ("human", "[merge.jyoka/app] tier = human"))
+        # human: what a human always reviews wins over every allow-list, in any folder, whatever the case
+        everything = ["**"]  # read_tier_rules refuses it; here it shows that nothing lets a risky file through
+        for path, kind in [(".github/workflows/ci.yml", "a CI workflow"), (".GitHub/Workflows/x.yml", "a CI workflow"),
+                           ("web/.env.production", "a secret or env file"), ("deploy/prod.pem", "a secret or env file"),
+                           ("packages/ui/package-lock.json", "a dependency manifest or lockfile"),
+                           ("requirements-dev.txt", "a dependency manifest or lockfile"),
+                           ("Cargo.toml", "a dependency manifest or lockfile"),
+                           ("scripts/install.sh", "an install or setup script"),
+                           ("kiro/setup", "an install or setup script"), ("Dockerfile", "an install or setup script"),
+                           ("src/sandbox/run.py", "the sandbox or permission code"),
+                           (".claude/settings.json", "the sandbox or permission code"),
+                           ("bin/task", "a path in human_paths")]:
+            self.assertEqual(tier([f("docs/a.md"), f(path)], auto_paths=everything),
+                             ("human", f"it changes {kind} ({path})"), path)
+            self.assertEqual(tier([f(path)], tier="tap")[0], "human", path)
+        moved = f("docs/old.yml", previous_filename=".github/workflows/old.yml", status="renamed")
+        self.assertEqual(tier([moved])[0], "human")  # a rename changes the path it leaves too
+        self.assertEqual(tier(None), ("human", "its changed files could not be read in full from GitHub"))
+        self.assertEqual(tier([f("docs/a.md")], asks=None)[0], "human")  # its report could not be read
+        self.assertEqual(tier([f("docs/a.md")], asks=["Decide: keep the old API?"]),
+                         ("human", "its report asks you to decide: Decide: keep the old API?"))
+        many = [f(f".github/workflows/w{n}.yml") for n in range(5)]
+        self.assertTrue(tier(many)[1].endswith(" and 2 more"))
+        # what a report asks the human to decide: worker/PROMPT.md's "- Decide: ..." in its Summary or Please review
+        report = ("## Report\n\n### Summary\n\n- Decide: should an empty name block saving?\n- Signup shows it.\n\n"
+                  "### Details\n\n- decide nothing here\n\n## Please review\n\n- **Decision**: the retry count\n"
+                  "- hello.txt: wording\n")
+        self.assertEqual(task.human_asks(report), ["Decide: should an empty name block saving?",
+                                                   "**Decision**: the retry count"])
+        self.assertEqual(task.human_asks("## Report\n\n### Summary\n\n- People see hello.\n\n## Please review\n\n"
+                                         "- Learning route:\n  - Question: what changed?\n"), [])
+
+    def test_tiers_are_off_by_default_and_a_bad_tier_config_stops_before_anything_changes(self):
+        tid = self.new("ok")
+        for section, merge, reviewer, why in [
+                ("tier = fast\n", "queue = on\n", True, "tier must be human, tap or auto"),
+                ("tier = auto\n", "queue = on\n", True, "it has neither"),
+                ("tier = tap\nauto_path = docs/\n", "queue = on\n", True, "unknown name: auto_path"),
+                ("tier = auto\nauto_lines = many\n", "queue = on\n", True, "auto_lines must be a whole number"),
+                ("tier = auto\nauto_paths = **\n", "queue = on\n", True, "auto_paths cannot take '**'"),
+                ("tier = auto\nauto_paths = ../\n", "queue = on\n", True, "auto_paths cannot take '../'"),
+                ("tier = auto\nauto_paths = docs/\n", "", True, "the merge queue, which is off"),
+                ("tier = auto\nauto_paths = docs/\n", "queue = on\n", False, "no reviewer is set"),
+                ("tier = auto\nauto_paths = docs/\n", "queue = on\nfinal_review = some\n", True,
+                 "final_review must be auto or all"),
+                ("tier = auto\nauto_paths = docs/\n", "queue = on\nfinal_reviewer = off\n", True,
+                 "the pre-merge review has no reviewer")]:
+            self.tiers(section, merge, reviewer)
+            self.assertIn(why, self.task(code=1))
+            self.env["TASK_WATCH_ONCE"] = "1"
+            self.assertIn(why, self.task("watch", code=1))
+            self.env.pop("TASK_WATCH_ONCE")
+        self.write_config("[merge.app]\ntier = tap\n", reviewer=True)
+        self.assertIn("named [merge.<owner/name>]", self.task(code=1))
+        self.assertEqual(self.status(tid), "Backlog")
+        # off by default: no [merge.<owner/name>], so no PR is classified, none is queued, and the phone's Merge stays
+        self.tiers(section="")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.green(tid)
+        self.task()
+        self.task()
+        self.assertEqual((self.status(tid), self.pr(tid)["state"], self.queue()), ("In review", "OPEN", []))
+        self.assertEqual(self.tier_events(tid), [])
+        self.assertNotIn("tier", self.events_of(tid)[-1])
+        self.assertNotIn("pr_files_reads", self.gh())  # nothing more is asked of GitHub
+
+    def test_auto_tier_pr_is_queued_reviewed_again_and_merged_without_a_human(self):
+        url = self.ntfy_server()
+        self.tiers(extra=f"[notify]\nevents = Done\nntfy = {url}/my-topic\n")
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        review = self.events_of(tid)[-1]
+        self.assertEqual(review["tier"], {"tier": "auto", "why": "every file it changes is in auto_paths", "asks": []})
+        self.green(tid)
+        out = self.task()  # classified and queued; the queue starts the pre-merge review once its CI passed
+        self.assertIn("is auto: every file it changes is in auto_paths; queued for merge", out)
+        self.assertIn("started the pre-merge review of its final diff", out)
+        [tier] = self.tier_events(tid)
+        self.assertEqual((tier["tier"], tier["action"]), ("auto", "queued"))
+        self.assertEqual([e.get("tier") for e in self.queue()], ["auto"])
+        self.assertIn("tier", self.task("merge"))
+        self.fix_ended(tid)
+        self.assertEqual(self.pr(tid)["state"], "OPEN", "never merged before its pre-merge review passed")
+        final = self.reviewer_calls()[-1]
+        self.assertIn("# Pre-merge review", final["prompt"])
+        self.assertIn("hello.txt", final["prompt"])  # the final diff
+        out = self.task()
+        self.assertIn("merged", out)
+        self.assertEqual((self.status(tid), self.pr(tid)["state"]), ("Done", "MERGED"))
+        events = [e["event"] for e in self.events_of(tid)]
+        self.assertEqual(events[events.index("tier") - 1:events.index("Done") + 1],
+                         ["queued", "tier", "final-review", "final-review", "merged", "auto-merged", "Done"])
+        self.assertEqual([e.get("verdict") for e in self.events_of(tid) if e["event"] == "final-review"], [None, "pass"])
+        self.assertIn("## Pre-merge review", self.comments(tid)[-1])
+        # told whatever [notify] events says: on this machine and on the phone
+        self.wait_for(lambda: self.notifications_of(tid, "auto-merged"))
+        self.wait_for(lambda: any(p["json"]["title"].startswith(f"#{tid} auto-merged") for p in self.ntfy_posts))
+        digest = self.task("digest")
+        self.assertIn("1 auto-merged", digest)
+        self.assertIn(f"auto_merged[1]:\n  #{tid} Add hello | {self.pr(tid)['url']}", digest)
+
+    def test_human_tier_pr_never_merges_and_has_no_phone_merge_button(self):
+        url = self.ntfy_server()
+        self.intake_config(url)
+        cfg = self.root / ".config" / "task-hub" / "config.ini"
+        # its auto_paths allow .github/ and the whole tree's size: the human tier still wins
+        cfg.write_text(cfg.read_text().replace("events = Done", "events = In review, Done")
+                       .replace("reviewer = off", "reviewer = reviewer")
+                       + "\n[merge]\nqueue = on\n[merge.jyoka/app]\ntier = auto\nauto_paths = hello.txt .github/\n"
+                         "auto_lines = 1000\n")
+        workflow = self.new("ok WRITE=.github/workflows/ci.yml", "Touch the CI")
+        decide = self.new("ok DECIDE", "Ask a question")
+        for tid in (workflow, decide):
+            self.task("start", tid)
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+            self.green(tid)
+        self.wait_for(lambda: len(self.ntfy_posts) == 2)
+        posts = {p["json"]["title"].split(" ")[0]: p["json"] for p in self.ntfy_posts}
+        for tid, why in ((workflow, "it changes a CI workflow (.github/workflows/ci.yml)"),
+                         (decide, "its report asks you to decide: Decide: should hello be capitalized?")):
+            self.assertEqual([b["label"] for b in posts[f"#{tid}"]["actions"]], ["Reject", "View PR"])
+            self.assertIn(f"tier: human: {why}", posts[f"#{tid}"]["message"])
+        self.task()
+        self.task()
+        for tid in (workflow, decide):
+            self.assertEqual((self.status(tid), self.pr(tid)["state"]), ("In review", "OPEN"))
+            self.assertEqual([(e["tier"], e["action"]) for e in self.tier_events(tid)], [("human", "left")])
+        self.assertIn("a CI workflow (.github/workflows/ci.yml)", self.tier_events(workflow)[0]["reason"])
+        self.assertEqual(self.queue(), [])
+        self.assertNotIn("merged_order", self.gh())
+        # an older button (made before the section said so) is refused too: the run's tier for that commit decides
+        task = self.load_bin()
+        sha = self.on_origin(f"task/{workflow}", "rev-parse").strip()
+        number = self.pr(workflow)["url"].rsplit("/", 1)[1]
+        with unittest.mock.patch.dict(os.environ, self.env):
+            token = task.action_token("merge", workflow, "jyoka/app", number, sha)
+        self.ntfy_posts.clear()
+        self.ntfy_stream.append({"id": "b1", "event": "message", "topic": "phone",
+                                 "message": f"task-hub merge {workflow} jyoka/app#{number} {sha} {token}"})
+        self.env["TASK_WATCH_ONCE"] = "1"
+        out = self.task("intake")
+        self.assertIn("refused: this PR needs your full review (human tier: it changes a CI workflow", out)
+        self.assertEqual(self.queue(), [])
+        # the human reviewed it in full: `task merge` queues it as any approved PR, and the queue merges it
+        self.task("merge", workflow)
+        self.task()
+        self.assertEqual(self.pr(workflow)["state"], "MERGED")
+        self.assertNotIn("auto-merged", [e["event"] for e in self.events_of(workflow)])
+
+    def test_the_pre_merge_review_can_block_an_auto_merge(self):
+        self.tiers()
+        tid = self.new("ok FINAL=needs")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")  # the first review passed
+        self.wait_ended(tid)
+        self.green(tid)
+        self.task()
+        self.fix_ended(tid)
+        out = self.task()
+        self.assertIn("the pre-merge review did not pass (needs changes: the merge of main broke the greeting)", out)
+        self.assertEqual((self.status(tid), self.pr(tid)["state"]), ("Blocked", "OPEN"))
+        self.assertEqual(self.queue(), [])
+        self.assertNotIn("merged_order", self.gh())
+        self.assertEqual([e.get("verdict") for e in self.events_of(tid) if e["event"] == "final-review"],
+                         [None, "needs changes"])
+
+    def test_auto_tier_never_merges_without_green_ci_or_once_its_final_commit_is_risky(self):
+        self.tiers("tier = auto\nauto_lines = 5\n")
+        no_ci, pushed = self.in_review("ok", "ok")
+        self.wait_ended(no_ci)
+        self.wait_ended(pushed)
+        self.green(pushed)
+        self.task()  # both queued; no_ci has no checks at all, pushed starts its pre-merge review
+        self.assertEqual(self.status(no_ci), "Blocked")
+        self.assertIn("auto-merge needs a passing CI check, and its PR has none", self.events_of(no_ci)[-1]["reason"])
+        # someone pushes a workflow to the queued PR before the queue merges it
+        work = self.root / "push-workflow"
+        subprocess.run(["git", "clone", "-q", "-b", f"task/{pushed}", str(self.root / "origins/jyoka/app.git"),
+                        str(work)], check=True, capture_output=True)
+        (work / ".github/workflows").mkdir(parents=True)
+        (work / ".github/workflows/x.yml").write_text("on: push\n")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-qm", "a workflow"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(work), "push", "-q"], check=True, capture_output=True)
+        self.fix_ended(pushed)
+        self.task()
+        self.assertEqual((self.status(pushed), self.pr(pushed)["state"]), ("Blocked", "OPEN"))
+        self.assertIn("it is human now: it changes a CI workflow (.github/workflows/x.yml)",
+                      self.events_of(pushed)[-1]["reason"])
+        self.assertNotIn("merged_order", self.gh())
+
+    def test_auto_tier_files_github_cannot_list_in_full_are_never_auto(self):
+        self.tiers("tier = auto\nauto_lines = 50\n")
+        tid, = self.in_review("ok")
+        self.wait_ended(tid)
+        db = self.gh()
+        db.setdefault("changed_files", {})[self.pr(tid)["url"]] = 3001  # past what GitHub lists
+        self.save_db(db)
+        self.green(tid)
+        self.task()
+        self.assertEqual([(e["tier"], e["action"]) for e in self.tier_events(tid)], [("human", "left")])
+        self.assertIn("could not be read in full", self.tier_events(tid)[0]["reason"])
+        self.assertEqual(self.queue(), [])
+
+    def test_autopilot_leaves_a_tiered_repos_merges_to_its_tier(self):
+        self.write_config("[autopilot]\nrepos = jyoka/app\n[merge]\nqueue = on\n[merge.jyoka/app]\ntier = tap\n",
+                          reviewer=True)
+        tid = self.new("ok")
+        self.task()  # autopilot still moves it to Ready
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.green(tid)
+        self.task()
+        self.task()
+        self.assertEqual((self.status(tid), self.pr(tid)["state"]), ("In review", "OPEN"))
+        self.assertEqual(self.autopilot_events(tid), ["ready"])
+        self.assertEqual([(e["tier"], e["action"]) for e in self.tier_events(tid)], [("tap", "left")])
 
     # --- `task check`: the Goldfish's GO / NO-GO on a Goal, and [runner] readiness ---
 

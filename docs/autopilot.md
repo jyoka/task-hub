@@ -16,6 +16,10 @@
 Blocked になったカード、自動レビューが通らなかったカード、PR のない調べもの(research)のカード、一度でも
 Backlog から出たカードは、今までどおりあなたを待ちます。あなたは通知と `task events`、毎朝のまとめで、あとから何が起きたかを読みます。
 
+`[merge.<owner/name>]` を書いたリポジトリでは、マージキューに入れるかはオートパイロットではなくリスクの段階で決めます
+(段階が `auto` の PR だけを入れ、CI のワークフローや依存などを変える PR はあなたが読みます。
+[operations.md](operations.md#リスクの段階と自動マージmergeownername))。Ready に移すほうは変わりません。
+
 ## 設定
 
 `~/.config/task-hub/config.ini` に書きます。`[autopilot]` がなければ、今までと何も変わりません。

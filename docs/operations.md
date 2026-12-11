@@ -348,7 +348,7 @@ ntfy アプリで登録のトピックを開き、次の形で送ります:
 
 | ボタン | すること | 付くとき |
 |---|---|---|
-| Merge | その PR をマージキューに入れる(`task merge <番号>` と同じ) | `[merge] queue = on` のときだけ |
+| Merge | その PR をマージキューに入れる(`task merge <番号>` と同じ) | `[merge] queue = on` のときだけ。`[merge.<owner/name>]` のリポジトリでは、段階が `human` の PR には付かない([リスクの段階と自動マージ](#リスクの段階と自動マージmergeownername)) |
 | Reject | PR を閉じ、カードを Blocked にする(下記) | いつも |
 | View PR | PR をブラウザで開く(task-hub には何も送らない) | いつも |
 
@@ -440,6 +440,8 @@ resume = green      ; green(既定): 止めたキューは base が緑に戻る�
 - In review の通知の Merge ボタンを押す(`task intake` が要ります。[スマートフォンから PR を承認する](#スマートフォンから-pr-を承認するボタン))
 - `[autopilot]` に書いたリポジトリでは、自動レビューが `pass` の In review の PR を、task-hub があなたの代わりに入れます
   ([autopilot.md](autopilot.md))
+- `[merge.<owner/name>]` で `tier = auto` のリポジトリでは、段階が auto の PR を task-hub があなたの代わりに入れます
+  ([リスクの段階と自動マージ](#リスクの段階と自動マージmergeownername))
 
 `task merge` は今のキューを、`task merge <番号> --cancel` はキューから外します(wait for merge のカードは In review に
 戻します)。カードを wait for merge(列がなければ In review)から別の列に動かしても外れます。
@@ -524,10 +526,13 @@ resume = green      ; green(既定): 止めたキューは base が緑に戻る�
 | `Blocked` | 止めた(いつもの Status の出来事) | `merge queue: ...` |
 | `conflict` | キューにない In review の PR が競合した | 競合した base |
 | `reverted` | キューのマージで base の CI が赤くなり、revert の PR を作った(`pr` がその PR) | 落ちた base、元の PR、落ちた実行のリンク |
+| `tier` | `[merge.<owner/name>]` のリポジトリの PR の段階を決めた(レビューごとに 1 回。`tier`、`action` が `queued` か `left`、`sha`) | 段階とわけ |
+| `final-review` | マージ前のレビューを始めた、終わった(`verdict`、`sha`) | 判定とその 1 行目 |
+| `auto-merged` | auto の PR をマージした(すぐあとに `merged` と `Done` も出る) | マージ先と auto のわけ |
 | `branch` | マージした PR の `task/<番号>` を GitHub から消した、または残した(`action` が `deleted`、`kept`、`failed`) | 何をしたか、残したわけ |
 
 どれも `task events`、`/chief`(`--only` に足したもの)、ntfy(`[notify] events` に足したもの)から見えます。通知の既定には
-`conflict` と(いつもの)`Blocked`、`Done` が入っています(`ci-rerun` は入っていません)。`reverted` は `[notify] events` に関係なくいつも通知します。
+`conflict` と(いつもの)`Blocked`、`Done` が入っています(`ci-rerun` は入っていません)。`reverted` と `auto-merged` は `[notify] events` に関係なくいつも通知します。
 
 ### 止まったとき
 
@@ -541,6 +546,10 @@ resume = green      ; green(既定): 止めたキューは base が緑に戻る�
 | `its checks did not finish in N min: ...` | チェックが止まっていないか確かめます。長いなら `[merge] ci_minutes` を延ばします |
 | `GitHub does not allow the merge (BLOCKED: ...)` | 必須のレビューやブランチのルールが足りません。満たしてから `task merge` |
 | `GitHub does not allow the merge (UNSTABLE: ...)` | チェックはどれも落ちていないのに、`ci_minutes` を過ぎても GitHub が `UNSTABLE` のままでした。PR の画面でチェックを確かめてから `task merge` |
+| `auto-merge needs a passing CI check, and its PR has none: ...` | auto の PR に通ったチェックがありません。PR を読んでから `task merge`(人の承認として進みます) |
+| `auto-merge stopped on <コミット>: it is human now: ...`(`tap now` も) | 最後のコミットで auto でなくなりました(わけが続きます)。PR を読んでから `task merge` |
+| `auto-merge stopped: [merge.<owner/name>] no longer says tier = auto ...` | 設定が変わったか読めません。PR を読んでから `task merge` |
+| `the pre-merge review did not pass (...)` | マージ前のレビューの判定が `pass` でない(読めなかったときは `blocked`)。Issue の「Pre-merge review」のコメントを読んで直し、`task merge` |
 | `its PR was closed without merging`、`its PR is a draft` | PR を開き直す、または Ready for review にしてから `task merge` |
 
 チェックを待つ間や、GitHub がまだ計算中(`UNKNOWN`、チェックが通った直後の `UNSTABLE`)のときは、キューの同じリポジトリのほかの PR も待ちます。
@@ -586,6 +595,101 @@ revert の PR は 1 つのマージにつき 1 つだけです。途中で GitHu
 | `ack` | `task merge --resume <owner/name>` だけ(あなたが確かめてから) |
 
 `green` のときは、止めたリポジトリごとに 1 分に `gh run list` を 1 回足します。
+
+### リスクの段階と自動マージ(`[merge.<owner/name>]`)
+
+PR ごとに、人がどこまで見るかを 3 つの段階(tier)に分けます。リポジトリごとに `[merge.<owner/name>]` を書いたときだけ
+動きます。どのリポジトリにも書かなければ、今までと何も変わりません(既定はオフ)。
+
+| 段階 | 何が起きるか | どの PR が入るか |
+|---|---|---|
+| `auto` | task-hub があなたの代わりにマージキューに入れ、マージ前のレビュー(下記)が通ればマージします。マージしたら必ず知らせます | `tier = auto` のリポジトリで、自動レビューが `pass`、レポートが判断を求めていない、変えたファイルがすべて `auto_paths` の中か変えた行が `auto_lines` 以下、CI が緑 |
+| `tap`(既定) | 今までどおり。In review の通知の Merge ボタン(1 回のタップ)か `task merge` で入れます | `auto` でも `human` でもない PR |
+| `human` | Merge ボタンを付けません。ボタンの文が届いても断ります。PR を全部読んでから `task merge <番号>` で入れます | 下の「いつも人が見るファイル」か `human_paths` を変える PR、レポートが判断を求める PR、`tier = human` のリポジトリの PR、何かを読めなかった PR |
+
+```ini
+[merge]
+queue = on                    ; tier = auto には必須
+final_review = auto           ; auto(既定): auto の PR だけマージ前のレビューをする。all: キューのすべての PR
+final_reviewer = reviewer     ; マージ前のレビューのエージェント。省略すると [runner] reviewer と同じ。agent: カードのエージェント
+
+[merge.you/app]
+tier = auto                   ; human、tap(省略したとき)、auto
+auto_paths = docs/ tests/**/*.md   ; 空白かカンマ区切り。リポジトリの根から。大文字と小文字を区別する
+auto_lines = 40               ; 変えた行(足した行と消した行の和)がこれ以下なら auto。0(省略したとき): 大きさでは決めない
+human_paths = bin/ deploy/    ; いつも人が見るファイルに足すもの(下記の書き方)
+```
+
+- `tier = auto` には、`auto_paths` か `auto_lines` の少なくとも 1 つが要ります。`auto_paths = *` や `**`(すべてのファイル)は
+  書けません。すべてを入れたいときは、そのことを `auto_lines` で書きます
+- パターンの書き方: `/` を含まない名前(`Makefile`、`*.pem`)はどの深さでも合い、`/` を含むもの(`.github/workflows/`)は
+  リポジトリの根から合います。どちらも、合ったフォルダーの下のファイルすべてに合います。`*` は 1 つのフォルダーの中、
+  `**` はフォルダーをまたぎます。`auto_paths` だけはいつも根からで、`docs/` は `src/docs/` に合いません
+- 名前を間違えた、知らないキーがある、`tier` や `auto_lines` が読めない、同じリポジトリの節が 2 つある、`..` を含む
+  パスがある、`tier = auto` なのにキューがオフか `[runner] reviewer = off`、マージ前のレビューのエージェントがない、の
+  どれでも、`task` と `task watch` は何もせずに `error:` で止まります。書き間違いで決まりがゆるくなることはありません
+
+#### いつも人が見るファイル
+
+次のファイルを変える PR(名前を変えたときは、前の名前も数えます)は、`auto_paths` や `tier` に何を書いても `human` です。
+`auto_paths` より先に見ます。大文字と小文字は区別しません(見落とすとマージしてしまうからです)。一覧はコードの
+`HUMAN_PATHS` にあり、主なものは次のとおりです。
+
+| 種類 | 例 |
+|---|---|
+| CI のワークフロー | `.github/workflows/`、`.github/actions/`、`CODEOWNERS`、`.gitlab-ci.yml`、`.circleci/`、`Jenkinsfile` |
+| 秘密情報と env のファイル | `.env`、`.env.*`、`*.env`、`.envrc`、`*.pem`、`*.key`、`id_rsa*`、`.npmrc`、`.pypirc`、`.netrc`、名前に `secret` か `credential` を含むもの |
+| 依存の宣言とロックファイル | `package.json`、`package-lock.json`、`yarn.lock`、`poetry.lock`、`requirements*.txt`、`pyproject.toml`、`setup.py`、`go.mod`、`go.sum`、`Cargo.toml`、`Gemfile`、`pom.xml`、`.gitmodules` |
+| インストールとセットアップのスクリプト | `install`、`install*.sh`、`setup*.ps1`、`bootstrap`、`Makefile`、`Dockerfile*`、`docker-compose*`、`.devcontainer/`、`.pre-commit-config.yaml`、`.husky/` |
+| サンドボックスと権限のコード | 名前に `sandbox` か `permission` を含むもの、`sudoers*`、`.claude/`、`.codex/`、`.mcp.json`、`*.service` |
+
+広く合うように作ってあります。たとえば `docs/sandbox.md` も `human` です。task-hub 自身のように、サンドボックスの
+コードがほかの名前のファイル(`bin/task_hub.py`)にあるリポジトリでは、`human_paths = bin/` のように足します。
+
+#### 読めないときは auto にしない(fail closed)
+
+自動でマージするかを決める材料のうち 1 つでも読めなければ、その PR は auto になりません。
+
+| 読めなかったもの | 段階 |
+|---|---|
+| `[merge.<owner/name>]`(通知や実行の終わりで読めなかった) | `human`(Merge ボタンなし) |
+| PR の変えたファイルの一覧(GitHub が 3000 ファイルまでしか出さない、数が `changed_files` と合わない、読む間に先頭のコミットが動いた) | `human` |
+| レポートが判断を求めているか | `human` |
+| 自動レビューの判定(`pass` でない、ない) | `tap` |
+| CI(キューで、通ったチェックが 1 つもない、どれかが通っていない) | 止める(Blocked) |
+| 変えた行の数(バイナリや大きすぎて GitHub が差分を出さないファイルがある) | 大きさでは auto にしない(`auto_paths` の中なら auto) |
+
+レポートが判断を求めている、とは、レポートの Summary か Please review に `- Decide: ...` のような行(`Decide`、
+`Decision`、`Question for you`、`needs your decision` などで始まる箇条書き)があることです([worker/PROMPT.md](../worker/PROMPT.md))。
+
+#### auto の PR がマージされるまで
+
+1. 実行が In review で終わると、通知に段階とわけ(`tier: auto: every file it changes is in auto_paths` など)が付きます。
+   `human` なら Merge ボタンは付きません
+2. 次の確認で、レビューごとに 1 回だけ段階を決め直し(GitHub の `pulls/<番号>` と `pulls/<番号>/files` を読む)、
+   `tier` の出来事を書きます。`auto` ならマージキューに入れます(`task merge` の一覧の `tier` の欄が `auto`)。
+   オートパイロットと同じく、レビューしたコミットのままの、開いていて draft でない、その実行の PR だけです。
+   Goal に `Autopilot: off` の行があれば `tap` です
+3. キューは今までどおり base に追いつかせ、チェックを待ちます。auto の PR は `checks = required` でも
+   すべてのチェックを待ち、通ったチェックが 1 つもなければ止めます(CI のないリポジトリでは auto の PR はマージされません)。
+   `UNSTABLE` でもマージしません
+4. チェックが通ったら、マージする最後のコミット(base をマージしたあと)で段階をもう一度決めます。base の取り込みや
+   競合の解消でいつも人が見るファイルが入った、`auto_paths` の外に出た、`[merge.<owner/name>]` が `tier = auto` で
+   なくなった、のどれかなら止めます
+5. **マージ前のレビュー**: その最後のコミットの差分(`origin/<base>...HEAD`、競合の解消を含む)を、レビューのエージェントが
+   もう一度読みます(`task _premerge`。`task list` には `pre-merge-review` の段階が出ます)。判定は Issue に
+   「Pre-merge review」のコメントで残り、`final-review` の出来事になります。`pass` でなければ止めます。
+   レビューはコミットごとに 1 回で、そのあと base が進んでコミットが変われば、新しいコミットでもう一度読みます
+6. マージしたら、`auto-merged` の出来事を書きます。`[notify] events` に関係なくいつも知らせ(ntfy にも)、
+   毎日のまとめ(`task digest`)にも `auto-merged` の組として出ます
+
+止めたときはいつもの `merge queue: ...` の Blocked です。PR を読んでから `task merge <番号>` で入れ直すと、
+人が承認した PR(tap)として進みます。`[merge] final_review = all` にすると、人が承認した PR にもマージ前のレビューをします
+(`pass` でなければ止めます)。
+
+`[merge.<owner/name>]` のあるリポジトリは、`[autopilot] repos` にあっても、マージは段階で決めます(オートパイロットが
+入れるのは auto の PR だけになります。Ready に移すほうは変わりません)。
+
 ### マージしたあとのブランチ
 
 カードを Done にするとき、マージ済みの PR の `task/<番号>` を GitHub から消します。リポジトリの設定
