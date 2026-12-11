@@ -122,7 +122,9 @@ WATCH_SECONDS = 60
 # "autopilot": a card [autopilot] moved to Ready or queued for merge in the human's place;
 # "over budget": a run used more than its budget (over_budget)
 NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget"
-ALWAYS_NOTIFY = {"reverted"}  # the merge queue undid a merge that turned the base red: told whatever [notify] events says
+# told whatever [notify] events says: the merge queue undid a merge that turned the base red (reverted), or merged a
+# PR no human approved ([merge.<owner/name>] tier = auto: auto-merged)
+ALWAYS_NOTIFY = {"reverted", "auto-merged"}
 # a line of the Goal that keeps [autopilot] off this one card, both its start and its merge (a note, a PRD, a step
 # only a human can do). Also as a list item, in emphasis or code, with a period: a miss would start the card.
 # Patterns like this one are kept as strings for re.search and the like, which compile one the first time it is used
@@ -1364,9 +1366,10 @@ def get(tid):
     fail(f"task {tid} not found on the board", "run `task` to see the board")
 
 
-def set_status(t, status, reason="", digest_=None, sha=""):
+def set_status(t, status, reason="", digest_=None, sha="", tier=None):
     """digest_: the event's digest; a Blocked without one gets its reason as the digest.
-    sha: the PR's head commit the run just pushed, for the phone's buttons on the In review notification."""
+    sha: the PR's head commit the run just pushed, for the phone's buttons on the In review notification.
+    tier: the PR's risk tier there (merge_tier), in a repo with [merge.<owner/name>]."""
     if not t.get("item"):  # the card was removed from the Project; nothing to move
         return
     # a t without "status" came from somewhere that does not know it: unchecked, rather than another GitHub call
@@ -1384,7 +1387,7 @@ def set_status(t, status, reason="", digest_=None, sha=""):
     t["status"] = status
     if digest_ is None and status == BLOCKED and reason:
         digest_ = {"reason": clip(reason, DIGEST_TEXT)}
-    emit(t, status, reason=reason, pr=t.get("pr", ""), digest=digest_, sha=sha)
+    emit(t, status, reason=reason, pr=t.get("pr", ""), digest=digest_, sha=sha, tier=tier)
     move_to_top(t)  # after the event: whoever sees the new Status finds its event already written
     # the team's copy (`task share`) last: a slow or failing team's GitHub never holds back the event
     to_team(t, f"the Status {status}", lambda team, n: team.move(n, status, share_config(team.repo)))
@@ -1408,6 +1411,8 @@ def notification(e):
             if v]
     if e["event"] == "slow":  # the notification may be all the human sees of it
         body.append("stop it with Ctrl-C in its tab, if you want; task-hub never does")
+    if isinstance(e.get("tier"), dict):  # [merge.<owner/name>]: why it has a Merge button or not
+        body.append(f"tier: {e['tier'].get('tier')}: {e['tier'].get('why', '')}")
     return f"#{e['id']} {e['event']}: {e.get('title', '')}", "\n".join(body + ([d["pr"]] if d.get("pr") else []))
 
 
@@ -1485,7 +1490,7 @@ def ntfy_post(e, title, body):
                         click)
     if post and e["event"] == IN_REVIEW and pr and e.get("sha") and e.get("id"):
         try:
-            actions = review_actions(e["id"], pr, e["sha"])
+            actions = review_actions(e["id"], pr, e["sha"], e.get("tier"))
         except OSError:  # no key file to sign with: the notification still goes, without buttons
             actions = []
         if actions:
@@ -1731,9 +1736,10 @@ def alive(t):
             return False  # no run of this task on this machine
         # launched (or resumed, relaunch) but `_run` has not recorded itself yet; give it two minutes
         return seconds_since(t.get("resumed_at") or t["started"]) < 120
-    # this task's own run (or its conflict fix, `_fix <id> <base>`): pids are handed out again (soon on Windows; and
-    # the run files outlive a restart), to another task's run too, and an agent's prompt can say _run
-    own = rf"\s_(run\s+{t['id']}|fix\s+{t['id']}\s+\S+)\s*$"
+    # this task's own run (or its conflict fix, `_fix <id> <base>`, or its pre-merge review, `_premerge <id> <base>
+    # <sha>`): pids are handed out again (soon on Windows; and the run files outlive a restart), to another task's
+    # run too, and an agent's prompt can say _run
+    own = rf"\s_(run\s+{t['id']}|fix\s+{t['id']}\s+\S+|premerge\s+{t['id']}\s+\S+\s+[0-9a-f]+)\s*$"
     if WINDOWS:
         return bool(re.search(own, windows_command_line(int(t["pid"]))))
     r = run("ps", "-p", t["pid"], "-o", "command=")
@@ -5134,7 +5140,11 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         set_review(t, review_verdict)
     except RuntimeError as e:  # the verdict is in the report anyway: the field must never cost the run
         say(f"== could not set the Project's {REVIEW_FIELD} field: {e}")
-    set_status(t, status, reason=parsed.blocked, digest_=digest(report=body), sha=head if status == IN_REVIEW else "")
+    # the risk tier of the PR it opens ([merge.<owner/name>]), for the phone's buttons: read from GitHub, never from the
+    # worktree the agent wrote
+    tier = merge_tier(t, body, head) if status == IN_REVIEW and head else None
+    set_status(t, status, reason=parsed.blocked, digest_=digest(report=body), sha=head if status == IN_REVIEW else "",
+               tier=tier)
     return status
 
 
@@ -5518,7 +5528,8 @@ def merge_config():
     """[merge]: queue (off by default), prefix (fix In review PRs that conflict before anyone approves them), checks
     (all, or only the required ones), ci_minutes (how long to wait for them), rerun (run a commit's failed checks again
     once before blocking, or not), revert (watch the base's CI after each merge, on by default), resume (when a paused
-    queue goes on: green, or only ack). A bad value stops before anything changes."""
+    queue goes on: green, or only ack), final_review (which PRs the pre-merge review reads: auto-tier ones, or all).
+    A bad value stops before anything changes."""
     m = config()["merge"]
 
     def switch(key, default="off"):
@@ -5541,8 +5552,17 @@ def merge_config():
     if rerun not in ("0", "1"):
         fail(f"[merge] rerun must be 0 or 1; got {rerun!r}",
              f"fix it in {home(CONFIG)} (default {MERGE_RERUNS}: run a commit's failed checks again once; 0: never)")
+    final = m.get("final_review", "").strip().lower() or "auto"
+    if final not in MERGE_FINAL_REVIEWS:
+        fail(f"[merge] final_review must be auto or all; got {final!r}",
+             f"fix it in {home(CONFIG)} (default auto: the pre-merge review reads the auto-tier PRs only)")
+    reviewer = m.get("final_reviewer", "").strip()
+    if reviewer and reviewer.lower() not in ("agent", "off") and not config().has_option("agents", reviewer):
+        fail(f'unknown agent "{reviewer}" in [merge] final_reviewer',
+             f"name one of [agents] in {home(CONFIG)}, or agent (the card's own); left out, [runner] reviewer's")
     return {"queue": switch("queue"), "prefix": switch("prefix"), "required": checks == "required",
-            "ci_seconds": int(minutes) * 60, "rerun": int(rerun), "revert": switch("revert", "on"), "resume": resume}
+            "ci_seconds": int(minutes) * 60, "rerun": int(rerun), "revert": switch("revert", "on"), "resume": resume,
+            "final_review": final}
 
 
 def read_queue():
@@ -5827,8 +5847,10 @@ def git_said(r, limit=300):
 
 
 def merge_ci(t, e, pr, settings):
-    """Wait for the PR's checks, then merge it when GitHub says it can."""
-    checks = pr_checks(e["pr"], settings["required"])
+    """Wait for the PR's checks, then merge it when GitHub says it can. A PR no human approved (tier auto) waits for
+    all its checks, needs one at least, and passes merge_gate first."""
+    auto = e.get("tier") == "auto"
+    checks = pr_checks(e["pr"], settings["required"] and not auto)
     failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
     waited, limit = seconds_since(e.get("since") or now()), settings["ci_seconds"]
     pending = [c.get("name") or "?" for c in checks if c.get("bucket") == "pending"]
@@ -5842,6 +5864,9 @@ def merge_ci(t, e, pr, settings):
             return merge_block(t, e, f"its checks did not finish in {limit // 60} min: {', '.join(pending)}")
         ci_wait(t, e, pr, f"waiting for {', '.join(pending)}")
         return f"waiting for its checks: {', '.join(pending)}"
+    if auto and not any(c.get("bucket") == "pass" for c in checks):  # no CI is no green CI
+        return merge_block(t, e, f"auto-merge needs a passing CI check, and its PR has none: {e['pr']}; "
+                                 f"`task merge {t['id']}` queues it once you looked")
     if checks and rerun_of(e).get("sha") == pr["headRefOid"]:  # none failed or runs: the ones run again passed
         rerun_result(t, e, "passed")
     state = pr.get("mergeStateStatus") or ""
@@ -5850,13 +5875,20 @@ def merge_ci(t, e, pr, settings):
         return f"{pr['baseRefName']} moved on; merging it in at the next check"
     # [merge] checks = required: the required ones all passed above, so the ones still running or failed are not
     # required, and GitHub merges an UNSTABLE PR
-    if state in MERGE_READY or (state == "UNSTABLE" and settings["required"]):
+    if state in MERGE_READY or (state == "UNSTABLE" and settings["required"] and not auto):
+        held = merge_gate(t, e, pr, settings, checks)
+        if held:
+            return held
         # only the commit whose checks passed: a push since then waits for its own
         gh("pr", "merge", e["pr"], "--merge", "--match-head-commit", pr["headRefOid"])
         queue_drop(t["id"])
         if settings["revert"]:
             watch_merge(t, e, pr)
         emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue")
+        if auto:  # told whatever [notify] events says (ALWAYS_NOTIFY), and kept for `task digest`
+            emit(t, "auto-merged", pr=e["pr"], sha=pr["headRefOid"],
+                 reason=f"merged into {pr['baseRefName']} with no human: {e.get('why') or 'its tier is auto'}; "
+                        "the pre-merge review passed")
         close_merged(t, {"merged": True, "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]}})
         return f"merged {e['pr']}"
     if state == "UNSTABLE" and waited < limit:
@@ -5990,6 +6022,133 @@ def ci_wait(t, e, pr, reason):
     if e.get("ci_wait") != pr["headRefOid"]:
         queue_set(e, ci_wait=pr["headRefOid"])
         emit(t, "ci-wait", pr=e["pr"], reason=reason)
+
+
+# ---------- the last look before the queue merges: an auto tier on the final commit, and the pre-merge review ----------
+
+PREMERGE_STAGE = "pre-merge-review"  # the run's stage while `task _premerge` reviews the final diff
+PREMERGE_NOTE = """# Pre-merge review
+
+This is the last review before the merge queue merges this pull request, and no human may look at it before then.
+The queue has merged its base branch into it, so the diff below is what the merge adds to the base, conflict
+resolutions included. Review it as the whole pull request: anything you would not merge unseen is not a pass."""
+
+
+def merge_gate(t, e, pr, settings, checks):
+    """The last look before the queue merges, once its checks passed: None to merge it, else what it did, one line.
+    An auto-tier entry (no human approved it) must still be auto on this very commit (tier_of, with its CI green),
+    and pass the pre-merge review of its final diff; with [merge] final_review = all, every PR must pass that review."""
+    auto, sha = e.get("tier") == "auto", pr["headRefOid"]
+    if not auto and settings["final_review"] != "all":
+        return None
+    if auto:
+        rules = (tier_rules_or_none() or {}).get(e["repo"].lower())
+        if not rules or rules["tier"] != "auto":
+            return merge_block(t, e, f"auto-merge stopped: [merge.{e['repo']}] no longer says tier = auto (or cannot be "
+                                     f"read); `task merge {t['id']}` queues it once you looked")
+        green = checks and all(c.get("bucket") in ("pass", "skipping") for c in checks) \
+            and any(c.get("bucket") == "pass" for c in checks)
+        asks = e.get("asks") if isinstance(e.get("asks"), list) else None
+        tier, why = tier_of(rules, pr_changed_files(e["pr"], sha), asks, "pass", "green" if green else "not green",
+                            t.get("autopilot_off"))
+        if tier != "auto":
+            return merge_block(t, e, f"auto-merge stopped on {sha[:7]}: it is {tier} now: {why}; "
+                                     f"`task merge {t['id']}` queues it once you looked")
+        if e.get("why") != why:
+            queue_set(e, why=why)
+    final = e["final"] if isinstance(e.get("final"), dict) else {}
+    if final.get("sha") != sha:  # none yet, or one of an earlier commit (the base moved on, a push)
+        with launch_lock(t["id"]) as mine:
+            if not mine or alive(load_run(t["id"])):
+                return "its run is starting in another task-hub"
+            queue_set(e, final={"sha": sha, "verdict": "", "since": now()})  # first: the review writes its verdict here
+            try:
+                launch_premerge(t, pr)
+            except (RuntimeError, OSError):  # not started: the next check tries again
+                queue_set(e, final={})
+                raise
+        emit(t, "final-review", pr=e["pr"], sha=sha, reason=f"the pre-merge review of its final diff started "
+                                                            f"({t['agent']} reviews {sha[:7]})")
+        return f"started the pre-merge review of its final diff at {sha[:7]} (`task log {t['id']}`)"
+    if final.get("verdict") != "pass":  # merge_step waited for the review's run: it is over
+        why = f"{final['verdict']}: {final.get('line') or 'see the Issue'}" if final.get("verdict") else \
+            f"it ended without a verdict, see `task log {t['id']}`"
+        return merge_block(t, e, f"the pre-merge review did not pass ({why})"
+                                 + (f"; `task merge {t['id']}` queues it once you looked" if auto else ""))
+    return None
+
+
+def launch_premerge(t, pr):
+    """Start `task _premerge <id> <base> <sha>` in the background: the reviewer reads the PR's final diff (its base
+    merged in) in the task's worktree. The card stays where it is; `task list` shows the stage."""
+    t["agent"] = t.get("agent") or config()["runner"]["agent"]
+    reviewer = final_reviewer(t)
+    if not reviewer or not config().has_option("agents", reviewer):
+        raise RuntimeError(f'the pre-merge review has no reviewer: "{reviewer}" is not in [agents]')
+    check_ready(reviewer)
+    wt = merge_worktree(t, pr["headRefName"])
+    LOGS.mkdir(parents=True, exist_ok=True)
+    t.update(worktree=str(wt), branch=pr["headRefName"], log=str(LOGS / f"{t['id']}.log"), pid="", stage=PREMERGE_STAGE)
+    save_run(t)  # before it starts: the review reads it
+    t["pid"] = str(start_logged([sys.executable, str(BIN), "_premerge", t["id"], pr["baseRefName"], pr["headRefOid"]],
+                                wt if sandbox_mode() == "off" else DATA, t["log"]).pid)
+    save_run(t)  # alive() at once
+
+
+def cmd_premerge(a):
+    """One pre-merge review (launch_premerge): the reviewer reads the final diff, what merging the PR adds to its base,
+    and the verdict goes into the queue entry for that commit, on the Issue and into a `final-review` event. A review
+    that cannot run leaves the verdict blocked: the queue never merges on a review it does not have."""
+    t = {"id": a["id"], **load_run(a["id"])}
+    t["pid"] = str(os.getpid())
+    save_run(t)
+    log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
+
+    def say(line):
+        print(line, flush=True)
+        if log:
+            log.write(line + "\n")
+            log.flush()
+
+    wt, sha, reviewer = Path(t["worktree"]), a["sha"], final_reviewer(t)
+    say(f"== task {t['id']}: pre-merge review of {t.get('branch', '')} at {sha[:7]} | reviewer {reviewer} | {now()}")
+    result = None
+    try:
+        if git_out(wt, "rev-parse", "HEAD") != sha:
+            raise RuntimeError(f"the worktree {home(wt)} is not at the PR's {sha[:7]}")
+        diff = git_shared(wt, "diff", f"origin/{a['base']}...HEAD", "--").stdout
+        if not diff.strip():
+            raise RuntimeError(f"its final diff with {a['base']} is empty")
+        i = issue(t)
+        mode = review_mode()
+
+        def launch(prompt, label):
+            shared_unlink(wt / REVIEW_FILE)
+            snap = snapshot(wt)
+            code = run_agent_process(reviewer, prompt, wt, say, f"pre-merge {label}")
+            return review_result(label, code, restore(wt, snap), agent_file(wt / REVIEW_FILE))
+        own = instruction_parts(WORKER_REVIEW, 4)[0].strip()
+        result = review_by(mode, launch, t, i["body"], i["report"], diff, readiness=i.get("readiness_comment", ""),
+                           say=say, instructions=f"{own}\n\n{PREMERGE_NOTE}")
+        verdict = result.field_verdict
+        line = ((result.review or result.fix).splitlines() or [""])[0]
+    except (RuntimeError, OSError) as err:
+        verdict, line = "blocked", f"the pre-merge review could not run: {str(err)[:300]}"
+    say(f"== pre-merge review: {verdict}")
+    final = {"sha": sha, "verdict": verdict, "line": clip(line, DIGEST_TEXT), "since": now()}
+    try:  # only the entry of this commit: one of a newer commit waits for its own review
+        change_queue(lambda q: [x.update(final=final) for x in q
+                                if x["id"] == t["id"] and (x.get("final") or {}).get("sha") == sha])
+        take_card(t)
+        comment(t, "\n\n".join([f"{MERGE_MARK}\n\n## Pre-merge review",
+                                f"Verdict: {verdict} (the final diff at {sha[:7]}, its base merged in)",
+                                result.issue_section().replace("## Automated review", "### Review", 1) if result
+                                else line, *([f"PR: {t['pr']}"] if t.get("pr") else [])]))
+        emit(t, "final-review", pr=t.get("pr", ""), sha=sha, verdict=verdict, reason=f"{verdict}: {line}"[:300])
+    except RuntimeError as err:  # the verdict is in the queue: the next check acts on it
+        say(f"== could not report it: {err}")
+    set_stage(t, "")
+    say(f"== task {t['id']}: pre-merge review {verdict}.")
 
 
 # ---------- revert: the base's CI after a merge the queue made; a revert PR when that merge turned it red ----------
@@ -6359,6 +6518,7 @@ def sync(started_here=False):
     slots = parallel()  # a bad value stops before anything changes
     merge = merge_config()
     autopilot = autopilot_config()
+    tiers = tier_rules()
     readiness = readiness_mode()
     limits = limit_resume(strict=True)
     lines, changed, errors = [], [], []
@@ -6456,8 +6616,10 @@ def sync(started_here=False):
     merging = {r.lower(): r for r in autopilot} | {t["repo"].lower(): t["repo"] for t in open_
                                                     if StatusLifecycle.needs_merge_watch(t)}
     lines += repo_setting_lines(set(merging.values()))
+    if tiers and merge["queue"]:  # before autopilot: a repo with [merge.<owner/name>] merges by its tier alone
+        tier_merge(open_, tiers, lines, changed, errors)
     if autopilot:
-        autopilot_merge(open_, autopilot, lines, changed, errors)
+        autopilot_merge(open_, autopilot - set(tiers), lines, changed, errors)
     if merge["queue"]:
         merge_queue(open_, merge, lines, changed, errors)
     if any(c["now"] in (DONE, "cleaned up (card is Done)") for c in changed):
@@ -6640,6 +6802,341 @@ def autopilot_merge(open_, repos, lines, changed, errors):
         emit(t, "autopilot", action="merge", pr=e["pr"],
              reason=f"queued for merge: the automated review passed (position {n} in the queue of {e['repo']})")
         lines.append(f"autopilot: task {t['id']} queued for merge")
+        if t["status"] != IN_REVIEW:
+            changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
+
+
+# ---------- risk tiers: which In review PRs merge with no human, the phone's tap, or a full review (operations.md) ----
+
+TIERS = ("human", "tap", "auto")  # [merge.<owner/name>] tier; tap (the phone's Merge button) when left out
+TIER_KEYS = ("tier", "auto_paths", "auto_lines", "human_paths")  # any other name in the section stops task-hub
+SCRIPT_EXTS = (".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".command")
+# the paths a human always reviews in full, whatever [merge.<owner/name>] says (its auto_paths too): no one-tap button,
+# never merged on its own. A pattern without a / is a name at any depth, one with a / is from the repo's root; each
+# matches what is under it too; * stays in one folder, ** crosses them. Without regard to case: a miss would merge it
+HUMAN_PATHS = {
+    "a CI workflow": (".github/workflows/", ".github/actions/", ".github/dependabot.yml", ".github/dependabot.yaml",
+                      "CODEOWNERS", ".gitlab-ci.yml", ".gitlab/", ".circleci/", ".buildkite/", ".travis.yml",
+                      "azure-pipelines.yml", ".azure-pipelines/", "Jenkinsfile", "bitbucket-pipelines.yml",
+                      ".drone.yml", "appveyor.yml", ".woodpecker/", ".woodpecker.yml", "cloudbuild.yaml",
+                      "cloudbuild.yml"),
+    "a secret or env file": (".env", ".env.*", "*.env", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
+                             "*.keystore", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", ".npmrc", ".yarnrc",
+                             ".yarnrc.yml", ".pypirc", ".netrc", ".git-credentials", "*secret*", "*credential*",
+                             ".aws/", ".ssh/", ".gnupg/", ".docker/", "kubeconfig*"),
+    "a dependency manifest or lockfile": (
+        "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+        "pnpm-workspace.yaml", "bun.lock", "bun.lockb", "deno.json", "deno.jsonc", "deno.lock", "requirements*.txt",
+        "requirements*.in", "constraints*.txt", "Pipfile", "Pipfile.lock", "pyproject.toml", "poetry.lock", "uv.lock",
+        "pdm.lock", "setup.py", "setup.cfg", "Gemfile", "Gemfile.lock", "*.gemspec", "go.mod", "go.sum", "go.work",
+        "go.work.sum", "Cargo.toml", "Cargo.lock", "composer.json", "composer.lock", "pom.xml", "build.gradle",
+        "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.lockfile", "gradle/", "*.csproj",
+        "*.fsproj", "*.vbproj", "Directory.Packages.props", "packages.config", "packages.lock.json", "Package.swift",
+        "Package.resolved", "Podfile", "Podfile.lock", "Cartfile", "Cartfile.resolved", "mix.exs", "mix.lock",
+        "pubspec.yaml", "pubspec.lock", "flake.nix", "flake.lock", "vcpkg.json", "conanfile.txt", "conanfile.py",
+        ".gitmodules"),
+    "an install or setup script": (
+        "install", "setup", "bootstrap", "uninstall",
+        *(f"{name}*{ext}" for name in ("install", "setup", "bootstrap", "uninstall") for ext in SCRIPT_EXTS),
+        "Makefile", "Dockerfile*", "*.dockerfile", "docker-compose*", "compose.yml", "compose.yaml",
+        ".devcontainer/", ".pre-commit-config.yaml", ".husky/", ".githooks/", "lefthook.yml", ".tool-versions",
+        ".mise.toml", "mise.toml", ".nvmrc", ".node-version", ".python-version", ".ruby-version", "Brewfile"),
+    "the sandbox or permission code": ("*sandbox*", "*permission*", "sudoers*", ".claude/", ".kiro/settings/",
+                                       ".codex/", ".gemini/", ".cursor/", ".mcp.json", "*.service", "*.timer"),
+}
+PR_FILES_MAX = 3000  # GitHub lists at most this many files of a PR: one with more is never read in full
+# a report's line that asks the human to decide (worker/PROMPT.md: the Summary's first bullet, "- Decide: ..."), in
+# its Summary or Please review
+HUMAN_ASK = (r"(?i)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+[*_`]*(?:decide|decision|question for you|needs? (?:your|a human'?s?|"
+             r"the human'?s?) (?:decision|approval|answer|call))\b")
+MERGE_FINAL_REVIEWS = ("auto", "all")  # [merge] final_review: which PRs the pre-merge review reads
+
+
+def read_tier_rules():
+    """[merge.<owner/name>] sections as {lower-case owner/name: rules}, {} when there are none (the default: no PR
+    merges on its own). rules: repo, tier, auto_paths, auto_lines (0: no size rule), human_paths. ValueError(why, what
+    to do) on any value it cannot read: a typo must never loosen a rule, so nothing is guessed."""
+    c, rules = config(), {}
+    for name in c.sections():
+        if not name.lower().startswith("merge."):
+            continue
+        repo = name[len("merge."):].strip()
+        where = f"[{name}] in {home(CONFIG)}"
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            raise ValueError(f"[{name}]: the section is named [merge.<owner/name>]", f"fix {where}")
+        if repo.lower() in rules:
+            raise ValueError(f"[{name}]: {repo} has two [merge.<owner/name>] sections", f"keep one in {where}")
+        s = c[name]
+        extra = sorted(set(s) - set(TIER_KEYS) - set(c.defaults()))
+        if extra:
+            raise ValueError(f"[{name}] has an unknown name: {', '.join(extra)}",
+                             f"use only {', '.join(TIER_KEYS)} in {where} (see docs/operations.md)")
+        tier = s.get("tier", "").strip().lower() or "tap"
+        if tier not in TIERS:
+            raise ValueError(f"[{name}] tier must be human, tap or auto; got {tier!r}", f"fix {where} (default tap)")
+        lines_ = s.get("auto_lines", "").strip() or "0"
+        if not re.fullmatch(r"\d+", lines_):
+            raise ValueError(f"[{name}] auto_lines must be a whole number; got {lines_!r}", f"fix {where} (0: none)")
+        paths = {}
+        for key in ("auto_paths", "human_paths"):
+            paths[key] = [p for p in re.split(r"[,\s]+", s.get(key, "")) if p]
+            # an auto path that lets every file in would leave only auto_lines' size check: say so with auto_lines
+            bad = [p for p in paths[key] if ".." in p.split("/") or not p.strip("/")
+                   or key == "auto_paths" and p.strip("/") in ("*", "**")]
+            if bad:
+                raise ValueError(f"[{name}] {key} cannot take {bad[0]!r}",
+                                 f"fix {where}: a path from the repo's root, such as docs/ or tests/**/*.py")
+        if tier == "auto" and not paths["auto_paths"] and lines_ == "0":
+            raise ValueError(f"[{name}] tier = auto merges only PRs within auto_paths or auto_lines, and it has neither",
+                             f"add  auto_paths = docs/  or  auto_lines = 50  to {where} (see docs/operations.md)")
+        rules[repo.lower()] = {"repo": repo, "tier": tier, "auto_lines": int(lines_), **paths}
+    return rules
+
+
+def tier_rules():
+    """read_tier_rules, checked for a task-hub that acts on them: a bad value, or tier = auto without the merge queue or
+    a reviewer, stops before anything changes."""
+    try:
+        rules = read_tier_rules()
+    except ValueError as e:
+        fail(*e.args)
+    auto = sorted(r["repo"] for r in rules.values() if r["tier"] == "auto")
+    if auto and not merge_config()["queue"]:
+        fail(f"[merge.{auto[0]}] tier = auto merges through the merge queue, which is off",
+             f"set  [merge]  queue = on  in {home(CONFIG)} (see docs/operations.md)")
+    runner = {"agent": config()["runner"]["agent"]}
+    if auto and not helper_agent(runner, "reviewer"):
+        fail(f"[merge.{auto[0]}] tier = auto merges only what the automated review passed, and no reviewer is set "
+             f"([runner] reviewer is {config()['runner'].get('reviewer', '').strip() or 'empty'})",
+             f"remove that line from {home(CONFIG)} (the default reviews with the card's own agent), "
+             "or set  [runner]  reviewer = agent  (see docs/operations.md)")
+    final = merge_config()["final_review"]
+    if (auto or final == "all" and merge_config()["queue"]) and not final_reviewer(runner):
+        fail("the pre-merge review has no reviewer ([merge] final_reviewer = off), and "
+             + (f"[merge.{auto[0]}] tier = auto merges only what it passed" if auto else "[merge] final_review = all"),
+             f"remove  final_reviewer  from [merge] in {home(CONFIG)} (see docs/operations.md)")
+    return rules
+
+
+def tier_rules_or_none():
+    """read_tier_rules where nothing may stop (a run's end, a notification): None when it cannot be read, and every
+    caller then treats each repo as human (no one-tap button, no merge on its own)."""
+    try:
+        return read_tier_rules()
+    except (ValueError, configparser.Error):
+        return None
+
+
+def final_reviewer(t):
+    """The agent of the pre-merge review: [merge] final_reviewer (agent: the card's own), else [runner] reviewer's;
+    "" when there is none."""
+    name = config()["merge"].get("final_reviewer", "").strip()
+    if not name:
+        return helper_agent(t, "reviewer")
+    return "" if name.lower() == "off" else t["agent"] if name == "agent" else name
+
+
+@cache
+def path_rule(pattern, from_root):
+    """pattern as a regex over a repo path (HUMAN_PATHS says how it reads). from_root: also a pattern without a / is
+    from the repo's root (auto_paths: docs/ must not let src/docs/ in)."""
+    p = pattern.strip()
+    rooted = from_root or "/" in p.strip("/") or p.startswith("/")
+    p, out, i = p.strip("/"), [], 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif p.startswith("**", i):
+            out.append(".*")
+            i += 2
+        else:
+            out.append({"*": "[^/]*", "?": "[^/]"}.get(p[i]) or re.escape(p[i]))
+            i += 1
+    return re.compile(("" if rooted else "(?:.*/)?") + "".join(out) + "(?:/.*)?", 0 if from_root else re.I)
+
+
+def file_names(f):
+    """Both names of one of a PR's changed files: a rename changes the path it leaves too."""
+    return [n for n in (f.get("filename"), f.get("previous_filename")) if isinstance(n, str) and n]
+
+
+def risky_files(rules, files):
+    """[(path, what it is)] of the PR's files a human always reviews: HUMAN_PATHS, and the repo's human_paths."""
+    found = []
+    for path in (n for f in files for n in file_names(f)):
+        kind = next((kind for kind, patterns in HUMAN_PATHS.items()
+                     if any(path_rule(p, False).fullmatch(path) for p in patterns)), None)
+        if not kind and any(path_rule(p, False).fullmatch(path) for p in rules.get("human_paths", ())):
+            kind = "a path in human_paths"
+        if kind:
+            found.append((path, kind))
+    return found
+
+
+def diff_lines(files):
+    """The lines a PR adds and removes, as GitHub counts them; None when that does not say its size: a file without a
+    patch (a binary one, or one too large to show) may change any amount."""
+    total = 0
+    for f in files:
+        plus, minus = f.get("additions"), f.get("deletions")
+        if not isinstance(plus, int) or not isinstance(minus, int):
+            return None
+        if "patch" not in f and not (f.get("status") == "renamed" and plus + minus == 0):
+            return None
+        total += plus + minus
+    return total
+
+
+def tier_of(rules, files, asks, verdict, ci, goal_off=False):
+    """(tier, why) of one PR in a repo with rules (read_tier_rules). Fails closed: what cannot be read is never auto,
+    and what could make it human makes it human, before any allow-list is looked at.
+    files: GitHub's list of its changed files (pr_changed_files), None when not read in full. asks: the lines of its
+    report asking the human to decide (human_asks), None when not read. verdict: the automated review's. ci: green,
+    or later (only before the queue, which waits for green itself), else not green. goal_off: `Autopilot: off`."""
+    where = f"[merge.{rules['repo']}]"
+    if files is None:
+        return "human", "its changed files could not be read in full from GitHub"
+    risky = risky_files(rules, files)
+    if risky:
+        more = f" and {len(risky) - 3} more" if len(risky) > 3 else ""
+        return "human", "it changes " + "; ".join(f"{kind} ({path})" for path, kind in risky[:3]) + more
+    if asks is None:
+        return "human", "whether its report asks you to decide something could not be read"
+    if asks:
+        return "human", f"its report asks you to decide: {clip(asks[0], DIGEST_ITEM)}"
+    if rules["tier"] != "auto":
+        return rules["tier"], f"{where} tier = {rules['tier']}" if rules["tier"] == "human" else \
+            f"{where} tier is {rules['tier']}: the phone's Merge button approves it"
+    if (verdict or "").lower() != "pass":
+        return "tap", f"the automated review did not pass ({verdict or 'no verdict'})"
+    if goal_off:
+        return "tap", "its Goal says `Autopilot: off`"
+    if ci not in ("green", "later"):
+        return "tap", f"its CI is not green ({ci or 'not read'})"
+    if not files:
+        return "tap", "it changes no files"
+    names = [n for f in files for n in file_names(f)]
+    outside = [n for n in names if not any(path_rule(p, True).fullmatch(n) for p in rules["auto_paths"])]
+    if not outside:
+        return "auto", "every file it changes is in auto_paths"
+    size, limit = diff_lines(files), rules["auto_lines"]
+    if limit and size is not None and size <= limit:
+        return "auto", f"it changes {plural(size, 'line', 'lines')}, within auto_lines ({limit})"
+    said = "an unknown number of lines" if size is None else plural(size, "line", "lines")
+    return "tap", (f"it changes {outside[0]}, outside auto_paths, and {said}"
+                   + (f", past auto_lines ({limit})" if limit else ""))
+
+
+def human_asks(report):
+    """The lines of a report (as task-hub posts it on the Issue) that ask the human to decide something: in its
+    Summary (worker/PROMPT.md puts "- Decide: ..." first) or its Please review."""
+    summary = re.search(r"(?ms)^### Summary[ \t]*\n(.*?)(?=^#|\Z)", report)
+    text = (summary[1] if summary else "") + "\n" + section(report, "Please review")
+    return [clip(re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", line).strip(), DIGEST_ITEM)
+            for line in text.splitlines() if re.match(HUMAN_ASK, line)]
+
+
+def pr_changed_files(url, sha):
+    """GitHub's list of the files the PR changes at its head commit sha ({filename, previous_filename, status,
+    additions, deletions, patch}), read in pages of 100; None when it cannot be read in full: more files than GitHub
+    lists, a count that does not add up, or a head that is not sha (or moved while it was read). RuntimeError when
+    GitHub fails: the caller tries again later."""
+    m = re.fullmatch(PR_URL, url or "")
+    if not m or not sha:
+        return None
+    pull = lambda: gh_json("api", f"repos/{m[1]}/pulls/{m[2]}") or {}
+    before = pull()
+    total = before.get("changed_files")
+    if (before.get("head") or {}).get("sha") != sha or not isinstance(total, int) or not 0 <= total <= PR_FILES_MAX:
+        return None
+    files = []
+    for page in range(1, PR_FILES_MAX // 100 + 1):
+        got = gh_json("api", f"repos/{m[1]}/pulls/{m[2]}/files?per_page=100&page={page}")
+        if not isinstance(got, list) or not all(isinstance(f, dict) and file_names(f) for f in got):
+            return None
+        files += got
+        if len(got) < 100:
+            break
+    if len(files) != total or (pull().get("head") or {}).get("sha") != sha:
+        return None
+    return files
+
+
+def merge_tier(t, body, sha):
+    """The In review event's tier ({tier, why, asks}) at the end of a run, for the phone's buttons: None when the
+    card's repo has no [merge.<owner/name>] (nothing changes). What cannot be read makes it human (no Merge button)."""
+    rules = tier_rules_or_none()
+    if rules is not None and (t.get("repo") or "").lower() not in rules:
+        return None
+    if rules is None:
+        return {"tier": "human", "why": "[merge.<owner/name>] cannot be read", "asks": []}
+    asks = human_asks(body)
+    try:
+        files = pr_changed_files(t.get("pr"), sha)
+    except RuntimeError:
+        files = None
+    tier, why = tier_of(rules[t["repo"].lower()], files, asks, digest(report=body).get("verdict"), "later")
+    return {"tier": tier, "why": why, "asks": asks}
+
+
+def phone_merge_allowed(repo, tier):
+    """Whether the phone's Merge button may approve a PR of repo whose In review event has tier: always in a repo
+    without [merge.<owner/name>]; else only a tap or auto tier that was read (a human tier is reviewed in full)."""
+    rules = tier_rules_or_none()
+    if rules is not None and (repo or "").lower() not in rules:
+        return True
+    return isinstance(tier, dict) and tier.get("tier") in ("tap", "auto")
+
+
+def tier_merge(open_, rules, lines, changed, errors):
+    """The In review cards of repos with [merge.<owner/name>]: each review's PR gets its tier once (a `tier` event),
+    and an auto one is queued, as `task merge` would. Only what was reviewed, as autopilot_merge: the card's newest
+    Status event is that In review, and its PR is the one the run opened, open, not a draft, at the commit it pushed;
+    else it is never auto. A PR queued since (by anyone, then taken out) is the human's."""
+    cards = [t for t in open_ if t["status"] == IN_REVIEW and (t.get("repo") or "").lower() in rules]
+    if not cards:
+        return
+    statuses, done = {}, {}
+    for e in all_events():
+        if e["event"] in StatusLifecycle.all:
+            statuses[e.get("id")] = e  # the newest last
+        elif e.get("event") in ("queued", "tier") or (e.get("event") == "autopilot"
+                                                      and e.get("action") in ("merge", "skip")):
+            done.setdefault(e.get("id"), []).append(e["time"])
+    for t in cards:
+        last = statuses.get(t["id"]) or {}
+        d = last.get("digest") or {}
+        if last.get("event") != IN_REVIEW or not d.get("pr"):  # a cancelled merge, a research task's report
+            continue
+        if any(time_ >= last["time"] for time_ in done.get(t["id"], [])) or t["running"] or alive(load_run(t["id"])):
+            continue
+        try:
+            pr = pr_view(d["pr"])
+            moved = ("its PR is not the one the review passed" if (t.get("pr") or d["pr"]) != d["pr"] else
+                     "its PR is a draft" if pr.get("isDraft") else
+                     "its PR is not open" if pr.get("state") != "OPEN" else
+                     "its PR changed since its review" if not last.get("sha") or pr.get("headRefOid") != last["sha"]
+                     else "")
+            given = last.get("tier") if isinstance(last.get("tier"), dict) else {}
+            asks = given["asks"] if isinstance(given.get("asks"), list) else human_asks(issue(t)["report"])
+            files = pr_changed_files(d["pr"], pr.get("headRefOid"))
+            tier, why = tier_of(rules[t["repo"].lower()], files, asks, "" if moved else d.get("verdict"), "later",
+                                t.get("autopilot_off"))
+            if moved:
+                tier, why = tier, f"{moved}; {why}"
+            if tier == "auto":
+                e, n = enqueue(t, {"tier": "auto", "asks": asks})
+        except ValueError:  # its PR is gone or its run is back: the next check looks again
+            continue
+        except RuntimeError as err:
+            errors.append({"id": t["id"], "error": f"tier: {err}"})
+            continue
+        emit(t, "tier", tier=tier, action="queued" if tier == "auto" else "left", pr=d["pr"], sha=pr.get("headRefOid"),
+             reason=f"{tier}: {why}" + (f" (position {n} in the queue of {e['repo']})" if tier == "auto" else
+                                       "; the phone's Merge button or `task merge` approves it" if tier == "tap" else
+                                       "; review it in full, then `task merge` queues it"))
+        lines.append(f"tier: task {t['id']} is {tier}: {why}" + ("; queued for merge" if tier == "auto" else ""))
         if t["status"] != IN_REVIEW:
             changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
 
@@ -7453,7 +7950,7 @@ def events_next(a, wanted):
 
 
 def cmd_watch(_):
-    board(), parallel(), autopilot_config(), digest_at()  # fail fast on a bad config
+    board(), parallel(), autopilot_config(), tier_rules(), digest_at()  # fail fast on a bad config
     try:
         trigger_config()
     except ValueError as e:
@@ -7629,9 +8126,10 @@ def action_token(action, tid, repo, number, sha):
     return hmac.new(action_key(), signed.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def review_actions(tid, pr, sha):
-    """The In review notification's ntfy buttons: Merge (when [merge] queue = on), Reject and View PR; none without
-    `task intake`. Merge and Reject post `task-hub <action> <id> <owner/name>#<n> <sha> <token>` to [intake] topic."""
+def review_actions(tid, pr, sha, tier=None):
+    """The In review notification's ntfy buttons: Merge (when [merge] queue = on, and its risk tier allows a tap:
+    phone_merge_allowed), Reject and View PR; none without `task intake`. Merge and Reject post
+    `task-hub <action> <id> <owner/name>#<n> <sha> <token>` to [intake] topic."""
     m = re.fullmatch(PR_URL, pr)
     if not m or not re.fullmatch(r"[0-9a-f]{40}", sha) or not (target := action_target()):
         return []
@@ -7641,7 +8139,7 @@ def review_actions(tid, pr, sha):
         return {"action": "http", "label": label, "url": f"{server}/{topic}", "method": "POST",
                 "headers": {"Authorization": f"Bearer {token}"} if token else {}, "clear": True,
                 "body": f"task-hub {action} {tid} {m[1]}#{m[2]} {sha} {action_token(action, tid, m[1], m[2], sha)}"}
-    merge = config()["merge"].get("queue", "").strip().lower() == "on"
+    merge = config()["merge"].get("queue", "").strip().lower() == "on" and phone_merge_allowed(m[1], tier)
     return [*([button("merge", "Merge")] if merge else []), button("reject", "Reject"),
             {"action": "view", "label": "View PR", "url": pr, "clear": False}]
 
@@ -7686,6 +8184,11 @@ def action_message(m):
             return refuse(f"the card's PR is {e['pr'] if e else 'none'}, not this one")
         queued = next((x for x in read_queue() if x["id"] == tid), None)
         if action == "merge":
+            # its risk tier, as the run read it for this very commit: a human tier is reviewed in full, never tapped
+            seen = [x for x in events_named(IN_REVIEW) if x.get("id") == tid and x.get("sha") == sha]
+            if not queued and not phone_merge_allowed(repo, (seen[-1] if seen else {}).get("tier")):
+                why = ((seen[-1] if seen else {}).get("tier") or {}).get("why") or "its tier could not be read"
+                return refuse(f"this PR needs your full review (human tier: {why}); `task merge {tid}` queues it")
             if queued:
                 done = None
                 reply(f"already queued: {t['title']}", f"step {queued.get('step') or 'update'}\n{url}")
@@ -8223,7 +8726,8 @@ def digest_report(seconds):
     """(headline, lines) of what task-hub did in the last `seconds`, from EVENTS and METRICS: no LLM, no GitHub."""
     since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)
              ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    groups = digest_groups(jsonl(EVENTS), since)
+    events = jsonl(EVENTS)
+    groups = digest_groups(events, since)
     lines = []
     for status, name in DIGEST_GROUPS:
         g = groups[status]
@@ -8231,8 +8735,17 @@ def digest_report(seconds):
         lines += [f"  {digest_item(e)}" for e in g[:DIGEST_GROUP_MAX]]
         if len(g) > DIGEST_GROUP_MAX:
             lines.append(f"  (+{len(g) - DIGEST_GROUP_MAX} more)")
+    # the PRs merged with no human ([merge.<owner/name>] tier = auto): each one, so the human reads what went in
+    auto = sorted((e for e in events if e.get("event") == "auto-merged" and e.get("time", "") >= since),
+                  key=lambda e: e.get("time", ""), reverse=True)
+    if auto:
+        lines.append(f"auto_merged[{len(auto)}]:")
+        lines += [f"  #{e.get('id')} {e.get('title', '')} | {e.get('pr', '')}" for e in auto[:DIGEST_GROUP_MAX]]
+        if len(auto) > DIGEST_GROUP_MAX:
+            lines.append(f"  (+{len(auto) - DIGEST_GROUP_MAX} more)")
     lines.append(run_totals([r for r in jsonl(METRICS) if (r.get("finished") or r.get("started") or "") >= since]))
-    headline = ", ".join(f"{len(groups[status])} {name.replace('_', ' ')}" for status, name in DIGEST_GROUPS)
+    headline = ", ".join([f"{len(groups[status])} {name.replace('_', ' ')}" for status, name in DIGEST_GROUPS]
+                         + ([f"{len(auto)} auto-merged"] if auto else []))
     return since, headline, lines
 
 
@@ -8525,9 +9038,10 @@ def cmd_done(a):
         *([f"cleanup: {left}; `task` or `task watch` tries again"] if left else []), *archived)
 
 
-def enqueue(t):
+def enqueue(t, extra=None):
     """`task merge <id>` and the phone's Merge button: the card's PR joins the merge queue, as (entry, position).
-    Raises ValueError(why, what to do) when it cannot; the caller has made sure it is not queued yet."""
+    extra: more of the entry (tier_merge's tier = auto: no human approved it). Raises ValueError(why, what to do)
+    when it cannot; the caller has made sure it is not queued yet."""
     if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
         raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
                          "can be queued")
@@ -8538,6 +9052,7 @@ def enqueue(t):
     if not e:
         raise ValueError(f"task {t['id']} has no open PR to merge",
                          "a research task's report has nothing to merge: `task done` it")
+    e.update(extra or {})
     n = change_queue(lambda q: q.append(e) or position(q, e))
     column = queue_column()
     if t["status"] != column:
@@ -8560,9 +9075,10 @@ def cmd_merge(a):
         state = read_merge_state()
         q = state["queue"]
         # rerun: the commit whose failed checks the queue ran again (once per commit)
-        out(*(table("queue", [{**e, "position": position(q[:n + 1], e),
+        # tier: auto when no human approved it ([merge.<owner/name>]), else empty
+        out(*(table("queue", [{**e, "position": position(q[:n + 1], e), "tier": e.get("tier") or "",
                                "rerun": str(rerun_of(e).get("sha") or "")[:7]} for n, e in enumerate(q)],
-                    ["position", "id", "repo", "step", "rerun", "pr"]) if q else ["queue: empty"]),
+                    ["position", "id", "repo", "step", "rerun", "pr", "tier"]) if q else ["queue: empty"]),
             *(table("paused", [{"repo": p.get("repo") or r, **p} for r, p in state["paused"].items()],
                     ["repo", "id", "revert", "reason"]) if state["paused"] else []))
         return
@@ -8708,6 +9224,8 @@ COMMANDS = {
                  "form with the version and OS filled in, or prints its URL"),
     "_run": (cmd_run, ["id"], {}, "task _run <id>  # internal: one agent run, started by task-hub"),
     "_fix": (cmd_fix, ["id", "base"], {}, "task _fix <id> <base>  # internal: one conflict fix, started by the merge queue"),
+    "_premerge": (cmd_premerge, ["id", "base", "sha"], {},
+                  "task _premerge <id> <base> <sha>  # internal: one pre-merge review, started by the merge queue"),
     "_kiro-copy": (cmd_kiro_copy, ["key"], {"to": True},
                    "task _kiro-copy kiro-hook|kiro-workflow [--to FILE]  # internal, for windows/install.ps1 and "
                    "doctor.ps1: writes Kiro's hook or workflow as Kiro on this OS runs it, or without --to prints the "

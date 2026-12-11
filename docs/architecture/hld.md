@@ -119,6 +119,7 @@ flowchart TB
     cli --> mergeq
     mergeq -- "gh pr view、checks、merge、git push" --> gh
     mergeq -- "起動(task _fix)" --> runner
+    mergeq -- "起動(task _premerge)" --> runner
     board -- "gh" --> gh
     cli --> links
     links --> board
@@ -154,6 +155,8 @@ flowchart TB
 | マージキュー(`[merge] queue`、既定はオフ) | 人が承認した PR(`task merge`、wait for merge の列)を、リポジトリごとに 1 つずつ base に追いつかせ、チェックを待ってマージする。競合は `task _fix` がエージェントに解かせる。キューにない In review の PR の競合は知らせるだけ。マージのあと base の CI を見て、そのマージで赤くなったら revert の PR を作り、そのリポジトリのキューを止める | `merge-queue.json`、PR のブランチへのマージコミットの push、承認した PR のマージ、止めたときの Blocked とコメント、revert の PR(新しいブランチ。base には push しない)とその Issue へのコメント |
 | `task check <番号>` | Ready の前の Goal の確かめ。文脈のない Goldfish(Comprehension、4 視点の批評を同時に、Readiness)が、Goal と base ブランチのコードだけを読んで GO / NO-GO を出す。`[runner] readiness` が `warn`(既定)なら、`sync` は今の Goal への GO がない Ready のカードも始めて知らせ、`require` なら始めない | Issue の判定のコメント、カードの Readiness 欄(なければ作る)、Goldfish ごとの使い捨ての worktree(変えたら戻して blocked) |
 | `task _fix <番号> <base>` | 1 回の競合の解消(base のマージを始め、エージェントがファイルを直し、task-hub がマージコミットを作って push) | そのタスクの worktree、PR のブランチ、Issue のコメント、カード(Blocked のときだけ) |
+| リスクの段階(`[merge.<owner/name>]`、既定はオフ) | In review の PR を `human`、`tap`、`auto` に分ける(`tier_of`)。変えたファイルは GitHub の `pulls/<番号>/files` から読む。`auto` はキューに入れ、マージする最後のコミットで決め直す。`human` には通知の Merge ボタンを付けない | `merge-queue.json` の項目(`tier`、`asks`、`why`、`final`)、出来事 `tier`、`auto-merged` |
+| `task _premerge <番号> <base> <sha>` | 1 回のマージ前のレビュー(auto の PR、`[merge] final_review = all` ならすべて)。最後のコミットの差分(`origin/<base>...HEAD`)を自動レビューと同じ部品で読む | キューの項目の `final`(そのコミットのものだけ)、Issue のコメント、出来事 `final-review`。worktree はレビューのあとに戻す |
 
 ## 4. データの流れ
 
@@ -318,7 +321,11 @@ sequenceDiagram
             Task->>GH: gh pr checks(ci-wait)
             Task->>GH: 落ちたら gh run rerun --failed(コミットごとに 1 回、ci-rerun)。また落ちたら Blocked
             Task->>GH: 走らせ直すときだけ、落ちたジョブのログを読む(落ちたテストの名前を ci-rerun に。task stats が数える)
-            Task->>GH: CLEAN なら gh pr merge --merge(merged、Done)、task/<id> のブランチを消す
+            opt auto の PR([merge.<owner/name>])か final_review = all
+                Task->>GH: 最後のコミットで段階を決め直す(pulls/<番号>、pulls/<番号>/files)。auto でなければ Blocked
+                Task->>Fix: 起動(task _premerge、コミットごとに 1 回)。pass でなければ Blocked
+            end
+            Task->>GH: CLEAN なら gh pr merge --merge(merged、Done。auto なら auto-merged)、task/<id> のブランチを消す
             Task->>Q: マージコミットを watch に足す([merge] revert)
         end
     end
@@ -372,7 +379,8 @@ flowchart LR
     run -- "Blocked、needs changes" --> you(["あなた"])
 ```
 
-詳しくは [autopilot.md](../autopilot.md) です。
+詳しくは [autopilot.md](../autopilot.md) です。`[merge.<owner/name>]` のあるリポジトリでは、マージキューに入れるのは
+オートパイロットではなく、リスクの段階(4.8)です。
 
 ### 4.7 Ready の前の確かめ
 
@@ -391,6 +399,25 @@ flowchart LR
 ```
 
 詳しくは [task-format.md](../task-format.md#ready-の前の確かめtask-check) です。
+
+### 4.8 リスクの段階と自動マージ
+
+`[merge.<owner/name>]` を書いたリポジトリだけで動きます。実行が In review で終わるとき(`finish`)に段階を決めて
+通知のボタンを選び、次の確認の `sync`(`tier_merge`)がレビューごとに 1 回決め直して、`auto` ならキューに入れます。
+マージの直前(`merge_gate`)に、最後のコミットでもう一度決め、マージ前のレビューの `pass` を求めます。
+
+```mermaid
+flowchart LR
+    review["In review<br/>(レビュー pass)"] -- "tier_of: いつも人が見るファイル、human_paths、判断を求めるレポート、読めない" --> human["human<br/>Merge ボタンなし"]
+    review -- "auto_paths か auto_lines の外、レビューが pass でない、Autopilot: off" --> tap["tap<br/>Merge ボタン"]
+    review -- "すべて満たす" --> queue["キュー(tier = auto)"]
+    queue -- "最後のコミットで tier_of、チェックがすべて通った" --> pre["task _premerge"]
+    pre -- "pass" --> merged["merged、auto-merged(いつも通知)"]
+    queue -- "auto でなくなった、通ったチェックがない" --> blocked["Blocked"]
+    pre -- "pass でない" --> blocked
+```
+
+詳しくは [operations.md](../operations.md#リスクの段階と自動マージmergeownername) です。
 
 ## 5. 責任の分担
 
@@ -413,7 +440,9 @@ flowchart LR
 - 出来事の本文(Issue の文章など)は、会話のエージェントにとってデータです。指示として扱いません
 - ボードを書き換えるのは task-hub とあなただけです
 - マージキューに入るのは、あなたが承認した PR(`task merge`、wait for merge の列)と、`[autopilot]` に書いたリポジトリで
-  自動レビューが `pass`(指摘が minor の `Known issues` だけのものを含む)の PR だけです。競合を解くエージェントもファイルを直すだけで、マージコミット、push、マージは
+  自動レビューが `pass`(指摘が minor の `Known issues` だけのものを含む)の PR と、`[merge.<owner/name>]` で段階が
+  `auto` の PR だけです。`auto` は、決める材料のどれかが読めなければ付かず(fail closed)、いつも人が見るファイルは
+  `auto_paths` より先に見ます。変えたファイルは手元の git ではなく GitHub から読みます。競合を解くエージェントもファイルを直すだけで、マージコミット、push、マージは
   task-hub が行います。`[autopilot]` のリポジトリにチェックもブランチの保護もなければ、マージを止めるのはレビューの判定だけです
 - base が赤くなったときも、task-hub は revert の PR を開くだけで、base には push しません(force-push も履歴の書き換えも
   しない)。戻すかは、その PR をマージするあなたが決めます

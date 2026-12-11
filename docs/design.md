@@ -542,6 +542,30 @@
     ダウンロードは gh(ログイン済み)に任せます。拡張が入っていない IDE には入れません(入れるかどうかは人が決める)。
     取れない、入れられないときは更新を止めず、手で入れる案内を 1 行出します
     ([設計メモ](architecture/designs/vsix-release.md))。
+44. **PR ごとにリスクの段階(`human`、`tap`、`auto`)を決め、`auto` だけを人なしでマージします。リポジトリごとの
+    `[merge.<owner/name>]` を書いたときだけで、既定はオフです。** すべての PR に人のタップを求めると、
+    ドキュメントの直しのような小さな PR でも人を待ち、逆にオートパイロット(決定事項 30)はレビューが `pass` なら
+    CI のワークフローも依存も同じようにマージします。そこで、変えたファイルと大きさ、レポートが判断を求めているか、
+    レビューの判定、CI から段階を決めます。決まりは「閉じる側に倒す」(fail closed)です。
+    - 人がいつも見るファイル(CI のワークフロー、秘密情報と env、依存の宣言とロックファイル、インストールとセットアップの
+      スクリプト、サンドボックスと権限のコード。`HUMAN_PATHS`)と `human_paths` は、`auto_paths` より先に見て、合えば
+      `human` です。大文字と小文字を区別せず、名前はどの深さでも合わせます。広く合いすぎて人が見る PR が増えるのは
+      安全側の失敗で、合わずにマージするのはそうでないからです。`auto_paths` は逆に、根から、大文字と小文字を区別して合わせます
+    - 決める材料(設定、変えたファイルの一覧、レポート、判定、CI、行の数)のどれかが読めなければ auto にしません。設定の
+      書き間違いは `task` を止めます(ゆるい既定に倒しません)。ファイルの一覧は手元の git ではなく GitHub の
+      `pulls/<番号>/files` から読み、読む前とあとで先頭のコミットを確かめます。サンドボックス(決定事項 28)では
+      手元のブランチをエージェントが書けるからです。GitHub が 3000 ファイルまでしか出さないので、それを超える PR は `human` です
+    - auto の PR は、キューに入れるときと、マージする最後のコミット(base を取り込み、競合を解いたあと)の 2 回決めます。
+      キューに入れたあとに入ったコミットは、どのレビューも読んでいないからです。最後のコミットの差分は、マージ前の
+      レビュー(`task _premerge`、自動レビューと同じ部品)が読み、`pass` でなければマージしません。CI は、
+      `checks = required` でもすべてのチェックが通り、1 つは通っていることを求めます。チェックのないリポジトリでは
+      auto の PR はマージしません(オートパイロットはマージします。決定事項 30 の「チェックのないリポジトリ」)
+    - `human` の PR には Merge ボタンを付けず、古い通知のボタンの文も `task intake` が断ります。1 回のタップで承認すると、
+      全部を読まずに承認しがちだからです。`task merge` はいつでも使えます(人が読んだという意味)
+    - 人なしのマージは、`auto-merged` の出来事として `[notify] events` に関係なく必ず知らせ、毎日のまとめにも出します
+    - `[merge.<owner/name>]` のあるリポジトリでは、オートパイロットのマージより段階を優先します。同じ PR を 2 つの決まりで
+      入れないためです。`[merge.<owner/name>]` のないリポジトリは、オートパイロットも含め何も変えません
+    ([operations.md](operations.md#リスクの段階と自動マージmergeownername))。
 
 ### 1 タスクあたりの時間とトークンの上限(第 1 段階まで実装)
 
@@ -621,7 +645,7 @@ In progress の中には段階があります(0.6)。ステートチャートの
 予期せず止まった実行は、`stage` が `preparing` から `finishing` までなら、その段階から 1 回だけ続けます(決定事項 7、31)。
 `preparing` と `setup` は最初から、`agent` と `retry` はエージェントを再開のコマンドで、`review` は記録の `snap`
 (`<tree> <HEAD>`)で worktree を戻してから reviewer を新しく、`finishing` は `finish` をもう一度(Issue のレポートは
-同じ本文なら書かない)です。`replanning` と `conflict-fix` では再開しません(カードはもう In progress にないため)。
+同じ本文なら書かない)です。`replanning`、`conflict-fix`、`pre-merge-review` では再開しません(カードはもう In progress にないため)。
 エージェントが利用の上限に当たった実行は、カードを Blocked にして `stage` を残し、上限が戻る時刻のあとの同期が同じ段階から
 続けます(決定事項 36)。
 
@@ -635,6 +659,7 @@ In progress の中には段階があります(0.6)。ステートチャートの
 | `finishing` | commit、push、PR、Issue へのコメント、カードを動かす | `cmd_run` |
 | `replanning` | エージェント自身の Blocked を replanner が仕分ける(カードはもう Blocked) | `run_replan` |
 | `conflict-fix` | マージキュー(または `[merge] prefix`)の競合の解消。カードは In review か wait for merge のまま(`task _fix`) | `launch_fix` |
+| `pre-merge-review` | auto の PR(`[merge] final_review = all` ならすべて)のマージ前のレビュー。カードは In review か wait for merge のまま(`task _premerge`) | `launch_premerge` |
 
 ```mermaid
 stateDiagram-v2

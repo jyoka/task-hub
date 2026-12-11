@@ -90,7 +90,7 @@ task-hub took every picture here itself, on a made-up board ([docs/media.md](doc
 - **Goal check before Ready.** `task check <id>` has agents that know only the Goal and the code ([Goldfish](https://egm.dev/)) say GO or NO-GO ([how](docs/task-format.md#ready-の前の確かめtask-check)).
 - **Continue after a stop.** A run stopped by a crash or a restart resumes once; one stopped by the usage limit waits for the reset ([how](docs/operations.md#利用の上限で止まった)).
 - **Alerts.** You need not watch: In review, Blocked, and runs over budget reach the OS or your phone without an LLM ([how](docs/notifications.md)).
-- **Merge queue.** `task merge` approves a PR. task-hub brings it up to date, waits for its checks, and merges it, one per repository at a time ([how](docs/operations.md#マージキュー)).
+- **Merge queue.** `task merge` approves a PR. task-hub brings it up to date, waits for its checks, and merges it, one per repository at a time ([how](docs/operations.md#マージキュー)). Per-repo risk tiers (`[merge.<owner/name>]`, off by default) can merge low-risk PRs with no human after a pre-merge review, and keep CI, secrets, dependency and setup changes for your full review ([how](docs/operations.md#リスクの段階と自動マージmergeownername)).
 - **Dependencies.** A card does not start until the tasks in its GitHub "Blocked by" list are done.
 - **Records kept by code.** task-hub, not the agent, does git, the PR, and the Issue comments, so every agent CLI leaves the same kind of record; `task stats` sums tokens and cost ([how](docs/task-format.md#task-hub-のレポートコメント)).
 - **Light.** Python standard library only. You install one clone.
@@ -193,7 +193,7 @@ archives the oldest Done cards.
 | `task events [--follow \| --next]` | Shows recent events (column moves, triage, long runs) |
 | `task stats [--flaky-days N]` | Sums up the runs (reviews, send-backs, Blocked reasons, tokens, cost), and the tests that failed when the merge queue ran CI again ([flaky tests](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |
 | `task digest [--since 24h]` | Summarizes what finished, awaits review, is blocked, and runs (`[digest] at` sends it to ntfy daily) |
-| `task merge [<id>] [--cancel] [--resume <owner/name>]` | Approves the PR for the merge queue (`[merge] queue = on`, off by default): `task watch` brings it up to date with its base, has an agent fix conflicts, waits for its checks, and merges it, one PR per repo at a time. If a merge turns the base's CI red, it opens a revert PR and pauses that repo's queue; `--resume` restarts it ([operations.md](docs/operations.md#マージキュー)) |
+| `task merge [<id>] [--cancel] [--resume <owner/name>]` | Approves the PR for the merge queue (`[merge] queue = on`, off by default): `task watch` brings it up to date with its base, has an agent fix conflicts, waits for its checks, and merges it, one PR per repo at a time. If a merge turns the base's CI red, it opens a revert PR and pauses that repo's queue; `--resume` restarts it ([operations.md](docs/operations.md#マージキュー)). With `[merge.<owner/name>]`, auto-tier PRs are queued for you and human-tier PRs get no phone Merge button ([risk tiers](docs/operations.md#リスクの段階と自動マージmergeownername)) |
 | `task done <id>` | Closes or cancels a task by hand |
 | `task share <id> --to owner/name [--project owner/number]` | Copies a task you choose to a team's Issue and Project, then keeps its Status and reports in step |
 | `task update` | Updates task-hub to the newest release |
