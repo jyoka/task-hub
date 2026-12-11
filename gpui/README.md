@@ -2,7 +2,7 @@
 
 task-rs's board (`rust/`, ratatui) rebuilt with [GPUI](https://www.gpui.rs/), Zed's GPU UI framework, to learn it by
 comparison. The board reads the same local files as task-rs and never calls GitHub; only the decision view (below)
-reads an Issue's comments, and only when you open it. The app itself never writes to GitHub: its four
+reads an Issue's comments and its PR's changed files, and only when you open it. The app itself never writes to GitHub: its four
 [actions](#actions-and-the-comment-box) run the `task` CLI, which does. Not part of task-hub, not installed by
 `task update`, and `rust/` is untouched (the file reading in `src/data.rs` is a slimmed copy).
 
@@ -39,12 +39,15 @@ What matters comes first; the rest is folded away:
 
 1. The header: status, how many other cards wait for a decision (`3 more to decide`), the automated review's verdict
    with its blocking / minor counts, and the PR link (click it)
-2. `## Blocked`: what the run needs from you, in a red box, when there is one
-3. Summary
-4. How to check it yourself: the steps to see the result yourself. Older reports do not have it; then it is left out
-5. Please review as a checklist. Ticks stay on this machine (`~/.local/state/task-hub/task-gpui/checks.json`), per
+2. The PR's size, one line in the header: `3 files, +120 −40`. Under it, folded like Details, the changed files, one
+   row each with its path and `+` / `−` lines (f, or click the line). A card without a PR shows neither; when the PR
+   cannot be read, one short line says why and the rest of the view goes on
+3. `## Blocked`: what the run needs from you, in a red box, when there is one
+4. Summary
+5. How to check it yourself: the steps to see the result yourself. Older reports do not have it; then it is left out
+6. Please review as a checklist. Ticks stay on this machine (`~/.local/state/task-hub/task-gpui/checks.json`), per
    task and per report: a newer report starts unticked. They are never written to GitHub
-6. Folded: Details (with the automated review), Learning route, and all the comments (people's and task-hub's), oldest
+7. Folded: Details (with the automated review), Learning route, and all the comments (people's and task-hub's), oldest
    first
 
 | Key | Does |
@@ -54,6 +57,7 @@ What matters comes first; the rest is folded away:
 | d | Open or close Details (or click the title) |
 | shift-l | Open or close Learning route |
 | c | Open or close the comments |
+| f | Open or close the PR's changed files (or click the size line or the title) |
 | i | The Issue (the Goal); i or Esc comes back |
 | b | Open the PR in the browser (the Issue, when there is no PR) |
 | r | Read the comments from GitHub again |
@@ -83,7 +87,10 @@ The view reads the Issue's comments when it opens, on the background executor: f
 (`~/.local/state/task-hub/task-gpui/comments-<owner>_<repo>-<number>.json`, the same shape as task-rs's), then GitHub
 through `gh api graphql` (a query, read only; the last 100 comments). The note at the top right says which you see:
 `local copy from 3m ago · reading GitHub…`, then `updated: newer comments from GitHub` or `up to date with GitHub`, or
-why GitHub could not be read. The report is task-hub's latest `<!-- task-hub report -->` comment, split by
+why GitHub could not be read. At the same time, also on the background executor, it reads the PR's size with
+`gh pr view <PR> --json files,additions,deletions,changedFiles` (read only; gh lists at most the first 100 files, and
+the list then says so), parsed by `report::parse_pr_diff` (plain Rust with tests). The PR is the card's, or the one the
+report names once the comments are read. r reads it again too. The report is task-hub's latest `<!-- task-hub report -->` comment, split by
 `src/report.rs` (plain Rust with tests, no GPUI; the format is docs/task-format.md's).
 
 ### Actions and the comment box
@@ -144,7 +151,7 @@ command the installed release does not have yet (`task comment` and `task send-b
 | Re-render on change | `cx.notify()`, then `render()` rebuilds the tree | Redraws every frame |
 | Actions + keymap + focus | `actions!`, `keymap()`, `key_context` + `track_focus` + `on_action` | `match key.code` in the loop |
 | Async off the UI thread | `Board::watch`: `cx.spawn` + `background_executor().spawn` | Polling in the loop |
-| Async on demand | `Board::open_decision`: the cached comments, then GitHub, each on the background executor; the view holds the `Task`, so Esc cancels it | `fetch_comments` on a thread |
+| Async on demand | `Board::open_decision`: the cached comments, then GitHub, each on the background executor; the view holds the `Task`, so Esc cancels it. `Board::read_diff` reads the PR's size the same way, beside them | `fetch_comments` on a thread |
 | A subprocess per action | `Board::start_action`: `actions::run` on the background executor, the result back on the UI thread; detached, so leaving the view does not stop it. Then `Board::decide_next` opens the next card (`data::next_to_decide`, plain Rust with tests) | - |
 | A text input | `src/comment_box.rs`: its own Entity, focus handle and key context (`CommentBox`); an `Element` that shapes and wraps the text, and `EntityInputHandler` for typing and the IME | - |
 | Virtualized lists | `uniform_list` for cards, events, reader | Slices the visible range by hand |

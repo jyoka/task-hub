@@ -368,6 +368,20 @@ pub fn parse_pr_diff(json: &[u8]) -> Result<PrDiff, String> {
                 deletions: num(&v, "deletions")?, files })
 }
 
+impl PrDiff {
+    /// The one line the decision view's header shows: `3 files, +120 −40` (a minus sign, not a hyphen).
+    pub fn summary(&self) -> String {
+        let files = if self.changed_files == 1 { "file" } else { "files" };
+        format!("{} {files}, +{} \u{2212}{}", self.changed_files, self.additions, self.deletions)
+    }
+
+    /// When gh listed fewer files than the PR changed (it lists at most 100): `the first 100 of 250`.
+    pub fn listed(&self) -> Option<String> {
+        ((self.files.len() as u64) < self.changed_files)
+            .then(|| format!("the first {} of {}", self.files.len(), self.changed_files))
+    }
+}
+
 /// Reads a PR's changed files and line counts from GitHub (one `gh pr view`, read only). `pr` is the PR's URL, so
 /// it needs no repository checked out here.
 pub fn fetch_pr_diff(pr: &str) -> Result<PrDiff, String> {
@@ -536,12 +550,18 @@ PR: https://github.com/you/app/pull/41
         assert_eq!(d.files[0], FileChange { path: "gpui/src/main.rs".into(), additions: 100, deletions: 30 });
         assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
                    ["gpui/src/main.rs", "gpui/README.md", "old.txt"]);
+        assert_eq!(d.summary(), "3 files, +120 \u{2212}40");
+        assert_eq!(d.listed(), None, "every file is listed");
+        let one = PrDiff { changed_files: 1, additions: 2, deletions: 0, files: vec![] };
+        assert_eq!(one.summary(), "1 file, +2 \u{2212}0");
+        assert_eq!(one.listed().as_deref(), Some("the first 0 of 1"));
     }
 
     #[test]
     fn a_pr_diff_with_no_files() {
         let d = parse_pr_diff(br#"{"additions": 0, "changedFiles": 0, "deletions": 0, "files": []}"#).unwrap();
         assert_eq!(d, PrDiff::default());
+        assert_eq!(d.summary(), "0 files, +0 \u{2212}0");
         // gh leaves "files" out when asked only for the counts: still no files, not an error
         assert_eq!(parse_pr_diff(br#"{"additions": 0, "changedFiles": 0, "deletions": 0}"#).unwrap(), PrDiff::default());
     }
