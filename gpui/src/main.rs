@@ -10,7 +10,8 @@
 //!   6. uniform_list           - virtualized: only the visible rows are built, so a 50k-line log costs the same as 50
 //!   7. flexbox styling        - Tailwind-like methods, laid out by Taffy; the narrow layout is one `.when(narrow, ..)`
 //!   8. on-demand async        - the card view reads comments when it opens: the cached copy first, then GitHub,
-//!                               both on the background executor; the Task is held by the view, so leaving cancels it
+//!                               both on the background executor; the Task is held by the view, so leaving cancels it.
+//!                               The PR's size (`gh pr view`, Board::read_diff) is read beside them the same way
 //!   9. a text input + IME     - the comment box (src/comment_box.rs) is its own Entity with its own focus and key
 //!                               context; the board's keys are bound in "Board && !CommentBox", so they type into it
 //!  10. a subprocess per action - Approve / Approve (Ready) / Send back / Note run the `task` CLI on the background executor
@@ -40,7 +41,7 @@ use std::time::Duration;
 // ---------- 1. actions: what the user can do, independent of which key does it ----------
 
 actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit,
-    ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments,
+    ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments, FoldFiles,
     EditComment, LeaveBox, Approve, SendBack, Note, Confirm]);
 
 const CONTEXT: &str = "Board";
@@ -71,6 +72,7 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("d", FoldDetails, c),
         KeyBinding::new("shift-l", FoldRoute, c),
         KeyBinding::new("c", FoldComments, c),
+        KeyBinding::new("f", FoldFiles, c),
         KeyBinding::new("q", Quit, c),
         // the decision view's actions; Approve, Approve (Ready) and Send back ask first (y or Enter). a is the
         // approval the card asks for: Approve (Ready) on a Backlog card, Approve on the rest
@@ -95,6 +97,8 @@ const LINE: u32 = 0x313244;
 const TEXT: u32 = 0xcdd6f4;
 const MUTED: u32 = 0x7f849c;
 const ACCENT: u32 = 0x89b4fa;
+const GREEN: u32 = 0xa6e3a1;
+const RED: u32 = 0xf38ba8;
 
 fn status_color(status: &str) -> u32 {
     match status {
@@ -193,8 +197,8 @@ struct Decision {
     checked: BTreeSet<String>,
     /// Where the comments came from: "reading GitHub…", "updated", an error. Shown small in the header.
     note: String,
-    /// Folded sections: Details, Learning route, Comments.
-    open: [bool; 3],
+    /// Folded sections: Details, Learning route, Comments, the PR's changed files.
+    open: [bool; 4],
     /// The Please review item that n / shift-n / x act on.
     cursor: usize,
     scroll: ScrollHandle,
@@ -208,6 +212,21 @@ struct Decision {
     /// The last action's result: what `task` printed, or its error.
     outcome: Option<(Action, Outcome)>,
     _load: Task<()>,
+    /// The PR's changed files and line counts (`Board::read_diff`), and the PR they are for.
+    diff: Diff,
+    diff_pr: String,
+    /// The `gh pr view` still going; dropped with the view, which cancels it.
+    _diff: Option<Task<()>>,
+}
+
+/// The PR's size in the decision view: read with `gh pr view` (read only) when the view opens.
+enum Diff {
+    /// The card has no PR (yet): nothing is shown.
+    NoPr,
+    Reading,
+    Read(report::PrDiff),
+    /// gh failed: its last error line, shown in one short line; the rest of the view goes on.
+    Failed(String),
 }
 
 impl Decision {
@@ -523,6 +542,7 @@ impl Board {
                     if let Some(l) = cached {
                         d.set_loaded(l);
                     }
+                    board.read_diff(cx); // the report's PR line may name the PR
                     cx.notify();
                 }
             });
@@ -538,6 +558,7 @@ impl Board {
                             else if same { "up to date with GitHub".into() }
                             else { "updated: newer comments from GitHub".into() };
                         d.set_loaded(l);
+                        board.read_diff(cx);
                     }
                     Err(e) => {
                         d.note = if had_cache { format!("could not read GitHub ({e}); showing the local copy") }
@@ -554,11 +575,40 @@ impl Board {
         self.comment.update(cx, |b, cx| b.set_placeholder(if note_only { BOX_HINT_NOTE } else { BOX_HINT }, cx));
         self.decision = Some(Decision {
             task: t, key, loaded: None, checked: BTreeSet::new(), note: "reading the local copy…".into(),
-            open: [false, false, note_only], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, confirm: None, running: None,
-            outcome: None, _load: load,
+            open: [false, false, note_only, false], cursor: 0, scroll: ScrollHandle::new(), first_item: 0, confirm: None,
+            running: None, outcome: None, _load: load, diff: Diff::NoPr, diff_pr: String::new(), _diff: None,
         });
         self.mode = Mode::Decision;
+        self.read_diff(cx);
         cx.notify();
+    }
+
+    /// Reads the PR's changed files and line counts on the background executor (`gh pr view`, read only; TASK_GH
+    /// replaces gh), once per PR: when the view opens with the card's PR, and again when the report, read with the
+    /// comments, names a PR the card did not have. No PR, nothing to read and nothing shown.
+    fn read_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.decision.as_mut() else { return };
+        let pr = d.pr();
+        if pr == d.diff_pr {
+            return;
+        }
+        d.diff_pr = pr.clone();
+        if pr.is_empty() {
+            (d.diff, d._diff) = (Diff::NoPr, None);
+            return;
+        }
+        d.diff = Diff::Reading;
+        let key = d.key.clone();
+        d._diff = Some(cx.spawn(async move |this, cx| {
+            let p = pr.clone();
+            let read = cx.background_executor().spawn(async move { report::fetch_pr_diff(&p) }).await;
+            let _ = this.update(cx, |board, cx| {
+                if let Some(d) = board.decision.as_mut().filter(|d| d.key == key && d.diff_pr == pr) {
+                    d.diff = match read { Ok(x) => Diff::Read(x), Err(e) => Diff::Failed(e) };
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn next_item(&mut self, _: &NextItem, _: &mut Window, cx: &mut Context<Self>) { self.move_cursor(1, cx) }
@@ -614,6 +664,7 @@ impl Board {
     fn fold_details(&mut self, _: &FoldDetails, _: &mut Window, cx: &mut Context<Self>) { self.fold(0, cx) }
     fn fold_route(&mut self, _: &FoldRoute, _: &mut Window, cx: &mut Context<Self>) { self.fold(1, cx) }
     fn fold_comments(&mut self, _: &FoldComments, _: &mut Window, cx: &mut Context<Self>) { self.fold(2, cx) }
+    fn fold_files(&mut self, _: &FoldFiles, _: &mut Window, cx: &mut Context<Self>) { self.fold(3, cx) }
 
     fn open_log(&mut self, _: &OpenLog, _: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.task().cloned() else { return };
@@ -665,6 +716,13 @@ impl Board {
                 d.checked = old.checked;
                 d.loaded = old.loaded;
                 (d.confirm, d.running, d.outcome) = (old.confirm, old.running, old.outcome);
+            }
+            self.read_diff(cx); // the report kept above may name the PR the card does not have
+            // the PR's last read shows until the new one comes back
+            if let Some(d) = self.decision.as_mut().filter(|d| d.diff_pr == old.diff_pr) {
+                if matches!(old.diff, Diff::Read(_)) {
+                    d.diff = old.diff;
+                }
             }
         }
     }
@@ -900,7 +958,6 @@ impl Board {
 
     /// The last card's result, one green line at the top, after the decision view moved on (`show_flash`).
     fn flash_bar(&self) -> Option<gpui::AnyElement> {
-        const GREEN: u32 = 0xa6e3a1;
         self.flash.as_ref().map(|(_, line)| {
             div().flex_none().w_full().min_w_0().px_4().py_1().bg(tint(GREEN)).border_b_1().border_color(rgb(GREEN))
                 .text_color(rgb(GREEN)).truncate().child(line.clone()).into_any_element()
@@ -973,13 +1030,49 @@ impl Board {
                 } else {
                     div().id("dv-pr").text_xs().text_color(rgb(ACCENT)).cursor_pointer().underline().child(pr.clone())
                         .on_click(move |_, _, cx| cx.open_url(&pr_url))
-                }));
+                }))
+            // the PR's size, one line: read with `gh pr view` when the view opened; a click opens the file list
+            .children(match &d.diff {
+                Diff::NoPr => None,
+                Diff::Reading => Some(div().id("dv-diff").text_xs().text_color(rgb(MUTED)).child("reading the PR's changes…")),
+                Diff::Read(x) => Some(div().id("dv-diff").flex().gap_2().text_xs().cursor_pointer()
+                    .child(div().text_color(rgb(TEXT)).child(x.summary()))
+                    .when(!x.files.is_empty(), |r| r.child(div().text_color(rgb(MUTED)).child("f: the files")))
+                    .on_click(cx.listener(|this, _, _, cx| this.fold(3, cx)))),
+                Diff::Failed(e) => Some(div().id("dv-diff").min_w_0().truncate().text_xs().text_color(rgb(RED))
+                    .child(format!("could not read the PR's changes: {e}"))),
+            });
 
         // the scroll column: each child one section (or one checklist item), at most ~820px wide, centered
         let mut col: Vec<gpui::AnyElement> = vec![];
         let section = || div().w_full().px_6().flex().flex_col().gap_2();
         let title = |s: &str| div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(rgb(MUTED)).child(s.to_uppercase());
         let md = |doc: &Md, scope: &str| div().flex().flex_col().gap_2().children(markdown::render(doc, scope));
+        // the folded sections: a click on the title, or its key, opens and closes it
+        let fold = |which: usize, label: String, key: &str, open: bool| {
+            div().id(("dv-fold", which)).w_full().px_6().pt_2().cursor_pointer()
+                .child(div().flex().gap_2().items_center().py_1().border_b_1().border_color(rgb(LINE))
+                    .child(div().text_color(rgb(ACCENT)).child(if open { "▾" } else { "▸" }))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(key.to_string())))
+                .on_click(cx.listener(move |this, _, _, cx| this.fold(which, cx)))
+        };
+        // under the header's size line: the PR's changed files, folded like Details (path, + and -, one row each)
+        if let Diff::Read(x) = &d.diff {
+            if !x.files.is_empty() {
+                let label = format!("Files changed ({}{})", x.changed_files, x.listed().map(|l| format!(", {l}")).unwrap_or_default());
+                col.push(fold(3, label, "f", d.open[3]).into_any_element());
+                if d.open[3] {
+                    col.push(section().pt_2().gap_1().children(x.files.iter().map(|f| {
+                        div().w_full().min_w_0().flex().items_center().gap_3()
+                            .child(div().flex_1().min_w_0().truncate().font_family("monospace").child(f.path.clone()))
+                            .child(div().flex_none().text_color(rgb(GREEN)).child(format!("+{}", f.additions)))
+                            .child(div().flex_none().text_color(rgb(RED)).child(format!("\u{2212}{}", f.deletions)))
+                    })).into_any_element());
+                }
+            }
+        }
         // a Backlog card has no run yet: what you approve is its Goal, shown first, before the comments are read
         let backlog = t.status == "Backlog";
         if backlog {
@@ -1037,16 +1130,6 @@ impl Board {
             }
         }
 
-        // the folded sections: a click on the title, or its key, opens and closes it
-        let fold = |which: usize, label: String, key: &str, open: bool| {
-            div().id(("dv-fold", which)).w_full().px_6().pt_2().cursor_pointer()
-                .child(div().flex().gap_2().items_center().py_1().border_b_1().border_color(rgb(LINE))
-                    .child(div().text_color(rgb(ACCENT)).child(if open { "▾" } else { "▸" }))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(key.to_string())))
-                .on_click(cx.listener(move |this, _, _, cx| this.fold(which, cx)))
-        };
         let has_details = parsed.map_or(false, |p| !p.report.details.is_empty() || !p.report.automated_review.is_empty());
         if has_details {
             col.push(fold(0, "Details".into(), "d", d.open[0]).into_any_element());
@@ -1218,6 +1301,7 @@ impl Render for Board {
             .on_action(cx.listener(Self::fold_details))
             .on_action(cx.listener(Self::fold_route))
             .on_action(cx.listener(Self::fold_comments))
+            .on_action(cx.listener(Self::fold_files))
             .on_action(cx.listener(Self::edit_comment))
             .on_action(cx.listener(Self::leave_box))
             .on_action(cx.listener(Self::approve))
@@ -1251,9 +1335,9 @@ impl Render for Board {
                 } else if backlog {
                     "a approve (Ready) · e write · m note · c comments · i Goal · b Issue · r re-read · esc back"
                 } else if note_only {
-                    "e write · m note · c comments · i Goal · b PR or Issue · r re-read · esc back"
+                    "e write · m note · c comments · f files · i Goal · b PR or Issue · r re-read · esc back"
                 } else {
-                    "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · i Goal · b PR · r re-read · esc back"
+                    "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · f files · i Goal · b PR · r re-read · esc back"
                 }));
         }
 
