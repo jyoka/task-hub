@@ -1,11 +1,15 @@
 // What the Goal, Changes and Log tabs show for one task, read from what task-hub already keeps on this machine:
 // runs/<id>.json (the run's worktree, base, log), board-cache.json (the Issue body `task list` last read) and the log.
 // Read only: git runs with an argument list (no shell), only the subcommands in READ_ONLY, never takes the index lock.
+// Under task-hub's [sandbox] (docs/sandbox.md) git never runs as you in the worktree, which the agent controls: with
+// mode = user it runs as the sandbox user through `task _git`; in the "off after user" state not at all.
 // No `vscode` here, so tests run it as is.
 import { execFile } from 'node:child_process'
 import { copyFile, lstat, mkdtemp, open, readFile, readlink, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, normalize, sep } from 'node:path'
+
+import { execTask, taskPath } from './task.ts'
 
 // task-hub's own files in a worktree (bin/task NEVER_COMMIT): never part of the PR, so never shown as a change.
 export const INTERNAL = ['.task-report.md', '.task-review.md', '.task-replan.md']
@@ -27,7 +31,8 @@ const SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.splitIndex=false', '-c',
 const state = (): string => join(homedir(), '.local', 'state', 'task-hub')
 const where = (path: string): string => path.startsWith(homedir() + sep) ? `~${path.slice(homedir().length)}` : path
 
-export type RunRecord = { repo: string; title: string; base: string; branch: string; worktree: string; log: string }
+export type RunRecord = { repo: string; title: string; base: string; branch: string; worktree: string; log: string
+  pr: string }
 
 // A task id is the Issue number: anything else never becomes a path.
 export const validId = (id: string): boolean => /^[1-9]\d{0,9}$/.test(id)
@@ -41,7 +46,8 @@ export const readRun = async (id: string): Promise<RunRecord | null> => {
   if (typeof data !== 'object' || data === null) return null
   const d = data as Record<string, unknown>
   const s = (k: string): string => typeof d[k] === 'string' ? d[k] as string : ''
-  return { repo: s('repo'), title: s('title'), base: s('base'), branch: s('branch'), worktree: s('worktree'), log: s('log') }
+  return { repo: s('repo'), title: s('title'), base: s('base'), branch: s('branch'), worktree: s('worktree'), log: s('log'),
+    pr: s('pr') }
 }
 
 // ---------- Goal ----------
@@ -120,11 +126,89 @@ export const git = (wt: string, args: string[], index = ''): Promise<Buffer> => 
     })
   })
 }
+
+// ---------- [sandbox] ----------
+
+// How task-hub's [sandbox] lets this extension run git in a task's worktree: as you, as before ('off'); only as the
+// sandbox user, through `task _git` ('user'); not at all ('refuse': the "off after user" state, or task-hub could not
+// say). `task _sandbox` reads [sandbox] as bin/task does, so the policy stays in one place.
+export type Sandbox = { mode: 'off' } | { mode: 'user'; user: string } | { mode: 'refuse'; why: string }
+
+const SANDBOX_MS = 30_000
+
+// When `task _sandbox` cannot be asked (task-hub not installed, or it failed), git runs as you only if config.ini
+// sets no sandbox mode and mode = user never ran here (bin/task's sandbox-used marker); otherwise none runs.
+const sandboxFallback = async (detail: string): Promise<Sandbox> => {
+  let mode = ''
+  try {
+    const text = (await readFile(join(homedir(), '.config', 'task-hub', 'config.ini'), 'utf8')).replace(/^\uFEFF/, '')
+    let section = ''
+    for (const line of text.split(/\r?\n/)) {
+      if (/^\s/.test(line)) continue // a continuation line of a multi-line value
+      const l = line.trim()
+      const head = l.match(/^\[(.*)\]$/)
+      if (head) section = (head[1] ?? '').trim()
+      else if (section === 'sandbox' && /^mode\s*[=:]/i.test(l)) {
+        mode = l.replace(/^mode\s*[=:]/i, '').replace(/\s[;#].*$/, '').trim().toLowerCase() // inline comment: after a space
+      }
+    }
+  } catch { /* no config.ini: no sandbox mode */ }
+  const used = await stat(join(homedir(), '.local', 'share', 'task-hub', 'sandbox-used')).then(() => true, () => false)
+  if ((mode === '' || mode === 'off') && !used) return { mode: 'off' }
+  return { mode: 'refuse', why: `task-hub に聞けません(${detail})。config.ini に [sandbox] mode があるか、` +
+    'mode = user が動いたマシンなので、自分では決めません' }
+}
+
+export const readSandbox = async (): Promise<Sandbox> => {
+  if (process.platform === 'win32') return { mode: 'off' } // mode = user is for Linux only (bin/task refuses it elsewhere)
+  const r = await execTask(['_sandbox'], SANDBOX_MS)
+  if ('reason' in r) return sandboxFallback(r.reason)
+  if (r.exitCode !== 0) {
+    return sandboxFallback(`task _sandbox: ${(r.stderr.trim() || r.stdout.trim()).split('\n').pop() ?? ''}`)
+  }
+  const said = r.stdout.split('\n')[0]?.trim() ?? ''
+  const [word = '', ...rest] = said.split(' ')
+  const detail = rest.join(' ').trim()
+  if (word === 'off' && !detail) return { mode: 'off' }
+  if (word === 'user' && detail) return { mode: 'user', user: detail }
+  if (word === 'refuse') return { mode: 'refuse', why: detail }
+  return sandboxFallback(`task _sandbox の答えがわかりません: ${said}`)
+}
+
+// One read-only git command in task <id>'s worktree as the sandbox user: `task _git <id> <args>` runs it as bin/task's
+// as_agent does (sudo -n -u <user> -H -D <worktree>), on a copy of the index that user makes. Output as bytes.
+const taskGit = (id: string, args: string[]): Promise<Buffer> => {
+  if (!READ_ONLY.includes(args[0] ?? '')) return Promise.reject(new GitError(`git ${args[0]} は使いません(読むだけ)`))
+  return new Promise((resolve, reject) => {
+    execFile(taskPath(), ['_git', id, ...SAFE, ...args], {
+      encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, env: gitEnv(''),
+    }, (err, stdout, stderr) => {
+      if (!err) resolve(stdout)
+      else if ((err as any).code === 'ENOENT') reject(new GitError(`${taskPath()} がありません`))
+      else if (err.killed) reject(new GitError(`task _git ${args[0]} が ${GIT_TIMEOUT_MS / 1000} 秒で終わりませんでした`))
+      else reject(new GitError((stderr.toString().trim() || err.message).split('\n').pop() ?? ''))
+    })
+  })
+}
+
+// git in task <id>'s worktree as [sandbox] allows it. own: git runs as you, so the copy of the index is made here
+// (task _git makes its own, as the sandbox user). A reason, starting with "[sandbox]", where no git may run.
+type Git = { run: (args: string[], index?: string) => Promise<Buffer>; own: boolean }
+const gitFor = async (id: string, run: RunRecord): Promise<Git | { reason: string }> => {
+  const s = await readSandbox()
+  if (s.mode === 'off') return { run: (args, index = '') => git(run.worktree, args, index), own: true }
+  if (s.mode === 'user') return { run: args => taskGit(id, args), own: false }
+  return { reason: `[sandbox] #${id} の worktree では git を動かしません: ${s.why}。` +
+    `変更は GitHub の PR で見てください${run.pr ? `: ${run.pr}` : ''}(docs/sandbox.md)` }
+}
+const textOf = async (g: Git, args: string[], index = ''): Promise<string> => (await g.run(args, index)).toString('utf8')
 const gitText = async (wt: string, args: string[], index = ''): Promise<string> =>
   (await git(wt, args, index)).toString('utf8')
 
 // Runs `body` with a copy of the worktree's index (git replaces the index by a rename, so the copy is a whole one).
-const withIndexCopy = async <T>(wt: string, body: (index: string) => Promise<T>): Promise<T> => {
+// Only where git runs as you: `task _git` makes its own copy, as the sandbox user.
+const withIndexCopy = async <T>(wt: string, g: Git, body: (index: string) => Promise<T>): Promise<T> => {
+  if (!g.own) return body('')
   const path = (await gitText(wt, ['rev-parse', '--git-path', 'index'])).trim()
   const dir = await mkdtemp(join(tmpdir(), 'task-hub-index-'))
   try {
@@ -154,9 +238,9 @@ export const worktreeOf = async (id: string): Promise<{ run: RunRecord } | { rea
 }
 
 // What the task branches from: the card's Base branch, else origin's default branch (bin/task base_ref()).
-const baseRef = async (wt: string, base: string): Promise<string> => {
+const baseRef = async (g: Git, base: string): Promise<string> => {
   if (base) return `origin/${base}`
-  const head = await gitText(wt, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')
+  const head = await textOf(g, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')
   return head.trim() || 'origin/main'
 }
 
@@ -171,20 +255,22 @@ export const readChanges = async (id: string): Promise<Changes | { reason: strin
   if ('reason' in found) return found
   const { run } = found
   const wt = run.worktree
-  const ref = await baseRef(wt, run.base)
+  const g = await gitFor(id, run)
+  if ('reason' in g) return g
+  const ref = await baseRef(g, run.base)
   let fork: string
   try {
-    fork = (await gitText(wt, ['merge-base', ref, 'HEAD'])).trim()
+    fork = (await textOf(g, ['merge-base', ref, 'HEAD'])).trim()
   } catch (e) {
     return { reason: `#${id} の base(${ref})と HEAD の分かれ目が見つかりません: ${(e as Error).message}` }
   }
   if (!/^[0-9a-f]{7,64}$/.test(fork)) return { reason: `#${id} の base(${ref})と HEAD の分かれ目が見つかりません` }
   const opts = ['--no-ext-diff', '--no-textconv', '--no-renames', '-z']
   try {
-    const [names, numstat, others] = await withIndexCopy(wt, index => Promise.all([
-      gitText(wt, ['diff', '--name-status', ...opts, fork, '--'], index),
-      gitText(wt, ['diff', '--numstat', ...opts, fork, '--'], index),
-      gitText(wt, ['ls-files', '--others', '--exclude-standard', '-z'], index),
+    const [names, numstat, others] = await withIndexCopy(wt, g, index => Promise.all([
+      textOf(g, ['diff', '--name-status', ...opts, fork, '--'], index),
+      textOf(g, ['diff', '--numstat', ...opts, fork, '--'], index),
+      textOf(g, ['ls-files', '--others', '--exclude-standard', '-z'], index),
     ]))
     const binary = new Set<string>()
     const n = fields(numstat)
@@ -231,14 +317,16 @@ export const readSide = async (id: string, side: string, path: string, fork: str
   const wt = found.run.worktree
   if (side === 'base') {
     if (!/^[0-9a-f]{7,64}$/.test(fork)) return '(task-hub: base のコミットがわかりません)\n'
+    const g = await gitFor(id, found.run)
+    if ('reason' in g) return `(task-hub: ${g.reason})\n`
     const spec = `${fork}:${path}`
-    const type = (await gitText(wt, ['cat-file', '-t', spec]).catch(() => '')).trim()
+    const type = (await textOf(g, ['cat-file', '-t', spec]).catch(() => '')).trim()
     if (type === 'commit') return '(task-hub: base ではサブモジュールなので、中身は出しません)\n'
     if (type !== 'blob') return '' // not there, or a directory then: nothing on this side
-    const size = Number((await gitText(wt, ['cat-file', '-s', spec]).catch(() => '')).trim())
+    const size = Number((await textOf(g, ['cat-file', '-s', spec]).catch(() => '')).trim())
     if (!Number.isFinite(size) || size <= 0) return ''
     if (size > TEXT_MAX) return describe(null, size, 'base の版')
-    return describe(await git(wt, ['cat-file', 'blob', spec]), size, 'base の版')
+    return describe(await g.run(['cat-file', 'blob', spec]), size, 'base の版')
   }
   const file = join(wt, path)
   // a directory on the way that is a symlink could lead out of the worktree: then the file is not in it

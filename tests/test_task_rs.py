@@ -238,7 +238,8 @@ class TuiCase(unittest.TestCase):
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
         """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
         env = {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
-               "TASK_GH": str(self.tmp / "gh"), "LANG": "en_US.UTF-8", "TMPDIR": str(self.tmp)}
+               "TASK_GH": str(self.tmp / "gh"), "LANG": "en_US.UTF-8", "TMPDIR": str(self.tmp),
+               **getattr(self, "extra_env", {})}
         argv = [str(self.binary), "tui"]
         if then_stty:
             argv = ["/bin/sh", "-c", f'"$0" tui; echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
@@ -945,6 +946,154 @@ class BrokenConfigTest(TuiCase):
         self.assertIn(LEAVE_ALT, after)
         self.assertIn("icanon", (self.lg / "after").read_text().split())
         self.assertEqual(self.wait_exit(), 0)
+
+
+# sudo for SandboxTest: notes its arguments, then runs what follows -- in -D's folder with FAKE_SUDO_USER set to -u's
+# user. The test cannot switch users, so that variable stands for the user.
+FAKE_SUDO = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$NOTES/sudo"
+user= dir=/
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u) user=$2; shift 2 ;;
+    -D) dir=$2; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+cd "$dir" || exit 1
+FAKE_SUDO_USER=$user exec "$@"
+"""
+
+# git that notes who ran it (FAKE_SUDO_USER, or "me"), in which folder and with which arguments, then the real one
+FAKE_GIT_NOTES = r"""#!/bin/sh
+printf '%s\t%s\t%s\n' "${FAKE_SUDO_USER:-me}" "$(pwd)" "$*" >> "$NOTES/git"
+exec "$REAL_GIT" "$@"
+"""
+
+# gh for SandboxTest: notes each call and prints a PR's diff for `gh pr diff`
+FAKE_GH_PR = r"""#!/bin/sh
+echo "$@" >> "$NOTES/gh"
+case "$*" in
+  "pr diff"*) printf 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+FROM-THE-PR\n' ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+class SandboxTest(TuiCase):
+    """[sandbox] (docs/sandbox.md): the diff pane and `g` never run git as you in a task's worktree, which the agent
+    controls. mode = user: git runs as the sandbox user, through `task _git` (bin/task, as `as_agent` runs it).
+    "off after user": no git there at all; the diff comes from the PR (gh). No sandbox: git as you, as before.
+    `task` is the real bin/task in ~/.local/bin; sudo and git are fakes that note who ran what, where."""
+
+    def setUp(self):
+        super().setUp()
+        self.notes = self.tmp / "notes"
+        self.notes.mkdir()
+        self.extra_env = {"NOTES": str(self.notes), "REAL_GIT": shutil.which("git"), "TASK_NO_UPDATE_NOTIFIER": "1"}
+        for name, src in (("sudo", FAKE_SUDO), ("git", FAKE_GIT_NOTES)):
+            (self.bin / name).write_text(src)
+            (self.bin / name).chmod(0o755)
+        for tool in ("env", "mktemp", "dirname"):  # what `task _git` runs as the sandbox user, besides sh, cp and rm
+            found = shutil.which(tool)
+            if found and not (self.tmp / "tools" / tool).exists():
+                (self.tmp / "tools" / tool).symlink_to(found)
+        task = self.home / ".local" / "bin" / "task"
+        task.parent.mkdir(parents=True)
+        task.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ROOT / "bin" / "task"}" "$@"\n')
+        task.chmod(0o755)
+        (self.tmp / "gh").write_text(FAKE_GH_PR)
+        # the task's work: a commit, an uncommitted change and a new file, from origin/main
+        self.wt = self.worktree(5)
+        (self.wt / "a.txt").write_text("one\n")
+        git(self.wt, "add", "a.txt")
+        git(self.wt, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "COMMITTED")
+        (self.wt / "a.txt").write_text("one\nUNCOMMITTED-LINE\n")
+        (self.wt / "new.txt").write_text("new\n")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
+        self.run_file(5, self.wt, pr="https://github.com/someone/app/pull/12")
+        self.write_board(item(5, "Alpha", "In review"))
+        self.config = self.home / ".config" / "task-hub" / "config.ini"
+
+    def sandbox(self, text):
+        self.config.write_text(self.config.read_text() + text)
+
+    def git_calls(self):
+        f = self.notes / "git"
+        return [line.split("\t") for line in f.read_text().splitlines()] if f.exists() else []
+
+    def mine_in_agent_folders(self):
+        """git run as you that touched the worktree or the repository it belongs to."""
+        agent = (str(self.worktrees), str(self.repo))
+        return [c for c in self.git_calls() if c[0] == "me" and any(a in c[1] or a in c[2] for a in agent)]
+
+    def test_mode_user_runs_the_diffs_git_only_as_the_sandbox_user_and_shows_the_same_diff(self):
+        self.sandbox("\n[sandbox]\nmode = user\nuser = task-agent\n")
+        index = self.repo / ".git" / "worktrees" / "5" / "index"
+        before = index.read_bytes()
+        self.start()
+        self.press("d")
+        self.wait_screen("git run as task-agent", self.header_and_body)
+        self.wait_screen("+UNCOMMITTED-LINE")  # the work as it is now, committed or not
+        shown = self.screen.text()
+        self.assertIn("a.txt", shown)
+        self.assertIn("new, not added yet: new.txt", shown)
+        self.assertIn("changes since origin/main", shown)
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("g")  # Lazygit would run git as you there too
+        self.wait_screen("Lazygit", self.status)
+        self.assertIn("[sandbox] mode = user", self.status())
+        self.assertFalse(self.fake_ran())
+        self.assertEqual(self.quit(), 0)
+        self.assertEqual(self.mine_in_agent_folders(), [])
+        agent = [c for c in self.git_calls() if c[0] == "task-agent"]
+        self.assertTrue(agent and all(c[1] == str(self.wt) for c in agent), self.git_calls())
+        self.assertTrue(any(c[2].startswith("diff") for c in agent), agent)
+        sudo = (self.notes / "sudo").read_text().splitlines()
+        self.assertTrue(all(line.startswith(f"-n -u task-agent -H -D {self.wt} -- ") for line in sudo), sudo)
+        self.assertEqual(index.read_bytes(), before)  # task-agent's git read a copy of the index
+
+    def test_off_after_user_shows_the_prs_diff_and_runs_no_git_in_the_worktree(self):
+        self.sandbox("\n[sandbox]\nmode = off\n")
+        share = self.home / ".local" / "share" / "task-hub"
+        (share / "repos").mkdir(parents=True)  # not deleted yet after mode = user ran here
+        (share / "sandbox-used").touch()
+        self.start()
+        self.press("d")
+        self.wait_screen("+FROM-THE-PR")
+        self.assertIn("the PR's diff from GitHub", self.screen.text())
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("g")
+        self.wait_screen("Lazygit not opened", self.status)
+        self.assertFalse(self.fake_ran())
+        self.assertEqual(self.quit(), 0)
+        self.assertEqual([c for c in self.git_calls() if str(self.worktrees) in c[1] + c[2]], [])  # nobody's git
+        self.assertIn("pr diff https://github.com/someone/app/pull/12", (self.notes / "gh").read_text())
+
+    def test_a_sandbox_task_hub_cannot_confirm_runs_no_git_and_no_sandbox_runs_it_as_before(self):
+        (self.home / ".local" / "bin" / "task").unlink()  # task-hub cannot be asked, and config.ini sets mode = user
+        self.sandbox("\n[sandbox]\nmode = user\n")
+        self.start()
+        self.press("d")
+        self.wait_screen("+FROM-THE-PR")
+        self.assertIn("could not say", self.screen.text())
+        self.assertEqual(self.quit(), 0)
+        self.assertEqual([c for c in self.git_calls() if str(self.worktrees) in c[1] + c[2]], [])
+        # no sandbox, task-hub there or not: git runs as you, as before
+        self.config.write_text(self.config.read_text().replace("mode = user", "mode = off"))
+        self.start()
+        self.press("d")
+        self.wait_screen("+UNCOMMITTED-LINE")
+        self.assertNotIn("git run as", self.screen.text())
+        self.assertEqual(self.quit(), 0)
+        self.assertTrue(self.mine_in_agent_folders())
+        self.assertFalse((self.notes / "sudo").exists())
+
+    def header_and_body(self):
+        return self.screen.text(rows=(0, 3))
 
 
 def local(stamp_or_epoch, year=True):

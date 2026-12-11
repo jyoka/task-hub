@@ -245,11 +245,14 @@ flowchart LR
 | `task update` | `cmd_update`、`restart_watch`、`copy_kiro`、`kiro_extension`。かんたんセットアップで入れた clone は `update_by_installer`(新しい版のインストーラを動かし、拡張もそのインストーラが入れる。最新の版なら `kiro_extension` だけ) | なし(origin のタグを読む)。拡張が古い IDE があるときだけ `gh release download` | LIB を新しい版に、Kiro のフックとワークフローのコピー、IDE のボードの拡張 |
 | `task _kiro-extension` | `cmd_kiro_extension`、`kiro_extension`(内部用。`kiro/install.sh` と `windows/install.ps1` の 9 の段階が呼ぶ) | 同上 | IDE のボードの拡張(この clone の版) |
 | `task feedback` | `cmd_feedback`、`open_in_browser` | なし(ブラウザで Issue の画面を開くだけ) | なし |
+| `task _sandbox` | `cmd_sandbox`、`viewer_sandbox`(内部用。task-rs と Kiro の拡張が、タスクの worktree で git を動かしてよいかを聞く。`off`、`user <ユーザー>`、`refuse <理由>` の 1 行。`refuse` は `refuse_after_user` が断る間) | なし | なし |
+| `task _git <id> [-c key=value ...] <サブコマンド> [引数]` | `cmd_viewer_git`(内部用。`VIEWER_GIT` の読むだけのサブコマンドだけ。`[sandbox] mode = user` のときだけ、`runs/<id>.json` の worktree で `as_agent` が動かす。`VIEWER_GIT_SH` が専用ユーザーの一時フォルダに index を写して `GIT_INDEX_FILE` で読ませる。出力と終了コードは git のまま。ほかは 2 で断る) | なし | なし |
 | `task _run <id>` | `cmd_run` | 3.3 の図 | runs、logs、metrics、events |
 | `task _fix <id> <base>` | `cmd_fix`、`fix_conflicts`、`build_fix_prompt`(`launch_fix` が起動) | `issue`(Goal)、git push、Issue にコメント、Blocked のときだけ Status | runs、logs、events |
 
 新しいコマンドは `COMMANDS` の表に `名前: (関数, 位置引数, フラグ, 使い方)` を 1 行足し、`cmd_<名前>(a)` を書きます。
 引数の解析、`--help`、エラーの形(`error:` と `help:` を stdout)は `main` が共通で行います。
+フラグを `None` にしたコマンド(`_git`)だけは、`main` が解析せず、引数をそのまま関数に渡します(git のオプションを通すため)。
 
 ## 4. 主な流れ
 
@@ -892,6 +895,10 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
   `GIT_INDEX_FILE` で読ませます。`core.fsmonitor`、外部の diff、textconv は使わず、属性は空の tree から読ませて
   (`GIT_ATTR_SOURCE`)clean フィルタも動かしません。IDE の環境の `GIT_*` は渡しません
 - 作業中の側は、worktree の外を指すシンボリックリンクの先を読みません。信頼していないワークスペースでは git を動かしません
+- git を動かす前に、毎回 `task _sandbox` に聞きます(`readSandbox`)。`off` はこれまでどおり自分の git。`user` は
+  `task _git <id>` を通して専用ユーザーの git(index の写しは `task _git` が作る)。`refuse`(`off` に戻したあと)は
+  git を動かさず、理由と `runs/<id>.json` の `pr` を出します。`task` を動かせないときは、config.ini の `[sandbox] mode` が
+  空か `off` で、`share/sandbox-used` もないときだけ `off`、ほかは `refuse` です。Windows は聞かずに `off`
 - ログのタブは、タブがある間だけ `fs.watchFile`(1 秒ごと)で見ます(`tabGroups.onDidChangeTabs` で閉じたことを知る)。
   止めている間は中身を読み直しません。ログのコマンドを通らずに出てきたログのタブ(ウィンドウの復元など)は、
   `onDidChangeTabs`、拡張の起動、「追う」「止める」のときに見つけて、見はじめます
@@ -983,9 +990,11 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 | ntfy への送信(`[notify] ntfy` があるときだけ) | 切り離した `python -I -c NTFY_POST` が `urllib` で JSON を POST(`ntfy_post` が作る。10 秒で切る)。`finish` が push した In review の出来事には `sha` が付き、`task intake` を設定していれば `review_actions` が `actions`(ntfy のボタン)を足す | ntfy 側(ntfy.sh は無料の範囲で回数の上限あり) | 上と同じ出来事ごと、このマシンの通知に加えて |
 | 毎日のまとめの ntfy への送信(`[digest] at` と `[notify] ntfy` があるときだけ) | 上と同じ(`daily_digest` が `ntfy_send` で) | 同上 | `task watch` が 1 日 1 回、`[digest] at` を過ぎた最初の確認で |
 | ボタンの文(`task intake`) | `gh pr view`(PR の今の先頭のコミット)、Merge は `cmd_merge` と同じ呼び出し、Reject は `gh pr close --comment`、`gh issue comment`、Status | ボタン 1 回につき ボードの読み 1 + GraphQL 1 + 操作の分 | 人がボタンを押したときだけ。合わないトークン、使ったトークンは GitHub を呼ばない |
-| `sudo -n -u <user> -H -D <dir> --`(`[sandbox] mode = user` のときだけ) | エージェントの CLI、`[check]`、`[setup]`、clone と worktree への git、そこのファイルの読み書き(`as_agent`)。開始の前に `check_sandbox` が共有のフォルダに書けるかを試す | - | エージェントの起動ごと、git ごと |
+| `sudo -n -u <user> -H -D <dir> --`(`[sandbox] mode = user` のときだけ) | エージェントの CLI、`[check]`、`[setup]`、clone と worktree への git、そこのファイルの読み書き(`as_agent`)。ボードの画面の読むだけの git(`task _git`)。開始の前に `check_sandbox` が共有のフォルダに書けるかを試す | - | エージェントの起動ごと、git ごと |
 | `ps -A -o pid=,ppid=,pgid=,stat=,time=,comm=`(Windows にはない) | `agent_descendants`: watchdog がエージェントの子孫と CPU 時間を読む | - | エージェントの出力が 45 分近く途切れている間だけ、60 秒ごと |
 | `gh api repos/<repo>/compare/<base>...<branch>`(`[sandbox] mode = user` のときだけ) | `branch_compare`: 専用ユーザーが push したあと、先に進んでいるか(`ahead_by`)と PR の大きさ(`files`)を GitHub から読む | REST 1 回 | 実行の終わりに 2 回 |
+| `task _sandbox`、`task _git`(task-rs と Kiro の拡張から) | 子プロセス。`task` は `~/.local/bin/task`(task-rs は、なければ PATH の `task`) | GitHub は 0 | task-rs の diff の欄を作るたび(開いている間は読み直しのたび)、拡張の変更の一覧と差分の左側を開くたび。`_git` は `mode = user` のときだけ |
+| `gh pr diff <PR>`(task-rs。`off` に戻したあと、両方のフォルダを消すまで) | 子プロセス。一時フォルダで動かす(worktree の git は動かさない)。PR がなければ `task/<id>` と `--repo` | REST 1 回 | diff の欄を作るたび(開いている間は読み直しのたび) |
 
 GraphQL は 1 時間 5000 ポイント、REST は 1 時間 5000 回です(アカウント全体で共有)。
 

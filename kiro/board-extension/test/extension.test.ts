@@ -518,19 +518,21 @@ test('素の task を呼ぶコードがない: プロセスを起動するのは
   const sources = [...readdirSync(join(ROOT, 'src')).map(f => join(ROOT, 'src', f)),
     ...readdirSync(dir).map(f => join(dir, f))]
   const calls = sources.flatMap(f => readFileSync(f, 'utf8').match(/\b(execFile|execFileSync|exec|execSync|spawn|spawnSync|fork)\(.*/g) ?? [])
-  assert.equal(calls.length, 4) // src/task.ts, src/inspect.ts and their out/*.js
+  assert.equal(calls.length, 6) // src/task.ts, src/inspect.ts (git, and task _git) and their out/*.js
   // the shell only on Windows, for task.cmd (cmd.exe); the arguments are what execTask is given
   assert.deepEqual(calls.filter(c => /^execFile\(WINDOWS \? `"\$\{task\}"` : task, args, \{$/.test(c)).length, 2)
   // and execTask (or the decision view's taskCli, which is execTask) is given only these: list [--max-age 0],
-  // show <id> --json, and argsOf()'s merge <id>, send-back <id> -, comment <id> -
+  // _sandbox, show <id> --json, and argsOf()'s merge <id>, send-back <id> -, comment <id> -
   const given = sources.filter(f => f.endsWith('.ts')).flatMap(f =>
-    readFileSync(f, 'utf8').match(/\b(?:execTask|taskCli)\((?!args:).*?(?=, (?:TIMEOUT_MS|SHOW_MS|ACTION_MS)\b)/g) ?? [])
-  assert.deepEqual(given.sort(), ["execTask(['list', ...(fresh ? ['--max-age', '0'] : [])]",
+    readFileSync(f, 'utf8').match(/\b(?:execTask|taskCli)\((?!args:).*?(?=, (?:TIMEOUT_MS|SHOW_MS|ACTION_MS|SANDBOX_MS)\b)/g) ?? [])
+  assert.deepEqual(given.sort(), ["execTask(['_sandbox']", "execTask(['list', ...(fresh ? ['--max-age', '0'] : [])]",
     "taskCli(['show', o.id, '--json']", 'taskCli(argsOf(action, t.id)'])
   const report = createRequire(import.meta.url)(join(dir, 'report.js'))
   assert.deepEqual(report.ACTIONS.map((a: string) => report.argsOf(a, '12')),
     [['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-']])
   assert.deepEqual(calls.filter(c => /^execFile\('git', \[\.\.\.SAFE, '-C', wt, \.\.\.args\], \{$/.test(c)).length, 2)
+  // [sandbox] mode = user: the same read-only git, as the sandbox user, through `task _git <id>` (bin/task)
+  assert.deepEqual(calls.filter(c => /^execFile\(taskPath\(\), \['_git', id, \.\.\.SAFE, \.\.\.args\], \{$/.test(c)).length, 2)
   for (const f of sources) {
     const text = readFileSync(f, 'utf8')
     if (/const task = /.test(text)) assert.match(text, /const task = taskPath\(\)/)
@@ -1050,6 +1052,151 @@ test('変更: 動いていない・片付いた worktree・信頼していない
       b.stop()
     }
   })
+})
+
+// [sandbox] (docs/sandbox.md): `task` is the real bin/task; sudo and git are fakes that note who ran what, where.
+// The test cannot switch users, so FAKE_SUDO_USER stands for the user sudo would run as.
+const FAKE_SUDO = `#!/bin/sh
+printf '%s\\n' "$*" >> "$NOTES/sudo"
+user= dir=/
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u) user=$2; shift 2 ;;
+    -D) dir=$2; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+cd "$dir" || exit 1
+FAKE_SUDO_USER=$user exec "$@"
+`
+const FAKE_GIT_NOTES = `#!/bin/sh
+printf '%s\\t%s\\t%s\\n' "\${FAKE_SUDO_USER:-me}" "$(pwd)" "$*" >> "$NOTES/git"
+exec "$REAL_GIT" "$@"
+`
+const TASK_SHIM = `#!/bin/sh\nexec python3 "${join(ROOT, '..', '..', 'bin', 'task')}" "$@"\n`
+
+// Runs body with the fake sudo and git first on PATH and the notes they write; restores the environment after.
+const withSandboxFakes = async (home: string, config: string, body: (notes: string) => Promise<void>) => {
+  const notes = join(home, 'notes')
+  const bin = join(home, 'fakebin')
+  mkdirSync(notes)
+  mkdirSync(bin)
+  for (const [name, src] of [['sudo', FAKE_SUDO], ['git', FAKE_GIT_NOTES]]) {
+    writeFileSync(join(bin, name), src)
+    chmodSync(join(bin, name), 0o755)
+  }
+  const cfg = join(home, '.config', 'task-hub', 'config.ini')
+  mkdirSync(join(cfg, '..'), { recursive: true })
+  writeFileSync(cfg, `[board]\nproject = jyoka/2\nissues = jyoka/tasks\n${config}`)
+  const saved = { PATH: process.env.PATH, NOTES: process.env.NOTES, REAL_GIT: process.env.REAL_GIT }
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, NOTES: notes, REAL_GIT: real })
+  try {
+    await body(notes)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+}
+const gitNotes = (notes: string): string[][] => existsSync(join(notes, 'git'))
+  ? readFileSync(join(notes, 'git'), 'utf8').trim().split('\n').map(l => l.split('\t')) : []
+
+test('変更: [sandbox] mode = user では、worktree の git を task-agent でだけ動かし(task _git)、同じ変更と差分を出す',
+  { skip: process.platform === 'win32' }, async () => {
+  await withHome(TASK_SHIM, async home => {
+    const { wt } = taskHome(home)
+    work(wt)
+    const before = gitState(wt)
+    await withSandboxFakes(home, '\n[sandbox]\nmode = user\nuser = task-agent\n', async notes => {
+      const b = start(inspectRun)
+      try {
+        await b.refresh()
+        await b.seen.commands.get('taskHub.task.changes')!(cardNode(b, '900'))
+        assert.deepEqual(b.seen.warnings, [])
+        const picker = b.seen.pickers[0]
+        assert.deepEqual(picker.items.map((i: any) => [i.label, i.description]), [
+          ['a.txt', '変更'], ['b.txt', '削除'], ['big.txt', '追加'], ['bin.dat', '追加・バイナリ'], ['c.txt', '追加'],
+          ['d.txt', '変更'], ['e.txt', '追加'], ['f.txt', '未追跡(まだコミットされていない新しいファイル)']])
+        const fork = g(wt, 'merge-base', 'origin/main', 'HEAD').trim()
+        const provider = b.seen.providers.get('taskhub-diff')
+        const side = (s: string, p: string) => provider.provideTextDocumentContent(b.vscode.Uri.from({ scheme: 'taskhub-diff',
+          path: `/900/${s}/${p}`, query: fork }))
+        assert.deepEqual([await side('base', 'a.txt'), await side('worktree', 'a.txt')], ['one\ntwo\n', 'one\nTWO\n'])
+        assert.equal(await side('base', 'b.txt'), 'gone soon\n')
+        assert.match(await side('base', 'bin.dat'), /^$/) // added: nothing on the base side
+      } finally {
+        b.stop()
+      }
+      const calls = gitNotes(notes)
+      const shared = join(home, '.local', 'share', 'task-hub')
+      assert.deepEqual(calls.filter(c => c[0] === 'me' && (c[1].startsWith(shared) || c[2].includes(shared))), [])
+      const agent = calls.filter(c => c[0] === 'task-agent')
+      assert.ok(agent.some(c => c[2].includes('cat-file')) && agent.some(c => c[2].includes('diff')), JSON.stringify(calls))
+      assert.ok(agent.every(c => c[1] === wt), JSON.stringify(agent))
+      const sudo = readFileSync(join(notes, 'sudo'), 'utf8').trim().split('\n')
+      assert.ok(sudo.every(l => l.startsWith(`-n -u task-agent -H -D ${wt} -- `)), sudo.join('\n'))
+    })
+    assert.deepEqual(gitState(wt), before)
+  })
+})
+
+test('変更: [sandbox] を off に戻したあと(フォルダがまだある)と、task-hub に聞けないのに mode がある間は、git を動かさず理由を出す',
+  { skip: process.platform === 'win32' }, async () => {
+  await withHome(TASK_SHIM, async home => {
+    const { wt } = taskHome(home)
+    work(wt)
+    writeFileSync(join(home, '.local', 'share', 'task-hub', 'sandbox-used'), '') // mode = user ran here; repos is still there
+    await withSandboxFakes(home, '\n[sandbox]\nmode = off\n', async notes => {
+      const b = start(inspectRun)
+      try {
+        await b.refresh()
+        await b.seen.commands.get('taskHub.task.changes')!(cardNode(b, '900'))
+        assert.match(b.seen.warnings[0], /^\[sandbox\] .*git を動かしません.*mode = off, but ~\/\.local\/share\/task-hub\/repos is still there/)
+        assert.match(b.seen.warnings[0], /PR/)
+        const provider = b.seen.providers.get('taskhub-diff')
+        const text = await provider.provideTextDocumentContent(b.vscode.Uri.from({ scheme: 'taskhub-diff',
+          path: '/900/base/a.txt', query: 'a'.repeat(40) }))
+        assert.match(text, /^\(task-hub: \[sandbox\] /)
+        // task-hub cannot be asked (not installed), and config.ini sets a sandbox mode: no git either
+        rmSync(join(home, '.local', 'bin', 'task'))
+        writeFileSync(join(home, '.config', 'task-hub', 'config.ini'), '[sandbox]\nmode = user\n')
+        rmSync(join(home, '.local', 'share', 'task-hub', 'sandbox-used'))
+        await b.seen.commands.get('taskHub.task.changes')!(cardNode(b, '900'))
+        assert.match(b.seen.warnings[1], /task-hub に聞けません/)
+        assert.deepEqual(b.seen.pickers, [])
+      } finally {
+        b.stop()
+      }
+      assert.deepEqual(gitNotes(notes).filter(c => c[1].startsWith(wt) || c[2].includes(wt)), [])
+      assert.equal(existsSync(join(notes, 'sudo')), false)
+    })
+  })
+})
+
+test('変更: [sandbox] がないときは、task-hub があってもなくても、これまでどおり自分の git で読む', { skip: process.platform === 'win32' },
+  async () => {
+  for (const script of [TASK_SHIM, null]) {
+    await withHome(script, async home => {
+      const { wt } = taskHome(home)
+      work(wt)
+      await withSandboxFakes(home, '', async notes => {
+        const b = start(inspectRun)
+        try {
+          await b.refresh()
+          await b.seen.commands.get('taskHub.task.changes')!(cardNode(b, '900'))
+          assert.deepEqual(b.seen.warnings, [])
+          assert.equal(b.seen.pickers[0].items.length, 8)
+        } finally {
+          b.stop()
+        }
+        assert.ok(gitNotes(notes).some(c => c[0] === 'me' && c[2].includes(`-C ${wt} diff`)))
+        assert.equal(existsSync(join(notes, 'sudo')), false)
+      })
+    })
+  }
 })
 
 test('変更: 別のカードの変更を開いても、開いている差分のタブはもとのタスクのまま', async () => {
