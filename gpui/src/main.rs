@@ -31,7 +31,7 @@ use data::{decides, opens_decision, Snapshot, NEEDS_USER, STATUSES};
 use one_line::one_line;
 use gpui::{
     actions, div, prelude::*, px, relative, rgb, rgba, uniform_list, App, Application, Bounds, Context, Entity,
-    DefiniteLength, FocusHandle, KeyBinding, Pixels, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle,
+    FocusHandle, KeyBinding, Rgba, ScrollStrategy, SharedString, Task, TitlebarOptions, UniformListScrollHandle,
     ScrollHandle, Window, WindowBounds, WindowOptions, size,
 };
 use std::collections::BTreeSet;
@@ -103,16 +103,6 @@ const MUTED: u32 = 0x7f849c;
 const ACCENT: u32 = 0x89b4fa;
 const GREEN: u32 = 0xa6e3a1;
 const RED: u32 = 0xf38ba8;
-
-/// One card's row in the list.
-const ROW: f32 = 32.;
-
-/// The list's height in the narrow layout, where the details are under it: (its rows, the most it may take of the
-/// area it shares with the details). The layout takes the smaller one, so a few cards leave no empty space and many
-/// scroll. No cards: one row, for "no open tasks". The 1px is the pane's bottom border, which its height includes.
-fn list_height(cards: usize) -> (Pixels, DefiniteLength) {
-    (px(cards.max(1) as f32 * ROW + 1.), relative(0.45))
-}
 
 fn status_color(status: &str) -> u32 {
     match status {
@@ -913,7 +903,7 @@ impl Board {
             range.map(|ix| {
                 let t = &this.snap.tasks[ix];
                 let selected = ix == this.selected;
-                div().id(ix).w_full().h(px(ROW)).px_3().flex().items_center().gap_2().border_l_2()
+                div().id(ix).w_full().h(px(32.)).px_3().flex().items_center().gap_2().border_l_2()
                     .border_color(if selected { rgb(ACCENT) } else { rgba(0) })
                     .when(selected, |d| d.bg(rgb(LINE)))
                     .hover(|d| d.bg(rgba((LINE << 8) | 0x88)))
@@ -932,16 +922,10 @@ impl Board {
         .size_full()
     }
 
-    /// The list's pane when it is as tall as its cards (the narrow layout) and there are none.
-    fn no_tasks() -> impl IntoElement {
-        div().h(px(ROW)).px_4().flex().items_center().text_color(rgb(MUTED)).child("no open tasks")
-    }
-
-    fn details(&self, narrow: bool) -> impl IntoElement {
+    fn details(&self) -> impl IntoElement {
         let panel = div().id("details").size_full().overflow_y_scroll().p_4().flex().flex_col().gap_3();
         let Some(t) = self.task() else {
-            // narrow: the list above says it (no_tasks)
-            return panel.when(!narrow, |d| d.child(div().text_color(rgb(MUTED)).child("no open tasks")));
+            return panel.child(div().text_color(rgb(MUTED)).child("no open tasks"));
         };
         let field = |label: &'static str, value: &str| {
             div().flex().gap_3().text_sm()
@@ -1380,18 +1364,12 @@ impl Render for Board {
 
         // 7. responsive layout: under 1000px wide the details go under the list, as in task-rs's TUI
         let narrow = window.viewport_size().width < px(1000.);
-        let (rows, most) = list_height(self.snap.tasks.len());
-        let list = if narrow && self.snap.tasks.is_empty() {
-            Self::no_tasks().into_any_element()
-        } else {
-            self.task_list(cx).into_any_element()
-        };
         root.children(self.flash_bar())
             .child(self.header())
             .child(div().flex_1().min_h_0().flex().when(narrow, |d| d.flex_col())
-                .child(div().when(narrow, |d| d.h(rows).max_h(most).flex_none().w_full()).when(!narrow, |d| d.w(relative(0.5)).h_full())
-                    .border_r_1().border_b_1().border_color(rgb(LINE)).child(list))
-                .child(div().flex_1().min_h_0().min_w_0().child(self.details(narrow))))
+                .child(div().when(narrow, |d| d.h(relative(0.45)).w_full()).when(!narrow, |d| d.w(relative(0.5)).h_full())
+                    .border_r_1().border_b_1().border_color(rgb(LINE)).child(self.task_list(cx)))
+                .child(div().flex_1().min_h_0().min_w_0().child(self.details())))
             .child(self.events(narrow, cx))
             .child(self.footer("j/k move · enter decide (Backlog, In review, Blocked, wait for merge) or note (the rest) · i issue · l log · b browser · r reload · q quit"))
     }
@@ -1435,23 +1413,6 @@ mod tests {
         let stack: Vec<_> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
         let (found, _) = Keymap::new(keymap()).bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
         found.first().is_some_and(|b| b.action().partial_eq(action))
-    }
-
-    /// What the layout makes of `list_height` in an area this tall (list and details together).
-    fn laid_out(cards: usize, area: f32) -> Pixels {
-        let (rows, most) = list_height(cards);
-        rows.min(most.to_pixels(px(area).into(), px(16.)))
-    }
-
-    #[test]
-    fn the_narrow_list_is_as_tall_as_its_cards_up_to_a_limit() {
-        assert_eq!(laid_out(0, 500.), px(33.)); // "no open tasks": one row and the border
-        assert_eq!(laid_out(1, 500.), px(33.));
-        assert_eq!(laid_out(3, 500.), px(97.));
-        assert_eq!(laid_out(6, 500.), px(193.));
-        assert_eq!(laid_out(7, 500.), px(225.)); // 7 rows and the border are exactly 45% of 500
-        assert_eq!(laid_out(8, 500.), px(225.)); // over the limit: it scrolls
-        assert_eq!(laid_out(1000, 500.), px(225.));
     }
 
     #[test]

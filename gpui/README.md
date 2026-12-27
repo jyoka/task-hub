@@ -30,8 +30,7 @@ and redraws within a second when task-hub changes the local files.
 | q, Ctrl-Q, Cmd-Q (macOS) | Quit |
 | Cmd-W (macOS), Ctrl-W (elsewhere) | Close the window; it is the only one, so the app ends too |
 
-The mouse works too: click a card. Under 1000 px wide, the details go under the list. The list is then as
-tall as its cards, up to 45% of the space the two share (more cards scroll), and the details get the rest.
+The mouse works too: click a card. Under 1000 px wide, the details go under the list.
 
 ## The decision view
 
