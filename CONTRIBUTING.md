@@ -54,7 +54,6 @@ kiro/board-extension/  Kiro IDE の拡張: ボードをサイドバーとステ�
 slack-triage/          Slackトリアージ: スレッドをコピーして ⌃⌥S でタスクを提案する(docs/slack-triage.md)
 .kiro/steering/        このリポジトリを Kiro で開いたときの約束(「セットアップして」でインストーラを動かす)
 durable/               実験: B の実行役(Pi Durable、Node)。[agents] durable で動くエージェントの 1 つ(durable/README.md)
-rex/                   実験: ボードを Rex の block で出す Lua のプラグイン(task コマンドを呼ぶだけの画面)。task には組み込まない(rex/README.md)
 rust/                  実験: task-rs(Rust の読むだけの一覧と TUI)。task には組み込まない。配布は task-rs-v* の pre-release(rust/README.md)
 assets/brand/          伝え方の見た目: 色と字の CSS の変数(tokens.css)とバナー(docs/brand.md)
 assets/media/          README と LP の画像と動く画像。tests/media.py が撮る(docs/media.md)
@@ -131,7 +130,6 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
 | `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
 | `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `readiness`、読む画面(Enter、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh と一時的な HOME で動かす。cargo がない、または Windows では skip |
-| `tests/test_rex.py` | `rex/` の block(実験)。テスト用に別に立てた本物の Rex サーバーの中で、本物の `bin/task` と偽物の gh を使い、一覧、詳しい表示、確認、承認、差し戻し、メモ、失敗の表示を確かめる。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md)) |
 | `durable` の `npm test` | B の実行役(実験)。pi-ai の faux provider で、ツールの途中の kill -9 からの再開、ロック、`restart_limit`、ログイン。Node.js 22.19 以上で、先に `npm ci --ignore-scripts`([durable/README.md](durable/README.md)) |
 | `kiro/board-extension` の `npm test` | Kiro IDE の拡張。Node.js 22.18 以上か 23.6 以上([docs/kiro-ide.md](docs/kiro-ide.md)) |
 
