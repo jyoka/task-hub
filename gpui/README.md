@@ -21,7 +21,6 @@ latest 50 of one card, with f) with how long ago each was; hold the mouse over t
 
 | Key | Does |
 |---|---|
-| ? | [The list of this screen's keys](#the-list-of-keys), over the window; ? or Esc closes it |
 | j k, ↑ ↓ | Move between cards (lines, in the reader) |
 | Enter | In review, Blocked or wait for merge card: the [decision view](#the-decision-view). Backlog card: the same view, to [approve it](#approving-a-backlog-card). Other cards (Ready, In progress, Done): the same view, to [write a note](#a-note-on-any-card) |
 | i | Read the selected card's Issue as a document (any status; markdown, in a reading column); j k and space scroll it |
@@ -36,18 +35,6 @@ latest 50 of one card, with f) with how long ago each was; hold the mouse over t
 
 The mouse works too: click a card. Under 1000 px wide, the details go under the list. The list is then as
 tall as its cards, up to 45% of the space the two share (more cards scroll), and the details get the rest.
-
-### The list of keys
-
-The bottom line shows only the screen's three or four most used keys and `? keys`. ? lists all the keys of the screen
-you are on (the board, an Issue, a log, or the decision view; there, only what applies to the card). ?, Esc or a click
-outside the list closes it. While it is open, no other key reaches the screen under it, so nothing is approved or sent
-by accident; j k, space, g and G scroll the list when the window is too low for it, and q still quits. In the comment
-box, ? is a letter.
-
-Both the list and the bottom line are made from one table, `rows()` in `src/keys.rs`. It says what each action does on
-each screen; the keys themselves come from `keymap()`. A new key needs a binding there and a row here (a test fails
-without the row).
 
 ## The decision view
 
@@ -81,7 +68,6 @@ What matters comes first; the rest is folded away:
 | r | Read the comments from GitHub again |
 | j k, space, PgUp, g, G | Scroll |
 | e, a, s, m | The comment box and the actions, [below](#actions-and-the-comment-box) |
-| ? | The list of these keys |
 | Esc | Back to the board |
 
 ### Approving a Backlog card
@@ -150,7 +136,7 @@ The comment box is many lines; long lines wrap at its width.
 | ← → ↑ ↓, Home, End | Move (by line for ↑ ↓ Home End); with shift, select |
 | ctrl-a, ctrl-c, ctrl-x, ctrl-v | Select all, copy, cut, paste (cmd on macOS) |
 
-While the box has focus, every plain key types into it: j, k, q, ?, space and the rest do not reach the board. The keys
+While the box has focus, every plain key types into it: j, k, q, space and the rest do not reach the board. The keys
 that quit or close the window (Ctrl-Q, Cmd-Q, Cmd-W) still work there. The box is written for an input method (fcitx5,
 ibus): the pre-edit text is underlined in place and the candidate window is placed at the caret.
 
@@ -169,7 +155,6 @@ command the installed release does not have yet (`task comment` and `task send-b
 | State in an Entity | `struct Board`, made by `cx.new(Board::new)` | Plain struct in the main loop |
 | Re-render on change | `cx.notify()`, then `render()` rebuilds the tree | Redraws every frame |
 | Actions + keymap + focus | `actions!`, `keymap()`, `key_context` + `track_focus` + `on_action` | `match key.code` in the loop |
-| One table for the key list and the bottom line | `src/keys.rs`: rows name actions, and their keys are looked up in `keymap()` | - |
 | Async off the UI thread | `Board::watch`: `cx.spawn` + `background_executor().spawn` | Polling in the loop |
 | Async on demand | `Board::open_decision`: the cached comments, then GitHub, each on the background executor; the view holds the `Task`, so Esc cancels it. `Board::read_diff` reads the PR's size the same way, beside them | `fetch_comments` on a thread |
 | A subprocess per action | `Board::start_action`: `actions::run` on the background executor, the result back on the UI thread; detached, so leaving the view does not stop it. Then `Board::decide_next` opens the next card (`data::next_to_decide`, plain Rust with tests) | - |

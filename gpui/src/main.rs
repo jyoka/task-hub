@@ -2,8 +2,7 @@
 //! writes only through the `task` CLI (the decision view's actions).
 //!
 //! The GPUI ideas in this file, in the order you meet them:
-//!   1. actions! + KeyBinding  - keys are bound to named actions, in a key context ("Board"), not matched in a loop.
-//!                               What they do on each screen is one table (src/keys.rs): the list ? shows
+//!   1. actions! + KeyBinding  - keys are bound to named actions, in a key context ("Board"), not matched in a loop
 //!   2. Board (an Entity)      - the one piece of state; GPUI owns it, we hold handles
 //!   3. cx.spawn + background  - a watcher reads the files on a thread pool and pushes the result to the UI thread
 //!   4. cx.notify()            - "my state changed": GPUI calls render() again on the next frame
@@ -22,14 +21,12 @@
 mod actions;
 mod comment_box;
 mod data;
-mod keys;
 mod markdown;
 mod one_line;
 mod report;
 
 use actions::Action;
 use comment_box::CommentBox;
-use keys::Screen;
 use data::{decides, opens_decision, Snapshot, NEEDS_USER, STATUSES};
 use one_line::one_line;
 use gpui::{
@@ -47,13 +44,12 @@ use std::time::Duration;
 
 actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit, CloseWindow,
     ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments, FilterOrFiles,
-    EditComment, LeaveBox, Approve, SendBack, Note, Confirm, ShowKeys]);
+    EditComment, LeaveBox, Approve, SendBack, Note, Confirm]);
 
 const CONTEXT: &str = "Board";
 /// The board's keys apply only while the comment box does not have focus: inside it, j or q is a letter.
 const BOARD_KEYS: &str = "Board && !CommentBox";
 
-/// Which key does what. What each screen says about its keys (the list `?` shows, the bottom line) is in src/keys.rs.
 fn keymap() -> Vec<KeyBinding> {
     let c = Some(BOARD_KEYS);
     let mut keys = vec![
@@ -87,7 +83,6 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("s", SendBack, c),
         KeyBinding::new("m", Note, c),
         KeyBinding::new("y", Confirm, c),
-        KeyBinding::new("?", ShowKeys, c), // the character, so it is where each keyboard layout has it
         // anywhere, the comment box included. secondary is cmd on macOS and ctrl elsewhere; ctrl-q stays on every system
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("secondary-q", Quit, None),
@@ -337,9 +332,6 @@ struct Board {
     /// The last card's green result, one line over the next card's decision view (or the board) for a few seconds
     /// after the view moved on. The number tells a newer one from the one a timer is about to clear.
     flash: Option<(u64, SharedString)>,
-    /// The list of the screen's keys is over the window (?). While it is, only its own keys work (render()).
-    keys_open: bool,
-    keys_scroll: ScrollHandle,
     reloads: u64,
     /// Held so it lives as long as the Board: dropping a gpui Task cancels it.
     _watcher: Task<()>,
@@ -360,8 +352,6 @@ impl Board {
             comment: cx.new(|cx| CommentBox::new(BOX_HINT, cx)),
             draft_for: String::new(),
             flash: None,
-            keys_open: false,
-            keys_scroll: ScrollHandle::new(),
             reloads: 1,
             _watcher: Self::watch(cx),
         }
@@ -448,11 +438,6 @@ impl Board {
     // ---------- action handlers: plain methods, wired up in render() with cx.listener ----------
 
     fn move_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.keys_open {
-            Self::scroll_by(&self.keys_scroll, delta); // a small window: the list is taller than it
-            cx.notify();
-            return;
-        }
         match &mut self.mode {
             Mode::Board => {
                 let n = self.snap.tasks.len();
@@ -739,19 +724,7 @@ impl Board {
         }
     }
 
-    /// ?: the list of this screen's keys, over the window; again (or Esc, or a click outside it) closes it.
-    fn show_keys(&mut self, _: &ShowKeys, _: &mut Window, cx: &mut Context<Self>) {
-        self.keys_open = !self.keys_open;
-        self.keys_scroll = ScrollHandle::new();
-        cx.notify();
-    }
-
     fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
-        if self.keys_open {
-            self.keys_open = false; // the screen under it stays, a question it asks included
-            cx.notify();
-            return;
-        }
         if let Some(d) = self.decision.as_mut().filter(|d| d.confirm.is_some() && matches!(self.mode, Mode::Decision)) {
             d.confirm = None; // Esc answers "no"
             cx.notify();
@@ -1050,58 +1023,8 @@ impl Board {
         })
     }
 
-    /// What is on screen, for its keys (src/keys.rs).
-    fn screen(&self) -> Screen {
-        match (&self.mode, &self.decision) {
-            (Mode::Doc { from_decision, .. }, _) => Screen::Issue { from_decision: *from_decision },
-            (Mode::Reader { .. }, _) => Screen::Log,
-            (Mode::Decision, Some(d)) => Screen::Decision(keys::Card {
-                backlog: d.task.status == "Backlog",
-                note_only: d.note_only(),
-                report: d.parsed().is_some(),
-                pr: !d.pr().is_empty(),
-            }),
-            _ => Screen::Board,
-        }
-    }
-
-    /// The bottom line: the screen's few most used keys and `? keys`.
-    fn footer(&self, hint: String) -> impl IntoElement {
-        div().px_4().py_1().text_xs().text_color(rgb(MUTED)).bg(rgb(PANEL)).border_t_1().border_color(rgb(LINE))
-            .overflow_hidden().child(one_line(hint))
-    }
-
-    /// The list of the screen's keys, over everything (?). It takes the mouse, so nothing under it is clicked or
-    /// scrolled; a click outside the list closes it.
-    fn key_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.keys_open {
-            return None;
-        }
-        const MARGIN: f32 = 16.;
-        const KEYS: f32 = 124.; // fits the longest, `q Ctrl-Q Cmd-Q`
-        let view = window.viewport_size();
-        let width = (view.width - px(2. * MARGIN)).min(px(560.));
-        // what a row says gets a definite width, as the checklist's items do: the panel less its padding and border
-        // (2 x 16 + 2 x 1), the keys and the gap (12)
-        let does = (width - px(34. + KEYS + 12.)).max(px(0.));
-        let bound = keymap();
-        let rows = keys::rows(self.screen()).into_iter().map(|row| {
-            div().flex().gap_3()
-                .child(div().w(px(KEYS)).flex_none().text_color(rgb(ACCENT)).child(row.keys(&bound).join(" ")))
-                .child(div().w(does).flex_none().child(row.does))
-        });
-        Some(div().id("keys-backdrop").absolute().inset_0().occlude().bg(rgba((PANEL << 8) | 0xcc))
-            .flex().items_center().justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.keys_open = false;
-                cx.notify();
-            }))
-            .child(div().id("keys").occlude().w(width).max_h((view.height - px(2. * MARGIN)).max(px(0.)))
-                .overflow_y_scroll().track_scroll(&self.keys_scroll)
-                .p_4().rounded_md().border_1().border_color(rgb(ACCENT)).bg(rgb(BG))
-                .child(div().pb_2().font_weight(gpui::FontWeight::SEMIBOLD).child("Keys on this screen"))
-                .children(rows.map(|row| row.pb_1())))
-            .into_any_element())
+    fn footer(&self, hint: &'static str) -> impl IntoElement {
+        div().px_4().py_1().text_xs().text_color(rgb(MUTED)).bg(rgb(PANEL)).border_t_1().border_color(rgb(LINE)).child(hint)
     }
 
     fn doc(&self, title: &SharedString, url: &str, doc: &Arc<Vec<markdown::Block>>) -> impl IntoElement {
@@ -1424,65 +1347,69 @@ impl Render for Board {
             .on_action(cx.listener(Self::page_up))
             .on_action(cx.listener(Self::top))
             .on_action(cx.listener(Self::bottom))
+            .on_action(cx.listener(Self::open_issue))
+            .on_action(cx.listener(Self::open_log))
+            .on_action(cx.listener(Self::open_browser))
             .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::reload))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::close_window))
-            .on_action(cx.listener(Self::show_keys))
-            // while the list of keys is open, the keys above scroll it, close it or quit; the rest do nothing, so
-            // no action starts on the screen hidden under it
-            .when(!self.keys_open, |d| d
-                .on_action(cx.listener(Self::open_issue))
-                .on_action(cx.listener(Self::open_log))
-                .on_action(cx.listener(Self::open_browser))
-                .on_action(cx.listener(Self::reload))
-                .on_action(cx.listener(Self::toggle_issue))
-                .on_action(cx.listener(Self::next_item))
-                .on_action(cx.listener(Self::prev_item))
-                .on_action(cx.listener(Self::toggle_tick))
-                .on_action(cx.listener(Self::fold_details))
-                .on_action(cx.listener(Self::fold_route))
-                .on_action(cx.listener(Self::fold_comments))
-                .on_action(cx.listener(Self::filter_or_files))
-                .on_action(cx.listener(Self::edit_comment))
-                .on_action(cx.listener(Self::leave_box))
-                .on_action(cx.listener(Self::approve))
-                .on_action(cx.listener(Self::send_back))
-                .on_action(cx.listener(Self::note))
-                .on_action(cx.listener(Self::confirm)))
+            .on_action(cx.listener(Self::toggle_issue))
+            .on_action(cx.listener(Self::next_item))
+            .on_action(cx.listener(Self::prev_item))
+            .on_action(cx.listener(Self::toggle_tick))
+            .on_action(cx.listener(Self::fold_details))
+            .on_action(cx.listener(Self::fold_route))
+            .on_action(cx.listener(Self::fold_comments))
+            .on_action(cx.listener(Self::filter_or_files))
+            .on_action(cx.listener(Self::edit_comment))
+            .on_action(cx.listener(Self::leave_box))
+            .on_action(cx.listener(Self::approve))
+            .on_action(cx.listener(Self::send_back))
+            .on_action(cx.listener(Self::note))
+            .on_action(cx.listener(Self::confirm))
             .size_full().flex().flex_col().bg(rgb(BG)).text_color(rgb(TEXT)).text_sm()
             // gpui's Linux UI font is IBM Plex Sans; without it, the fallback has no bold face and **bold** renders
             // regular. Noto Sans has Bold (and Noto Sans CJK covers Japanese). macOS keeps its system font.
             .when(cfg!(target_os = "linux"), |d| d.font_family("Noto Sans"));
 
-        let key_list = self.key_list(window, cx);
-
-        if let Mode::Doc { title, url, doc, .. } = &self.mode {
+        if let Mode::Doc { title, url, doc, from_decision } = &self.mode {
             return root
                 .child(self.doc(title, url, doc))
-                .child(self.footer(keys::footer(self.screen())))
-                .children(key_list);
+                .child(self.footer(if *from_decision {
+                    "the Goal · i or esc back to the decision · j/k scroll · space/pgup page · b PR · q quit"
+                } else {
+                    "j/k scroll · space/pgup page · g/G top/bottom · b browser · esc back · q quit"
+                }));
         }
 
         if matches!(self.mode, Mode::Decision) {
             let typing = self.comment.read(cx).focus_handle.is_focused(window);
+            let backlog = self.decision.as_ref().is_some_and(|d| d.task.status == "Backlog");
+            let note_only = self.decision.as_ref().is_some_and(|d| d.note_only());
             return root
                 .children(self.flash_bar())
                 .child(self.decision_view(window, cx))
-                .child(self.footer(if typing { keys::typing_footer() } else { keys::footer(self.screen()) }))
-                .children(key_list);
+                .child(self.footer(if typing {
+                    "comment box: keys type into it · enter new line · ctrl-v paste · esc leave the box (the text stays)"
+                } else if backlog {
+                    "a approve (Ready) · e write · m note · c comments · i Goal · b Issue · r re-read · esc back"
+                } else if note_only {
+                    "e write · m note · c comments · f files · i Goal · b PR or Issue · r re-read · esc back"
+                } else {
+                    "e write · a approve · s send back · m note · n/N item · x tick · d details · L route · c comments · f files · i Goal · b PR · r re-read · esc back"
+                }));
         }
 
         if let Mode::Reader { title, lines, top } = &self.mode {
             return root
                 .child(self.reader(title, lines, *top))
-                .child(self.footer(keys::footer(self.screen())))
-                .children(key_list);
+                .child(self.footer("j/k line · space/pgup page · g/G top/bottom · esc back · q quit"));
         }
 
         if let Some(err) = &self.snap.error {
             return root.child(self.header()).child(
-                div().flex_1().flex().items_center().justify_center().text_color(rgb(0xf38ba8)).child(err.clone()))
-                .children(key_list);
+                div().flex_1().flex().items_center().justify_center().text_color(rgb(0xf38ba8)).child(err.clone()));
         }
 
         // 7. responsive layout: under 1000px wide the details go under the list, as in task-rs's TUI
@@ -1500,8 +1427,7 @@ impl Render for Board {
                     .border_r_1().border_b_1().border_color(rgb(LINE)).child(list))
                 .child(div().flex_1().min_h_0().min_w_0().child(self.details(narrow))))
             .child(self.events(narrow, cx))
-            .child(self.footer(keys::footer(self.screen())))
-            .children(key_list)
+            .child(self.footer("j/k move · enter decide (Backlog, In review, Blocked, wait for merge) or note (the rest) · i issue · l log · f events of this card / all · b browser · r reload · q quit"))
     }
 }
 
@@ -1579,11 +1505,5 @@ mod tests {
     fn f_filters_the_events_but_is_a_letter_in_the_comment_box() {
         assert!(runs("f", &FilterOrFiles, &[CONTEXT]));
         assert!(!runs("f", &FilterOrFiles, &[CONTEXT, comment_box::CONTEXT]));
-    }
-
-    #[test]
-    fn question_mark_lists_the_keys_but_is_a_letter_in_the_comment_box() {
-        assert!(runs("?", &ShowKeys, &[CONTEXT]));
-        assert!(!runs("?", &ShowKeys, &[CONTEXT, comment_box::CONTEXT]));
     }
 }
