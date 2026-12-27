@@ -6,7 +6,6 @@ import { BADGES, earned, fresh } from './badges'
 import { base, failure, parseList, summary } from './parse'
 import {
   STATUS_COLORS, cells, clip, details, elapsedText, groups, isFolded, prLabel, repoTag, stage, toggleFold, verdictColor,
-  waitingText,
 } from './panel'
 import type { Figure, Scene } from './ship'
 import { ROWS, TILT_WORDS, cells as shipCells, deck, drop, scene } from './ship'
@@ -230,19 +229,16 @@ export const register: Register = on => {
             {waits !== '' && <Text dimColor>{waits}</Text>}
           </Text>
           {time && <Text color={time.color} dimColor={!time.color}>{`    ${time.text}`}</Text>}
-          {col === 'In review' && (
+          {col === 'In review' && (d.verdict || d.pr) && (
             <Box>
-              <Text dimColor>{`    ${waitingText(d)}`}</Text>
-              {(d.verdict || d.pr) && <Text dimColor>{' · '}</Text>}
+              <Text>{'    '}</Text>
               {d.verdict && <Text color={verdictColor(d.verdict)} bold>{d.verdict}</Text>}
               {d.verdict && d.pr && <Text dimColor>{' · '}</Text>}
               {d.pr && <Link href={d.pr} label={prLabel(d.pr)} />}
             </Box>
           )}
-          {col === 'Blocked' && (
-            <Text dimColor wrap="truncate-end">
-              {`    ${clip([waitingText(d), d.step ?? d.reason ?? ''].filter(s => s !== '').join(' · '), Math.max(8, inner - 4))}`}
-            </Text>
+          {col === 'Blocked' && d.reason && (
+            <Text dimColor wrap="truncate-end">{`    ${clip(d.reason, Math.max(8, inner - 4))}`}</Text>
           )}
         </Box>
       )
@@ -253,7 +249,7 @@ export const register: Register = on => {
         {!hidden && b.error === '' && shipView()}
         {b.error !== '' && <Text color="red">読めませんでした: {b.error}</Text>}
         {b.cards.length === 0 && b.error === '' && <Text dimColor>開いているカードはありません。</Text>}
-        {groups(b.cards, more).map(g => {
+        {groups(b.cards).map(g => {
           // The heading folds and unfolds its group; the choice is kept for the next session.
           const shut = isFolded(g.key, chosen)
           const fold = async () => {
@@ -277,10 +273,10 @@ export const register: Register = on => {
             )
           }
           const running = g.key === 'running'
-          // Backlog and Ready need no column label: the heading says it (wait for merge, beside Ready, does). A running card shows its stage instead.
+          // Backlog and Ready need no column label: the heading says it. A running card shows its stage instead.
           const pad = running
             ? Math.max(0, ...g.cards.map(c => stage(c.status) === '' ? 0 : cells(stage(c.status)) + 2))
-            : g.key === 'backlog' || g.cards.every(c => base(c.status) === 'Ready') ? 0
+            : g.key === 'backlog' || g.key === 'ready' ? 0
             : Math.max(...g.cards.map(c => cells(base(c.status))))
           const border = running ? 'cyan' : g.cards.some(c => c.status === 'Blocked') ? 'red'
             : g.key === 'needs-you' ? 'yellow' : 'gray'

@@ -15,6 +15,7 @@ import {
 } from './report.ts'
 import { esc, markdownOf, notice, page } from './page.ts'
 import { execTask } from './task.ts'
+import { byColumn } from '../../../claude/task-board/hooks/parse.ts'
 
 export type Exec = (args: string[], timeoutMs: number, stdin?: string) => Promise<Ran>
 
@@ -37,7 +38,7 @@ type Open = {
 const validId = (id: string): boolean => /^\d{1,9}$/.test(id)
 const output = (r: Ran): string => 'reason' in r ? r.reason : `${r.stdout}${r.stderr}`.trim()
 
-// Registers the command taskHub.task.decide. `cards` gives the board's cards as last read, in the view's order; `refresh` reads the board
+// Registers the command taskHub.task.decide. `cards` gives the board's cards as last read; `refresh` reads the board
 // again from GitHub (the refresh button's); `taskCli` runs `task` (src/task.ts execTask; a fake one in tests).
 export const registerDecide = (context: vscode.ExtensionContext, cards: () => Card[], refresh: () => Promise<void>,
   taskCli: Exec = execTask): void => {
@@ -181,7 +182,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
       void vscode.window.showWarningMessage(`タスクの番号ではありません: ${given}`)
       return undefined
     }
-    const waiting = cards().filter(c => decidable(c.status)) // in the view's order: the longest wait first
+    const waiting = byColumn(cards()).filter(c => decidable(c.status)) // in the board's order: Blocked first
     if (waiting.length === 0) {
       void vscode.window.showInformationMessage('判断を待っているカード(In review、wait for merge、Blocked)はありません')
       return undefined

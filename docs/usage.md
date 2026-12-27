@@ -270,9 +270,7 @@ Ready のカードを自動で始めるには、herdr のペインで `task watc
 `task` を引数なしで実行しても、その場で 1 回確認して始めます。
 `task watch` は、GitHub のエラー、動いている間に壊れた設定ファイル、始められないカードでは止まりません。
 `error:` の行を出し(始められないカードは理由を書いて Blocked にし)、次の回にまた確かめます。
-`task list` と `task` の先頭には、今日あなたが判断するカードが、待ち時間の長い順に出ます
-([operations.md](operations.md#今日判断するカードを見る))。
-最後に確認した時刻も `task list` と `task` に出ます。止まっていそうなときは、そこと Kiro のステータスバーで分かります
+最後に確認した時刻は `task list` と `task` に出ます。止まっていそうなときは、そこと Kiro のステータスバーで分かります
 ([operations.md](operations.md#task-watch-が動いているかを見る))。
 
 In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)、予算を超えた実行(`over budget`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の

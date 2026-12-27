@@ -1,28 +1,19 @@
 import type { Card, Detail, Details } from '../types'
 import { base, byColumn } from './parse'
 
-// The pane's groups, in board order. needs-you holds what waits for a decision, as bin/task decide_lines: a card in
-// `wait for merge` is decided already, so it waits with the Ready ones.
+// The pane's groups, in board order.
 export type Group = { key: string; label: string; cards: Card[] }
 const GROUPS: { key: string; label: string; columns: string[] }[] = [
-  { key: 'needs-you', label: '要対応', columns: ['Blocked', 'In review'] },
+  { key: 'needs-you', label: '要対応', columns: ['Blocked', 'In review', 'wait for merge'] },
   { key: 'running', label: '実行中', columns: ['In progress'] },
-  { key: 'ready', label: '待ち', columns: ['wait for merge', 'Ready'] },
+  { key: 'ready', label: '待ち', columns: ['Ready'] },
   { key: 'backlog', label: 'Backlog', columns: ['Backlog'] },
 ]
-// The longest wait first; a card whose wait is not known comes last (as bin/task decide_lines).
-const byWait = (cards: Card[], more: Details): Card[] => {
-  const since = (c: Card): number => more[c.id]?.since ?? Number.MAX_SAFE_INTEGER
-  return [...cards].sort((x, y) => since(x) - since(y))
-}
-export const groups = (cards: Card[], more: Details = {}): Group[] => {
+export const groups = (cards: Card[]): Group[] => {
   const sorted = byColumn(cards)
   const known = GROUPS.flatMap(g => g.columns)
   return [
-    ...GROUPS.map(g => {
-      const mine = sorted.filter(c => g.columns.includes(base(c.status)))
-      return { key: g.key, label: g.label, cards: g.key === 'needs-you' ? byWait(mine, more) : mine }
-    }),
+    ...GROUPS.map(g => ({ key: g.key, label: g.label, cards: sorted.filter(c => g.columns.includes(base(c.status))) })),
     { key: 'other', label: 'その他', cards: sorted.filter(c => !known.includes(base(c.status))) },
   ].filter(g => g.cards.length > 0)
 }
@@ -81,10 +72,8 @@ export const jsonLines = (text: string): Record<string, unknown>[] =>
 const str = (v: unknown): string => typeof v === 'string' ? v : ''
 
 // What events.jsonl says about each card: when its last run started (its last `In progress`), the automated review's
-// verdict and the PR of its last `In review`, the reason of its last `Blocked`, and its newest Status event (`column`,
-// at `since`), which starts the wait of a card that is in that column now.
-export type Seen = { started?: number; verdict?: string; pr?: string; reason?: string; column?: string; since?: number }
-const STATUSES = ['Backlog', 'Ready', 'In progress', 'In review', 'wait for merge', 'Blocked', 'Done']
+// verdict and the PR of its last `In review`, and the reason of its last `Blocked`.
+export type Seen = { started?: number; verdict?: string; pr?: string; reason?: string }
 export const readEvents = (text: string): Record<string, Seen> => {
   const seen: Record<string, Seen> = {}
   for (const e of jsonLines(text)) {
@@ -92,12 +81,8 @@ export const readEvents = (text: string): Record<string, Seen> => {
     if (id === '') continue
     const s = seen[id] ??= {}
     const digest = (e.digest !== null && typeof e.digest === 'object' ? e.digest : {}) as Record<string, unknown>
-    const t = Date.parse(str(e.time))
-    if (STATUSES.includes(str(e.event))) {
-      s.column = str(e.event)
-      s.since = Number.isNaN(t) ? undefined : t
-    }
     if (e.event === 'In progress') {
+      const t = Date.parse(str(e.time))
       if (!Number.isNaN(t)) s.started = t
     } else if (e.event === 'In review') {
       s.verdict = str(digest.verdict)
@@ -154,26 +139,6 @@ export const minutes = (seconds: number): string => {
   return m < 60 ? `${m}分` : `${Math.floor(m / 60)}時間${m % 60 ? `${m % 60}分` : ''}`
 }
 
-// bin/task next_step(), in Japanese: what to do about a Blocked whose next step is known, or ''. next-step.cases.ts
-// holds both to one table.
-const LOGGED_OUT = /agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?(?:not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated)/i
-const NO_BALANCE = /^not enough balance on ([^ ]+) /
-export const nextStep = (reason: string): string => {
-  const out = reason.match(LOGGED_OUT)?.[1]
-  if (out) return `${out} がログインしていません。ログインしてから、もう一度始めてください`
-  const short = reason.match(NO_BALANCE)?.[1]
-  return short ? `${short} の残高が足りません。足してから、もう一度始めてください` : ''
-}
-
-// How long a card has waited for the person's decision: "待ち時間 26時間"; days from 48 hours on, as bin/task waited().
-export const waitingText = (d: Detail): string => {
-  if (d.waiting === undefined) return '待ち時間 不明'
-  const [m, h] = [Math.floor(d.waiting / 60), Math.floor(d.waiting / 3600)]
-  return `待ち時間 ${m < 1 ? '1分未満' : h < 1 ? `${m}分` : h < 48 ? `${h}時間` : `${Math.floor(h / 24)}日`}`
-}
-// The cards that wait for a decision: the needs-you group's.
-export const waitsForYou = (status: string): boolean => GROUPS[0]!.columns.includes(base(status))
-
 // Everything the pane shows below the cards, from the two files; a missing or unreadable file shows nothing more.
 export const details = (cards: Card[], events: string, metrics: string, ini: string, now: number): Details => {
   const seen = readEvents(events)
@@ -190,21 +155,11 @@ export const details = (cards: Card[], events: string, metrics: string, ini: str
       d.usual = usual
       d.limit = limit
     }
-    // the newest event here is another column: it ran on another machine, or was dragged; what is known here is old
-    const current = s.column === col
-    if (waitsForYou(c.status) && current && s.since !== undefined) {
-      d.since = s.since
-      d.waiting = Math.max(0, Math.floor((now - s.since) / 1000))
-    }
     if (col === 'In review') {
-      if (current && s.verdict) d.verdict = s.verdict
+      if (s.verdict) d.verdict = s.verdict
       if (s.pr) d.pr = s.pr
     }
-    if (col === 'Blocked' && current && s.reason) {
-      d.reason = s.reason.split('\n').map(l => l.trim()).filter(l => l !== '').join(' ')
-      const step = nextStep(d.reason)
-      if (step !== '') d.step = step
-    }
+    if (col === 'Blocked' && s.reason) d.reason = s.reason.split('\n').map(l => l.trim()).filter(l => l !== '').join(' ')
     if (Object.keys(d).length > 0) out[c.id] = d
   }
   return out

@@ -86,7 +86,6 @@ classDiagram
         sendable_back: In review、wait for merge、Blocked
         watched_for_merge
         needs_user
-        to_decide: In review、Blocked
         transitions: task-hub が動かす (from, to)
         expected(before, after)
         missing_required_options(options)
@@ -229,9 +228,9 @@ flowchart LR
 
 | コマンド | 主な関数 | GitHub | 手元に書くもの |
 |---|---|---|---|
-| `task` | `sync(started_here=True)`、`cmd_home`、`decide_lines` | ボードを読む、開始、片付け | runs、events、asked |
+| `task` | `sync(started_here=True)`、`cmd_home` | ボードを読む、開始、片付け | runs、events、asked |
 | `task watch` | `archive_overflow`、ループで `sync`、`check_triggers`、`daily_digest`、`watch_mark` | 同上 + 開始時のアーカイブの確認 + トリガー(4.7 節) | 同上 + triggers、digest、watch.json |
-| `task list [--max-age]` | `shared_items`、`tasks`、`listed`(`readiness_gate(read=False)`)、`decide_lines`、`list_lines`、`watch_lines` | キャッシュが古いときだけ読む | board-cache |
+| `task list [--max-age]` | `shared_items`、`tasks`、`listed`(`readiness_gate(read=False)`)、`list_lines`、`watch_lines` | キャッシュが古いときだけ読む | board-cache |
 | `task check <id> [--no-write] [--ref]` | `get`、`issue`、`ensure_clone`、`readiness_check`(`goldfish`、`at_once`)、`ReadinessResult`、`comment`、`set_readiness`、`note_readiness`(4.10) | 読む、Issue にコメント、Readiness 欄(なければ `project field-create`)。`--no-write` は読むだけ | worktrees(`<id>-check-<役>`。終われば消す)、logs(`<id>-check.log`)、checks、readiness、events |
 | `task review <id> --no-write --ref <commit> [--base] [--mode] [--report-file] [--goal-file] [--instructions-file] [--sent-file] [--setup]` | `get`、`issue`、`ensure_clone`、`trial_setup`(`--setup`。`copy_env_files`、`setup_command`)、`review_by`(`build_review_prompt`、`review_result`、goldfish なら `combine_reviews`)、`snapshot`、`restore` | 読むだけ | worktrees(`<id>-review-trial`。終われば消す)、logs(`<id>-review-trial.log`)、review-trials |
 | `task start <id>` | `get`、`set_status(Ready)`、`sync` | 読む、Status | runs、events |
@@ -528,16 +527,6 @@ sequenceDiagram
     end
     P->>P: 手元の情報(stage、waits_for、running)を毎回計算
 ```
-
-先頭の `decide today:` は `decide_lines` が作ります(`task` も同じ)。`events.jsonl` を読むだけで、GitHub は呼びません。
-
-- 出すのは `StatusLifecycle.to_decide`(In review、Blocked)のカードです。`needs_user` と `needs_you:` は変えていません
-- 待ち時間は、カードのいちばん新しい Status の出来事(`newest_status_events`)が今の列と同じときだけ、その `time` から数えます。
-  違えば不明とし、古い判定や理由も出さず、最後に並べます
-- `next_step` は、`check_ready` のログイン切れと `check_balance` の残高不足の理由を、次の 1 手に変えます。mod と Kiro の拡張の
-  `nextStep`(`panel.ts`、日本語)とは `next-step.cases.ts` の同じ表で確かめます
-- 足した行は空白 1 つで始めます。空白 2 つで始まる行は、mod の `parseList` がカードとして読むためです
-- mod と Kiro の拡張は、この行を読まず、同じ `events.jsonl` から `details` と `groups` で同じ順に並べます
 
 ### 4.5 チームに出す(`task share`)
 
@@ -1005,7 +994,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 
 | すること | 動かすもの | 決まり |
 |---|---|---|
-| 開く | `task show <id> --json` | 判断できるカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す |
+| 開く | `task show <id> --json` | 要対応のカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す |
 | レポートを分ける | `parseReport`(節は `report_parts` と同じ分け方。決まりどおりのレポートなら、task-gpui の `report.rs` の `parse` とも同じ) | `## Blocked`、`## Report` の `### Summary`、`### How to check it yourself`、`### Details`(知らない `###` と、Report の中の決まりにない `##` も Details へ。2 つ目の Summary なども Details に残す)、`## Please review` の一番上の項目と `Learning route:`、`## Automated review` の機械が読む 1 行(なければ `Verdict:` の行)、最後の `PR:` の行。コードの囲みの中の見出しは見出しにしない |
 | チェック | globalState の `taskHub.ticks` | `{"<id>": {reported, ticked: [項目の文]}}`。`reported` が今のレポートの `createdAt` と同じものだけを付ける。付けると、そのカードの古いものを置き換える |
 | 操作 | `argsOf`: `merge <id>`、`send-back <id> -`、`comment <id> -`、`start <id>`(もう一度。ボードの行の始める)、`done <id>`(完了にする。ボードの行の取り消す) | `applies`: 承認は PR のある In review と Blocked、差し戻しは In review、wait for merge、Blocked、メモはどれでも、もう一度は Blocked、完了にするは PR のない In review、始めるは Backlog、取り消すは Backlog と Blocked。メモ以外はモーダルで確かめる。`startNote` が `task start` の出力から、始まったか(`status: In progress`)、Ready のまま待っているかを言う。同じカードは確かめている間も動いている間も 1 つだけ。文は標準入力で、差し戻しとメモは空なら動かさない。1 つのタブで同時に 1 つ |
@@ -1366,10 +1355,6 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     ときは出ない。`task watch` を動かしていない人と、読めない `watch.json` では、`task list` の出力は足す前と同じ
     (`test_list_tells_a_watch_stuck_in_a_check_after_five_minutes`、`test_a_long_check_that_goes_on_is_not_a_stopped_watch`、
     `test_a_watch_github_fails_goes_round_and_list_says_so_with_the_error`、`test_list_is_unchanged_by_a_watch_mark_it_cannot_read`)
-37. `task list` と `task` の先頭には、In review と Blocked のカードだけが待ち時間の長い順に出る。1 枚は 80 桁で 2 行までで、
-    行は空白 2 つで始まらない(`test_list_begins_with_what_waits_for_a_decision_the_longest_wait_first`、
-    `test_a_decision_fits_two_lines_of_80_columns_and_never_reads_as_a_card`、`test_next_step_matches_the_task_board_table`、
-    `test_home_and_the_watched_list_begin_with_the_decisions_too_and_a_bad_event_line_costs_only_its_wait`)
 
 ## 10. テストの仕組み
 

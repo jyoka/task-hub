@@ -15,10 +15,9 @@ const ids = (g: Node | undefined) => (g?.children ?? []).map(c => c.label.match(
 
 test('列ごとのグループ: 要対応 → 実行中 → 待ち → Backlog → その他、件数つき、Backlog とその他だけ畳む', () => {
   const groups = full()
-  assert.deepEqual(groups.map(g => g.label), ['要対応 2', '実行中 2', '待ち 2', 'Backlog 1', 'その他 1'])
+  assert.deepEqual(groups.map(g => g.label), ['要対応 3', '実行中 2', '待ち 1', 'Backlog 1', 'その他 1'])
   assert.deepEqual(groups.map(g => g.open), [true, true, true, false, false])
-  assert.deepEqual(groups.map(ids), [['75', '110'], ['109', '128'], ['90', '111'], // the longest wait first
-    ['64'], ['200']])
+  assert.deepEqual(groups.map(ids), [['110', '75', '90'], ['109', '128'], ['111'], ['64'], ['200']])
   assert.ok(groups.every(g => g.icon === ''))
 })
 
@@ -40,11 +39,10 @@ test('状態ごとの色: Blocked は赤、In review は黄、wait for merge は
   assert.deepEqual(look('200'), ['question', undefined])
 })
 
-test('description: repo タグ(owner なし)、実行中は段階と経過時間、要対応は列と待ち時間、待ち先', () => {
+test('description: repo タグ(owner なし)、実行中は段階と経過時間、要対応は列、待ち先', () => {
   const nodes = full()
-  assert.equal(card(nodes, '110')?.description, 'aica · Blocked · 待ち時間 17分 · 待ち: #109')
-  assert.equal(card(nodes, '75')?.description, 'task-hub · In review · 待ち時間 22分')
-  assert.equal(card(bare(), '75')?.description, 'task-hub · In review · 待ち時間 不明')
+  assert.equal(card(nodes, '110')?.description, 'aica · Blocked · 待ち: #109')
+  assert.equal(card(nodes, '75')?.description, 'task-hub · In review')
   assert.equal(card(nodes, '90')?.description, 'task-hub · wait for merge')
   assert.equal(card(nodes, '109')?.description, 'aica · 12分 / 普段9分')
   assert.equal(card(nodes, '128')?.description, 'task-hub · review · 5分 / 普段 不明')
@@ -91,12 +89,12 @@ test('tooltip は Markdown で、タイトルの全文と詳細', () => {
   const nodes = full()
   assert.equal(card(nodes, '75')?.markdown, [
     '**#75 Test kiro automation workflow**',
-    'In review · jyoka/task\\-hub · 待ち時間 22分',
+    'In review · jyoka/task\\-hub',
     '判定: needs changes',
     '[PR #36](https://github.com/jyoka/task-hub/pull/36)',
   ].join('\n\n'))
   assert.equal(card(nodes, '110')?.markdown,
-    '**#110 画面, 検索**\n\nBlocked · jyoka/aica · 待ち時間 17分 · 待ち: \\#109\n\n理由: 前提の PR \\#26 が まだマージされていない')
+    '**#110 画面, 検索**\n\nBlocked · jyoka/aica · 待ち: \\#109\n\n理由: 前提の PR \\#26 が まだマージされていない')
   assert.equal(card(nodes, '128')?.markdown,
     '**#128 Claude Code 用のボード表示 mod**\n\nIn progress › review · jyoka/task\\-hub · 5分 / 普段 不明')
   const star = 'counts: Ready=1\ntasks[1]{id,title,status,repo,agent,waits_for}:\n  "7","a *b* [c](d)",Ready,jyoka/aica,"",""\n'
@@ -106,21 +104,8 @@ test('tooltip は Markdown で、タイトルの全文と詳細', () => {
     /\[PR #36\]\(https:\/\/example\.com\/a%29b\/pull\/36\)$/)
 })
 
-test('次にすることが決まっている Blocked は、理由の代わりにその 1 手を出し、元の理由は tooltip に残す', () => {
-  const reason = 'could not start: agent "kiro" is not ready: `kiro-cli whoami` exited 1: Not logged in'
-  const events = JSON.stringify({ time: '2026-10-04T10:08:00Z', id: '110', event: 'Blocked', reason })
-  const kiro = card(tree(board, detailsOf(board, { events, metrics: '', ini: '' }, NOW)), '110')
-  assert.deepEqual(kiro?.children?.map(c => [c.label, c.tooltip]),
-    [['理由: kiro がログインしていません。ログインしてから、もう一度始めてください', reason]])
-})
-
-test('先頭の「decide today」の行は、カードの一覧と件数を変えない', () => {
-  const head = 'decide today: 1\n 1. #110 Blocked    watch: last check 14:32 (9 min ago); it may have stopped; waiting 4 min\n'
-  assert.deepEqual(toBoard(ok(head + LIST), '11:00'), board)
-})
-
 test('badge は要対応の件数、0 や読めないときは出さない', () => {
-  assert.deepEqual(badge(board), { value: 2, tooltip: '要対応 2 件' })
+  assert.deepEqual(badge(board), { value: 3, tooltip: '要対応 3 件' })
   const none = 'counts: Ready=1\ntasks[1]{id,title,status,repo,agent,waits_for}:\n  "7",a,Ready,jyoka/aica,"",""\n'
   assert.equal(badge(toBoard(ok(none), '11:00')), undefined)
   assert.equal(badge(toBoard({ exitCode: 1, stdout: '', stderr: 'x' }, '11:00')), undefined)
@@ -129,7 +114,7 @@ test('badge は要対応の件数、0 や読めないときは出さない', () 
 
 test('events と metrics がない、または壊れた行だけでも、一覧はこれまでどおり出る', () => {
   const plain = bare()
-  assert.deepEqual(plain.map(ids), [['110', '75'], ['109', '128'], ['90', '111'], ['64'], ['200']])
+  assert.deepEqual(plain.map(ids), [['110', '75', '90'], ['109', '128'], ['111'], ['64'], ['200']])
   assert.equal(card(plain, '109')?.description, 'aica')
   assert.equal(card(plain, '128')?.description, 'task-hub · review')
   assert.equal(card(plain, '75')?.children, undefined)

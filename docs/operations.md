@@ -67,28 +67,6 @@ task list --watch
 - パイプやファイルに流すと、ANSI の色や画面の消去を使わず、`== <時刻>` の行と `task list` と同じ行を毎回追記します
 - GitHub のエラーでは止まりません。`error:` の行を出して、次の回にまた読みます。止めるときは Ctrl-C です
 
-### 今日判断するカードを見る
-
-`task list` と `task` の先頭に、あなたの判断を待っているカードだけが、待ち時間の長い順に出ます。
-
-```
-decide today: 2
- 1. #12 In review  pass, waiting 26 h
- 2. #13 Blocked    kiro is not logged in: log in, then start it again; waiting 4 min
-also: Backlog 17 (start them when you like)
-```
-
-- **出るカード**: In review と Blocked だけです。Backlog は急がないので件数だけ、wait for merge は判断が済んでいるので出しません。
-  1 枚もなければ `decide today: 0, nothing waits for your decision` と出ます
-- **理由**: In review は自動レビューの判定、Blocked は止まった理由です。エージェントのログイン切れと、有料 API の残高不足は、
-  理由の代わりに次にすることを出します。長い理由は、80 桁の端末で 2 行に収まるように切ります。全文は `task show <番号> --digest` で読めます
-- **待ち時間**: 今の列に来たときから数えます。差し戻して、もう一度 In review になったら、数え直します
-- **`waiting time unknown`**: 別のマシンで動いた、GitHub の画面で動かしたなど、このマシンの `events.jsonl` に今の列に来た記録がない
-  カードです。いちばん後ろに出ます
-- **使用量の上限で止まった Blocked** も出ます。理由に `task-hub resumes it at ...` とあれば、待てば自分で再開します
-- 手元のファイルから作るので、LLM も GitHub の呼び出しも増えません
-- `needs_you:` の数は今までどおり Backlog も数えるので、`decide today:` の数とは違います
-
 ### `task watch` が動いているかを見る
 
 `task watch` を動かしていると、`task list` と `task` に、最後の確認の時刻が 1 行で出ます。

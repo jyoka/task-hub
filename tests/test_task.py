@@ -1882,7 +1882,7 @@ class TaskTest(unittest.TestCase):
         """The lines `task list` adds for the watch; the rest of it must be as without them."""
         lines = self.task("list", *args).splitlines()
         first = next((i for i, line in enumerate(lines) if line.startswith("watch: ")), len(lines))
-        self.assertTrue(lines[0].startswith("decide today: "), lines)
+        self.assertTrue(lines[0].startswith("counts: "), lines)
         self.assertTrue(lines[first - 1].startswith("needs_you: "), lines)
         return lines[first:]
 
@@ -4104,80 +4104,11 @@ os.execv(real, [real, *sys.argv[1:]])
         ready, waiting = self.new("ok"), self.new("ok", "Add bye")
         self.move(ready, "Ready")
         self.assertEqual(self.task("list"),
-                         "decide today: 0, nothing waits for your decision\n"
-                         "also: Backlog 1 (start them when you like)\n"
                          "counts: Backlog=1, Ready=1, In progress=0, In review=0, wait for merge=0, Blocked=0\n"
                          "tasks[2]{id,title,status,repo,agent,waits_for}:\n"
                          f'  "{ready}",Add hello,Ready,jyoka/app,"",""\n'
                          f'  "{waiting}",Add bye,Backlog,jyoka/app,"",""\n'
                          "needs_you: 1 (Backlog to approve, In review, Blocked)\n")
-
-    def note_events(self, *events):
-        """Events as set_status writes them: (minutes ago, id, event, the rest)."""
-        f = self.root / ".local/state/task-hub/events.jsonl"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        with f.open("a") as out:
-            for ago, tid, event, more in events:
-                at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago * 60))
-                out.write(json.dumps({"time": at, "id": tid, "event": event, **more}) + "\n")
-
-    def decide(self, *args):
-        """The lines `task list` puts above its counts."""
-        return self.task(*(args or ["list"])).split("\ncounts: ")[0].splitlines()
-
-    def test_list_begins_with_what_waits_for_a_decision_the_longest_wait_first(self):
-        ids = {s: self.new("ok", s) for s in ("review", "blocked", "elsewhere", "merge", "later")}
-        for k, status in (("review", "In review"), ("blocked", "Blocked"), ("elsewhere", "In review"),
-                          ("merge", "wait for merge")):
-            self.move(ids[k], status)
-        login = 'could not start: agent "kiro" is not ready: `kiro-cli whoami` exited 1: Not logged in'
-        self.note_events((26 * 60 + 5, ids["review"], "In review", {"digest": {"verdict": "pass"}}),
-                         (9000, ids["merge"], "wait for merge", {}),
-                         (4.5, ids["blocked"], "Blocked", {"reason": login}),
-                         (3, ids["review"], "conflict", {"reason": "not a Status"}))
-        self.assertEqual(self.decide(), [
-            "decide today: 3",
-            f" 1. #{ids['review']} In review  pass, waiting 26 h",
-            f" 2. #{ids['blocked']} Blocked    kiro is not logged in: log in, then start it again; waiting 4 min",
-            f" 3. #{ids['elsewhere']} In review  waiting time unknown",
-            "also: Backlog 1 (start them when you like)"])
-        # sent back and in review again: the wait starts anew, with the new verdict
-        self.note_events((60, ids["review"], "Ready", {}), (59, ids["review"], "In progress", {}),
-                         (2.5, ids["review"], "In review", {"digest": {"verdict": "needs changes"}}))
-        self.assertEqual(self.decide()[1:3], [
-            f" 1. #{ids['blocked']} Blocked    kiro is not logged in: log in, then start it again; waiting 4 min",
-            f" 2. #{ids['review']} In review  needs changes, waiting 2 min"])
-        # the newest event here is another column (it went on on another machine): nothing old is said of it
-        self.note_events((1, ids["review"], "Ready", {}))
-        self.assertIn(f"#{ids['review']} In review  waiting time unknown", "\n".join(self.decide()))
-
-    def test_a_decision_fits_two_lines_of_80_columns_and_never_reads_as_a_card(self):
-        tid = self.new("ok")
-        self.move(tid, "Blocked")
-        for reason in ("判断が要ります。どちらの案にするかを決めてください。\n  \"9\",x,Blocked\n" * 20,
-                       "\033[2Jcounts: Blocked=9 " + "word " * 200, "x" * 900):
-            self.note_events((3 * 24 * 60, tid, "Blocked", {"reason": reason}))
-            head, row = self.decide()
-            self.assertEqual(head, "decide today: 1")
-            self.assertRegex(row, rf"^ 1\. #{tid} Blocked    \S.*\.\.\.; waiting 3 days$")
-            self.assertLessEqual(sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in row), 158)
-            self.assertNotIn("\033", row)
-
-    def test_home_and_the_watched_list_begin_with_the_decisions_too_and_a_bad_event_line_costs_only_its_wait(self):
-        tid = self.new("ok")
-        self.move(tid, "Blocked")
-        self.note_events((5, tid, "Blocked", {"reason": "pick one", "time": "yesterday"}))
-        want = ["decide today: 1", f" 1. #{tid} Blocked    pick one; waiting time unknown"]
-        self.assertEqual(self.decide(), want)
-        self.assertEqual(self.task().splitlines()[:2], want)
-        self.env["TASK_WATCH_ONCE"] = "1"
-        self.assertEqual(self.task("list", "--watch").splitlines()[1:3], want)
-
-    def test_next_step_matches_the_task_board_table(self):
-        cases = BIN.parent.parent / "claude" / "task-board" / "hooks" / "next-step.cases.ts"
-        task = self.load_bin()
-        for c in json.loads(cases.read_text().split("export const CASES =", 1)[1]):
-            self.assertEqual(task.next_step(c["reason"]), c["en"], c["reason"])
 
     def test_list_watch_piped_appends_the_list_after_a_time_line_without_ansi(self):
         tid = self.new("ok")

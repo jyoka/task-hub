@@ -1,11 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { CASES as steps } from './next-step.cases'
 import { CASES as cases } from './slow-threshold.cases'
 import { parseList, summary } from './parse'
-import {
-  FOLDED, clip, defaultAgent, details, groups, isFolded, minutes, nextStep, repoTag, slowThreshold, toggleFold, waitingText,
-} from './panel'
+import { FOLDED, clip, defaultAgent, isFolded, minutes, repoTag, slowThreshold, toggleFold } from './panel'
 
 const PANE = {
   title: 'task-hub', isFocused: false, bodyColumns: 80, placement: 'dock' as const,
@@ -117,15 +114,13 @@ test('ペインは列ごとにまとめ、色・経過時間・判定・PR・理
     const running = boxes.find(x => x.key === 'running')
     expect([needs?.props.borderStyle, needs?.props.borderColor]).toEqual(['round', 'red'])
     expect([running?.props.borderStyle, running?.props.borderColor]).toEqual(['round', 'cyan'])
-    expect(await ui.find({ type: 'Text', text: /^要対応 2$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^待ち 1$/ })).toBeDefined() // wait for merge is decided already
-    expect(await ui.find({ type: 'Text', text: /^wait for merge +task-hub  #90 / })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^実行中 2$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Backlog 1$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^ {2}#64$/ })).toBeDefined()
     expect((await ui.findAll({ type: 'Button', text: /^[▾▸]$/ })).map(x => [x.key, x.text]))
-      .toEqual([['fold-needs-you', '▾'], ['fold-running', '▾'], ['fold-ready', '▾'], ['fold-backlog', '▸']])
-    expect(boxes.flatMap(x => x.key?.match(/^card-(\d+)$/)?.[1] ?? [])).toEqual(['75', '110', '109', '128', '90']) // the longest wait first
+      .toEqual([['fold-needs-you', '▾'], ['fold-running', '▾'], ['fold-backlog', '▸']])
+    expect(boxes.flatMap(x => x.key?.match(/^card-(\d+)$/)?.[1] ?? [])).toEqual(['110', '75', '90', '109', '128'])
     expect(await ui.find({ type: 'Text', text: /^Blocked +aica  #110 画面, 検索 \(待ち: #109\)$/ })).toBeDefined()
 
     // B: each column its color; a running card's stage is a small label
@@ -146,9 +141,8 @@ test('ペインは列ごとにまとめ、色・経過時間・判定・PR・理
     const link = await ui.find({ type: 'Link' })
     expect([link?.props.href, link?.props.label]).toEqual(['https://github.com/jyoka/task-hub/pull/36', 'PR #36'])
     const reason = await ui.find({ type: 'Text', text: /前提の PR #26/ })
-    expect(reason?.text).toMatch(/^ {4}待ち時間 17分 · 前提の PR #26 がまだマージされていない とても長い説明。.*…$/)
+    expect(reason?.text).toMatch(/^ {4}前提の PR #26 がまだマージされていない とても長い説明。.*…$/)
     expect(reason?.text.includes('old')).toBe(false)
-    expect(await ui.find({ type: 'Text', text: /^ {4}待ち時間 22分$/ })).toBeDefined()
 
     // E: the repo without its owner, in the repo's color
     const tag = await ui.find({ type: 'Text', text: /^ aica $/ })
@@ -188,8 +182,7 @@ test('events.jsonl と metrics.jsonl がない、または読めないときも�
     const ui = await $.ui.mount({ plugin: 'task-board', surface, component: 'Pane', requestId: 'task-board', props: PANE })
     await ui.press({ key: 'refresh' })
     const rows = await ui.findAll({ type: 'Text', text: / #\d+ / })
-    expect(rows.flatMap(r => r.text.match(/ #(\d+) /)?.[1] ?? [])).toEqual(['110', '75', '109', '128', '90'])
-    expect((await ui.findAll({ type: 'Text', text: /^ {4}待ち時間 不明$/ })).length).toBe(2)
+    expect(rows.flatMap(r => r.text.match(/ #(\d+) /)?.[1] ?? [])).toEqual(['110', '75', '90', '109', '128'])
     expect(await ui.findAll({ text: /分 \/ 普段/ })).toEqual([])
     expect(await ui.findAll({ type: 'Link' })).toEqual([])
     await ui.unmount()
@@ -206,7 +199,7 @@ test('壊れた行だけの events.jsonl でも、ペインは出る', async ($,
   })
   const ui = await $.ui.mount({ plugin: 'task-board', surface: 'terminal', component: 'Pane', requestId: 'task-board', props: PANE })
   await ui.press({ key: 'refresh' })
-  expect(await ui.find({ type: 'Text', text: /^要対応 2$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined()
   expect(await ui.findAll({ text: /分 \/ 普段/ })).toEqual([])
   await ui.unmount()
 })
@@ -251,7 +244,7 @@ test('見出しを押すとグループを開け閉めし、$.store に覚える
 
     // Backlog opens into cards: the repo tag, #id and title, with no "Backlog" label (the heading says it)
     await ui.press({ key: 'fold-backlog' })
-    expect(await cardIds(ui)).toEqual(['75', '110', '109', '128', '90', '64'])
+    expect(await cardIds(ui)).toEqual(['110', '75', '90', '109', '128', '64'])
     const row = await ui.find({ type: 'Text', text: / #64 / })
     expect(row?.text).toBe(' aica  #64 aica v1: Render 公開とデプロイ smoke(HITL)')
     expect((await ui.findAll({ type: 'Box' })).find(x => x.key === 'backlog')?.props.borderColor).toBe('gray')
@@ -259,15 +252,15 @@ test('見出しを押すとグループを開け閉めし、$.store に覚える
 
     // needs-you folds to its ids
     await ui.press({ key: 'fold-needs-you' })
-    expect(await cardIds(ui)).toEqual(['109', '128', '90', '64'])
-    expect(await ui.find({ type: 'Text', text: /^ {2}#75 #110$/ })).toBeDefined()
+    expect(await cardIds(ui)).toEqual(['109', '128', '64'])
+    expect(await ui.find({ type: 'Text', text: /^ {2}#110 #75 #90$/ })).toBeDefined()
     expect(writes.at(-1)).toEqual(['folded', ['other', 'needs-you']])
     await ui.unmount()
 
     // the next session reads the choice back from the store
     ui = await mount()
     await ui.press({ key: 'refresh' })
-    expect(await cardIds(ui)).toEqual(['109', '128', '90', '64'])
+    expect(await cardIds(ui)).toEqual(['109', '128', '64'])
     await ui.unmount()
   }
 })
@@ -335,45 +328,6 @@ test('毎分の読み取りは引数なし(共有のキャッシュ)、今すぐ
   ran.length = 0
   await ui.press({ key: 'refresh' })
   expect(ran).toEqual(['list --max-age 0', 'list'])
-  expect(await ui.find({ type: 'Text', text: /^要対応 2$/ })).toBeDefined() // the board, not the flag's error
+  expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined() // the board, not the flag's error
   await ui.unmount()
-})
-
-test('先頭の「decide today」の行は、カードの一覧と件数を変えない', () => {
-  const head = 'decide today: 2\n 1. #75  In review  pass, waiting 26 h\n 2. #110 Blocked    counts: Blocked=9; waiting 4 min\n'
-    + 'also: Backlog 1 (start them when you like)\n'
-  expect(parseList(head + LIST, '11:00')).toEqual(parseList(LIST, '11:00'))
-  expect(parseList(`decide today: 0, nothing waits for your decision\n${LIST}`, '11:00')).toEqual(parseList(LIST, '11:00'))
-})
-
-test('次にすることが決まっている Blocked の 1 手は、bin/task の next_step と同じ表', () => {
-  for (const c of steps) expect([c.reason, nextStep(c.reason)]).toEqual([c.reason, c.ja])
-})
-
-test('待ち時間は、今の列に来た最後の出来事から数える。長い順に並べ、分からないカードは最後', () => {
-  const cards = parseList(`counts: Blocked=1
-tasks[5]{id,title,status,repo,agent,waits_for}:
-  "1",a,Blocked,o/r,"",""
-  "2",b,In review,o/r,"",""
-  "3",c,In review,o/r,"",""
-  "4",d,"Blocked › usage limit, until 07:42 JST",o/r,"",""
-  "5",e,wait for merge,o/r,"",""
-`, '11:00').cards
-  const at = (id: string, event: string, time: string, more = {}) => JSON.stringify({ id, event, time, ...more })
-  const events = [
-    at('1', 'Blocked', '2026-10-04T10:08:00Z', { reason: 'x' }),
-    at('2', 'In review', '2026-10-02T10:00:00Z', { digest: { verdict: 'needs changes' } }),
-    at('2', 'Ready', '2026-10-04T08:00:00Z'), at('2', 'In progress', '2026-10-04T08:00:00Z'),
-    at('2', 'In review', '2026-10-04T09:12:00Z', { digest: { verdict: 'pass' } }), // sent back, and in review again
-    at('2', 'conflict', '2026-10-04T10:11:00Z'), // not a Status
-    at('3', 'In review', '2026-10-01T10:00:00Z', { digest: { verdict: 'pass' } }), at('3', 'Ready', '2026-10-04T08:00:00Z'), // ran elsewhere
-    at('4', 'Blocked', '2026-10-01T10:12:00Z'),
-    at('5', 'wait for merge', '2026-10-01T10:12:00Z'),
-  ].join('\n')
-  const more = details(cards, events, '', '', NOW)
-  const [needs, waiting] = groups(cards, more)
-  expect(needs!.cards.map(c => [c.id, waitingText(more[c.id] ?? {})]))
-    .toEqual([['4', '待ち時間 3日'], ['2', '待ち時間 1時間'], ['1', '待ち時間 4分'], ['3', '待ち時間 不明']])
-  expect([needs!.label, waiting!.label, waiting!.cards.map(c => c.id)]).toEqual(['要対応', '待ち', ['5']])
-  expect([more['2']?.verdict, more['3']?.verdict, more['5']]).toEqual(['pass', undefined, undefined])
 })

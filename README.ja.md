@@ -174,7 +174,7 @@ Goal の書き方、タスクの分け方、前後関係、調べもののタス
 | コマンド | すること |
 |---|---|
 | `task` | ボードと同期し、Ready のカードを始め、あなたの対応が必要なものを出す |
-| `task list [--watch] [--max-age 秒]` | 開いているカードの一覧(読むだけ)。先頭に[今日判断するカード](docs/operations.md#今日判断するカードを見る)が出る |
+| `task list [--watch] [--max-age 秒]` | 開いているカードの一覧(読むだけ) |
 | `task new --title ... --repo owner/name --goal ...` | タスクを登録する(`--base`、`--agent`、`--research`、`--blocked-by 12,14`) |
 | `task start [<番号>] [--agent 名前]` | Backlog を承認する、Blocked を再実行する |
 | `task comment <番号> ("文" \| --file パス \| -)` | タスクの Issue に自分のコメントとして残す。次の実行が読む。ほかは何も変えない |

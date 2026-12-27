@@ -93,7 +93,7 @@ end
 
 -- `task list`'s output as { cards, counts }, or nil when it is not one.
 local function parse_list(output)
-  local counts = ("\n" .. output):match("\ncounts: ([^\n]*)") -- a line of its own: a reason above it may say "counts: "
+  local counts = output:match("counts: ([^\n]*)")
   if not counts then return nil end
   local cards, names, left = {}, nil, 0
   for line in output:gmatch("[^\n]+") do

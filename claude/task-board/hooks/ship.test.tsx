@@ -142,7 +142,7 @@ test('船はパネルの上に、terminal では Raster、desktop では文字�
     expect(await ui.find({ type: 'Text', text: ' (少し傾いている)' })).toBeDefined()
     expect((await ui.findAll({ type: 'Text', text: /^ #\d+$/ })).map(t => t.text.trim()))
       .toEqual(['#109', '#128', '#130', '#75', '#76', '#90', '#110', '#70', '#71'])
-    expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^要対応 4$/ })).toBeDefined()
     const boxes = await ui.findAll({ type: 'Box' })
     expect(boxes.findIndex(x => x.key === 'ship-area')).toBeLessThan(boxes.findIndex(x => x.key === 'needs-you'))
 
@@ -171,7 +171,7 @@ test('船を隠すボタンで船が消え、$.store に覚えられる', async 
     await ui.press({ key: 'ship-toggle' })
     expect(await ui.find({ key: 'ship-area' })).toBeUndefined()
     expect(await ui.find({ type: 'Raster' })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined() // the list stays
+    expect(await ui.find({ type: 'Text', text: /^要対応 4$/ })).toBeDefined() // the list stays
     expect(writes.at(-1)).toEqual(['shipHidden', true])
     // the next refresh reads it back from the store: still hidden
     await ui.press({ key: 'refresh' })
@@ -345,7 +345,7 @@ test('実績の解除はその場でトーストを 1 回だけ出し、パネ�
   await ui.press({ key: 'refresh' })
   expect(seen).toHaveLength(2)
   expect(await ui.find({ type: 'Text', text: `実績 4/${BADGES.length} ` })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^要対応 4$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -383,6 +383,6 @@ test('$.store の実績が読めないときは判定しない: トーストも�
   expect(seen).toEqual([])
   expect(writes.filter(([k]) => k === 'badges')).toEqual([])
   // the list still shows
-  expect(await ui.find({ type: 'Text', text: /^要対応 3$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^要対応 4$/ })).toBeDefined()
   await ui.unmount()
 })

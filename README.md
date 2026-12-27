@@ -181,7 +181,7 @@ archives the oldest Done cards.
 | Command | What it does |
 |---|---|
 | `task` | Syncs with the board, starts Ready cards, and shows what needs you |
-| `task list [--watch] [--max-age seconds]` | Lists the open cards (read only), headed by [the ones to decide today](docs/operations.md#今日判断するカードを見る) |
+| `task list [--watch] [--max-age seconds]` | Lists the open cards (read only) |
 | `task new --title ... --repo owner/name --goal ...` | Registers a task (`--base`, `--agent`, `--research`, `--blocked-by 12,14`) |
 | `task start [<id>] [--agent name]` | Approves a Backlog card, or runs a Blocked card again |
 | `task comment <id> ("text" \| --file path \| -)` | Posts a comment on the task's Issue as you, for the record; the next run reads it. Changes nothing else |

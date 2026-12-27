@@ -502,7 +502,6 @@ class StatusLifecycle:
     sendable_back = {IN_REVIEW, WAIT_FOR_MERGE, BLOCKED}  # cmd_send_back: a result a human read and wants changed
     watched_for_merge = {IN_REVIEW, WAIT_FOR_MERGE}
     needs_user = {BACKLOG, IN_REVIEW, BLOCKED}
-    to_decide = {IN_REVIEW, BLOCKED}  # decide_lines: Backlog can wait, and wait for merge is decided already
     # (from, to) of every move task-hub itself makes; None = not on the board yet. A human's drag on GitHub and
     # GitHub's workflows are not in it: task-hub never makes them. docs/design.md draws it; keep the two in step.
     transitions = {
@@ -8177,8 +8176,7 @@ def cmd_home(_):
         lines, board_ = sync(started_here=True)
     counts = {s: sum(t["status"] == s for t in board_) for s in STATUSES if s != DONE}  # Done is not fetched
     active = board_
-    out(*decide_lines(board_),
-        f"bin: {home(BIN)}",
+    out(f"bin: {home(BIN)}",
         f"description: runs coding agents on the tasks of a GitHub Project, max {parallel()} at once",
         f"board: {board()['url']}",
         "counts: " + ", ".join(f"{s}={n}" for s, n in counts.items()), *lines)
@@ -8204,8 +8202,7 @@ def cmd_list(a):
         return list_watch(max_age)
     check = UpdateCheck()  # asks origin while GitHub is read
     with watch_lines_on_error():
-        board_ = listed(tasks(max_age=max_age))
-        lines = [*decide_lines(board_), *list_lines(board_)]
+        lines = list_lines(listed(tasks(max_age=max_age)))
     newest = check.newer()
     out(*lines, *watch_lines(), *([update_line(newest)] if newest else []))
 
@@ -8225,96 +8222,19 @@ def review_findings(board_):
     (2 blocking, 1 minor)`. A card that ran elsewhere shows the field alone."""
     if not any(t.get("review") for t in board_):
         return
-    newest = newest_status_events()
+    newest = {}
+    for e in all_events():
+        if e["event"] in StatusLifecycle.all:
+            newest[e.get("id")] = e
     for t in board_:
         d = (newest.get(t["id"]) or {}).get("digest") or {}
         if t.get("review") and d.get("findings") and d.get("verdict") == t["review"]:
             t["review"] += f" ({d['findings'].split(' (')[0]})"
 
 
-def newest_status_events():
-    """{task id: its newest Status event on this machine}."""
-    return {e.get("id"): e for e in all_events() if e["event"] in StatusLifecycle.all}
-
-
-DECIDE_CELLS = 150  # one card's row: at most two lines of an 80-column terminal, whatever its reason says
-# a [check] that says its agent is logged out (check_ready): its words after the exit code, not the command's own name
-LOGGED_OUT = re.compile(r'agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?'
-                        r'(?:not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated)', re.I)
-NO_BALANCE = re.compile(r"^not enough balance on ([^ ]+) ")  # check_balance
-
-
-def next_step(reason):
-    """What to do about a Blocked whose next step is known, or "". The mod and the Kiro extension say the same in
-    Japanese (claude/task-board/hooks/panel.ts nextStep); next-step.cases.ts holds both to one table."""
-    out_ = LOGGED_OUT.search(reason)
-    if out_:
-        return f"{out_[1]} is not logged in: log in, then start it again"
-    short_ = NO_BALANCE.search(reason)
-    return f"not enough balance on {short_[1]}: add credit, then start it again" if short_ else ""
-
-
-def cell_width(ch):
-    return 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-
-
-def clip_cells(text, limit):
-    """text as one line of at most limit terminal cells (a CJK character takes two), without control characters."""
-    s = " ".join("".join(c if c.isprintable() else " " for c in text).split())
-    if sum(map(cell_width, s)) <= limit:
-        return s
-    kept, used = "", 0
-    for ch in s:
-        used += cell_width(ch)
-        if used > limit - 3:
-            break
-        kept += ch
-    return kept.rstrip() + "..."
-
-
-def waited(seconds):
-    if seconds < 60:
-        return "less than a min"
-    if seconds < 3600:
-        return f"{int(seconds // 60)} min"
-    return f"{int(seconds // 3600)} h" if seconds < 48 * 3600 else f"{int(seconds // 86400)} days"
-
-
-def decide_lines(board_):
-    """The head of `task` and `task list`: the cards that wait for a decision (In review, Blocked), the longest wait
-    first, each with its verdict or reason. Read from this machine's events alone: no LLM, no GitHub. A card whose
-    newest event here is not the column it is in (it ran on another machine, or was dragged) has no known wait and
-    comes last. No line may begin with two spaces: the mod and the Kiro extension read such a line as a card."""
-    cards = [t for t in board_ if t["status"] in StatusLifecycle.to_decide]
-    backlog = sum(t["status"] == BACKLOG for t in board_)
-    also = [f"also: {BACKLOG} {backlog} (start them when you like)"] if backlog else []
-    if not cards:
-        return ["decide today: 0, nothing waits for your decision", *also]
-    newest, t_now, rows = newest_status_events(), time.time(), []
-    for t in cards:
-        e = newest.get(t["id"]) or {}
-        e = e if e.get("event") == t["status"] else {}
-        d = e.get("digest") if isinstance(e.get("digest"), dict) else {}
-        since = None
-        with contextlib.suppress(KeyError, ValueError, TypeError, AttributeError):  # a line edited by hand
-            since = datetime.datetime.fromisoformat(e["time"].replace("Z", "+00:00")).timestamp() if e else None
-        reason = str(e.get("reason") or d.get("reason") or "") if t["status"] == BLOCKED else ""
-        rows.append((since, t, next_step(reason) or reason if reason else str(d.get("verdict") or "")))
-    rows.sort(key=lambda r: (r[0] is None, r[0] or 0, r[1]["status"] != BLOCKED))
-    wide = max(len(t["id"]) for t in cards)
-    lines = [f"decide today: {len(cards)}"]
-    for n, (since, t, what) in enumerate(rows, 1):
-        head = f" {n}. #{t['id']:<{wide}} {t['status']:<{len(IN_REVIEW)}}  "
-        wait = "waiting time unknown" if since is None else f"waiting {waited(max(0, t_now - since))}"
-        what = clip_cells(what, DECIDE_CELLS - len(head) - len(wait) - 2)
-        lines.append(head + (f"{what}{';' if t['status'] == BLOCKED else ','} " if what else "") + wait)
-    return [*lines, *also]
-
-
 def list_lines(board_):
-    """`task list`'s lines below decide_lines; the row of board_[i] is line i + 2 here (list_watch marks it before it
-    puts the others above). A readiness column only with readiness on, in [runner] or a card's Goal, a review column
-    only when the Project has the Review field (a run's review makes it)."""
+    """`task list`'s lines; the row of board_[i] is line i + 2. A readiness column only with readiness on, in [runner]
+    or a card's Goal, a review column only when the Project has the Review field (a run's review makes it)."""
     counts = {s: sum(t["status"] == s for t in board_) for s in STATUSES if s != DONE}
     mode = readiness_mode()
     cols = ["id", "title", "status", "repo", "agent", "waits_for",
@@ -8346,7 +8266,6 @@ def list_watch(max_age):
                 for i, t in enumerate(board_, 2):
                     if terminal and last is not None and last.get(t["id"]) != shown_status(t):
                         lines[i] = f"{MARK}{lines[i]}{UNMARK}"
-                lines = [*decide_lines(board_), *lines]
                 last = {t["id"]: shown_status(t) for t in board_}
             except RuntimeError as e:  # a GitHub hiccup must not end the watch
                 lines = [f"error: {e}"]

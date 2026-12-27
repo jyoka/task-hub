@@ -459,21 +459,17 @@ Claude Code の mod(`claude/task-board/`)と同じ役割で、`task list` と `e
 (`claude/task-board/hooks/parse.ts`、`panel.ts`)と、船の場面と実績の判定(`ship.ts`、`badges.ts`)も共有しています。かんたんセットアップ(`kiro/install.sh`、
 `windows\install.ps1`)が、拡張のない Kiro に入れます。そのあとは `task update` が新しい版を入れ直します(下の「入れる」「更新」)。
 
-- アクティビティバーの「task-hub」に、カードを「要対応 N」(Blocked、In review)、「実行中 N」、
-  「待ち N」(wait for merge、Ready)、「Backlog N」の折りたためるグループに分けて出します。Backlog と知らない status の「その他」は
+- アクティビティバーの「task-hub」に、カードを「要対応 N」(Blocked、In review、wait for merge)、「実行中 N」、
+  「待ち N」(Ready)、「Backlog N」の折りたためるグループに分けて出します。Backlog と知らない status の「その他」は
   初めは畳んでいます。空のグループは出しません。
-- 要対応は、待ち時間の長い順です。`task list` の先頭の `decide today:` と同じカードが同じ順に並びます
-  ([operations.md](operations.md#今日判断するカードを見る))。wait for merge は判断が済んでいるので「待ち」に入れます。
 - アイコンの色は状態ごとです(Blocked は赤、In review は黄、wait for merge は緑、実行中は水色)。
-- 各行に `#番号`、タイトル、repo 名(owner なし)、待ち先が出ます。要対応のカードには列と待ち時間(「待ち時間 26時間」。
-  手元に記録がなければ「待ち時間 不明」)、実行中のカードには段階
+- 各行に `#番号`、タイトル、repo 名(owner なし)、待ち先が出ます。要対応のカードには列、実行中のカードには段階
   (`agent`、`review`、`retry`)と「12分 / 普段9分」が出ます。普段を超えたらアイコンが警告色、`bin/task` が遅いと
   判断する時間を超えたらエラー色になります。
-- カードの下に判断材料が 1 行出ます。In review は自動レビューの判定、Blocked は理由です。ログイン切れのように
-  次にすることが決まっていれば、その 1 手を出し、元の理由はマウスを乗せると出ます。PR があれば、
+- カードの下に判断材料が 1 行出ます。In review は自動レビューの判定、Blocked は理由です。PR があれば、
   押すとブラウザで開く行が足されます。カードにマウスを乗せると、タイトルの全文と詳細が出ます。
 - アクティビティバーのアイコンに要対応の件数が出ます(0 なら出ません)。
-- 経過時間・待ち時間・判定・理由・PR は `~/.local/state/task-hub/` の `events.jsonl` と `metrics.jsonl` から読みます。
+- 経過時間・判定・理由・PR は `~/.local/state/task-hub/` の `events.jsonl` と `metrics.jsonl` から読みます。
   ファイルがない、読めない、壊れた行があるときは、その分が出ないだけで一覧は出ます。
 - ステータスバーに、0 でない数だけ「task: 実行中1 レビュー待ち3 止まり1」のように出します。押すとボードが開きます。
   左端に置いているので、ウィンドウが狭いと後ろ(止まり)から切れて見えることがあります。
@@ -547,8 +543,8 @@ Claude Code の mod(`claude/task-board/`)と同じ役割で、`task list` と `e
 
 ### 要対応のカードを判断する(承認、差し戻し、メモ、もう一度、完了にする)
 
-要対応のカード(In review、Blocked)と wait for merge のカードの行には、Goal、変更、ログの前に「判断する」ボタンが出ます。
-右クリックのメニューと、コマンドパレットの「task-hub: 判断する」(同じカードから選ぶ)からも開けます。
+要対応のカード(In review、wait for merge、Blocked)の行には、Goal、変更、ログの前に「判断する」ボタンが出ます。
+右クリックのメニューと、コマンドパレットの「task-hub: 判断する」(要対応のカードから選ぶ)からも開けます。
 押すと、そのカードの判断の画面がエディタのタブ(`#12 判断`)で開きます。task-gpui の判断の画面と同じ並びです
 (設計は [designs/kiro-review-loop.md](architecture/designs/kiro-review-loop.md))。
 

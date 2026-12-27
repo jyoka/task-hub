@@ -307,22 +307,21 @@ test('ビューに並べ、ステータスバーに数を出し、更新ボタ�
     assert.deepEqual(fresh, [false]) // activate and the minute's look: the shared cache
     const groups = view()
     assert.deepEqual(groups.map((i: any) => [i.label, i.collapsibleState, i.iconPath]), [
-      ['要対応 2', 2, undefined], ['実行中 2', 2, undefined], ['待ち 2', 2, undefined], ['Backlog 1', 1, undefined],
+      ['要対応 3', 2, undefined], ['実行中 2', 2, undefined], ['待ち 1', 2, undefined], ['Backlog 1', 1, undefined],
       ['その他 1', 1, undefined]])
-    const needs = view('要対応 2')
-    assert.deepEqual(needs.map((i: any) => i.label), ['#110 画面, 検索', '#75 Test kiro automation workflow'])
-    assert.equal(view('待ち 2')[0].description, 'task-hub · wait for merge')
-    assert.equal(needs[0].description, 'aica · Blocked · 待ち時間 不明 · 待ち: #109')
+    const needs = view('要対応 3')
+    assert.deepEqual(needs.map((i: any) => i.label), ['#110 画面, 検索', '#75 Test kiro automation workflow', '#90 merge を待つカード'])
+    assert.equal(needs[0].description, 'aica · Blocked · 待ち: #109')
     assert.equal(needs[0].iconPath.id, 'error')
     assert.equal(needs[0].iconPath.color.id, 'charts.red')
     assert.equal(needs[0].collapsibleState, 0) // no events.jsonl: nothing under it
-    assert.equal(needs[0].tooltip.value, '**#110 画面, 検索**\n\nBlocked · jyoka/aica · 待ち時間 不明 · 待ち: \\#109')
+    assert.equal(needs[0].tooltip.value, '**#110 画面, 検索**\n\nBlocked · jyoka/aica · 待ち: \\#109')
     assert.equal(needs[0].id, 'card/110')
     const running = view('実行中 2')
     assert.deepEqual(running.map((i: any) => i.description), ['aica', 'task-hub · review'])
     assert.equal(running[1].iconPath.color.id, 'terminal.ansiCyan')
     assert.match(seen.trees[0].description, /^\d\d:\d\d 時点$/)
-    assert.deepEqual(seen.trees[0].badge, { value: 2, tooltip: '要対応 2 件' })
+    assert.deepEqual(seen.trees[0].badge, { value: 3, tooltip: '要対応 3 件' })
     const bar = seen.bars[0]
     assert.equal(bar.shown, true)
     assert.equal(bar.text, '$(checklist) task: 実行中2 レビュー待ち1 止まり1')
@@ -358,7 +357,7 @@ test('見張りが止まっているかもしれない間だけ、ステータ�
     await refresh()
     assert.match(seen.bars[0].text, /^\$\(warning\) 見張りが止まっているかもしれません \(最後の確認 22:49\) · task: 実行中2/)
     assert.equal(seen.bars[0].backgroundColor.id, 'statusBarItem.warningBackground')
-    assert.equal(view()[0].label, '要対応 2')
+    assert.equal(view()[0].label, '要対応 3')
     line = 'watch: last check 22:56 (less than a min ago)\n'
     await refresh()
     assert.equal(seen.bars[0].text, '$(checklist) task: 実行中2 レビュー待ち1 止まり1')
@@ -399,10 +398,10 @@ test('events と metrics から経過時間・判定・理由・PR を出し、P
     const running = view('実行中 2')
     assert.deepEqual(running.map((i: any) => i.description), ['aica · 12分 / 普段9分', 'task-hub · review · 5分 / 普段 不明'])
     assert.equal(running[0].iconPath.color.id, 'list.warningForeground')
-    const needs = view('要対応 2')
-    assert.deepEqual(needs.map((i: any) => i.collapsibleState), [2, 2])
-    assert.deepEqual(view('要対応 2', '#110 画面, 検索').map((i: any) => i.label), ['理由: 前提の PR #26 が まだマージされていない'])
-    const review = view('要対応 2', '#75 Test kiro automation workflow')
+    const needs = view('要対応 3')
+    assert.deepEqual(needs.map((i: any) => i.collapsibleState), [2, 2, 0])
+    assert.deepEqual(view('要対応 3', '#110 画面, 検索').map((i: any) => i.label), ['理由: 前提の PR #26 が まだマージされていない'])
+    const review = view('要対応 3', '#75 Test kiro automation workflow')
     assert.deepEqual(review.map((i: any) => [i.label, i.iconPath.id, i.iconPath.color?.id, i.command]), [
       ['判定: needs changes', 'request-changes', 'charts.yellow', undefined],
       ['PR #36', 'git-pull-request', undefined,
@@ -421,7 +420,7 @@ test('ファイルを読むところが投げても、一覧は出す', async ()
     async () => { throw new Error('EACCES') })
   try {
     await refresh()
-    assert.deepEqual(view().map((i: any) => i.label), ['要対応 2', '実行中 2', '待ち 2', 'Backlog 1', 'その他 1'])
+    assert.deepEqual(view().map((i: any) => i.label), ['要対応 3', '実行中 2', '待ち 1', 'Backlog 1', 'その他 1'])
     assert.equal(seen.bars[0].text, '$(checklist) task: 実行中2 レビュー待ち1 止まり1')
   } finally {
     stop()
@@ -822,10 +821,9 @@ test('カードの行に Goal・変更・ログの操作が出て、PR の行は
   const b = start(async () => ({ exitCode: 0, stdout: LIST, stderr: '' }), FILES)
   try {
     await b.refresh()
-    const review = b.view('要対応 2')
+    const review = b.view('要対応 3')
     // the cards waiting on you also have Decide; the others only Goal, Changes and Log
-    assert.deepEqual(review.map((i: any) => i.contextValue), ['taskHub.card.decide', 'taskHub.card.decide.blocked'])
-    assert.deepEqual(b.view('待ち 2').map((i: any) => i.contextValue), ['taskHub.card.decide', 'taskHub.card'])
+    assert.deepEqual(review.map((i: any) => i.contextValue), ['taskHub.card.decide.blocked', 'taskHub.card.decide', 'taskHub.card.decide'])
     assert.deepEqual(b.view('Backlog 1').map((i: any) => i.contextValue), ['taskHub.card.backlog'])
     assert.deepEqual(b.view('実行中 2').map((i: any) => i.contextValue), ['taskHub.card', 'taskHub.card'])
     assert.deepEqual(items.filter((m: any) => m.command === 'taskHub.task.decide').map((m: any) => [m.when, m.group]), [
@@ -838,8 +836,8 @@ test('カードの行に Goal・変更・ログの操作が出て、PR の行は
       Array(2).fill('view == taskHub.board && viewItem =~ /^taskHub\\.card\\.(backlog|decide\\.blocked)$/'))
     assert.deepEqual(p.contributes.menus.commandPalette.filter((m: any) => m.when === 'false').map((m: any) => m.command),
       ['taskHub.task.start', 'taskHub.task.cancel'])
-    assert.equal(review[0].command, undefined) // the card's own row opens nothing by itself, as before
-    const children = b.view('要対応 2', '#75 Test kiro automation workflow')
+    assert.equal(review[1].command, undefined) // the card's own row opens nothing by itself, as before
+    const children = b.view('要対応 3', '#75 Test kiro automation workflow')
     assert.deepEqual(children.map((i: any) => i.contextValue), [undefined, undefined]) // verdict and PR rows: no actions
     assert.equal(children[1].command.command, 'taskHub.board.openPr')
     await b.seen.commands.get('taskHub.board.show')!()

@@ -12,7 +12,6 @@ import { join } from 'node:path'
 import type { Board, Details } from '../../../claude/task-board/types'
 import type { Files, Node, Outcome } from './board.ts'
 import { badge, detailsOf, statusBar, toBoard, tree } from './board.ts'
-import { groups } from '../../../claude/task-board/hooks/panel.ts'
 import { FRAMES, shipHtml, shipState, unlock } from './picture.ts'
 import { registerTabs } from './tabs.ts'
 import { registerDecide } from './decide.ts'
@@ -228,7 +227,7 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     vscode.window.registerWebviewViewProvider(SHIP, ship),
     { dispose: () => { clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
-  registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(true), exec)
+  registerDecide(context, () => provider.board?.cards ?? [], () => refresh(true), exec)
   void refresh()
 }
 

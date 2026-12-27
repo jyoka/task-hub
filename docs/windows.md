@@ -232,7 +232,6 @@ task list
 次のように出れば、ボードとつながっています(カードの数は人によって違います)。インストーラも同じことを確かめています。
 
 ```
-decide today: 0, nothing waits for your decision
 counts: Backlog=0, Ready=0, In progress=0, In review=0, wait for merge=0, Blocked=0
 tasks: 0 open tasks
 needs_you: 0 (Backlog to approve, In review, Blocked)
