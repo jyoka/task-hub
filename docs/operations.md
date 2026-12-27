@@ -763,7 +763,6 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | リポジトリのクローン | `~/.local/share/task-hub/repos/<owner>/<name>` |
 | worktree | `~/.local/share/task-hub/worktrees/<番号>` |
 | プロンプト | `~/.local/share/task-hub/prompts/<番号>.md` |
-| GitHub に書ききれなかったレポートと、Issue に出ないまま置き換わったレポートの全文([task-format.md](task-format.md#task-hub-のレポートコメント))。自動では消さない | `~/.local/share/task-hub/reports/<番号>-<中身のハッシュ>.md` |
 
 ## カードが Blocked になった
 

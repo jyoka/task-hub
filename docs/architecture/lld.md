@@ -98,7 +98,6 @@ classDiagram
         auto_review
         pr_body(t)
         issue_comment(pr, resumed)
-        節は report_parts、without_strays で分ける
     }
     class ReviewResult {
         verdict: pass / needs changes / blocked
@@ -139,7 +138,6 @@ classDiagram
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、`limit_relaunch` が次の `task _run` に伝える再開のわけ(読んだら空にする)。4.3 の「利用の上限」 |
-| `undelivered`、`drafts` | 手元(`runs/<id>.json`。`set_aside_report` が書き、`launch` と `cmd_fix` が空に戻す) | `share/reports/` によけた、Issue に出ていないレポートのファイル名(空白で区切る)。`undelivered` は前の実行のもの、`drafts` はこの実行のエージェントが書き直す前のもの。Issue のコメントが置き場所を書く(`undelivered_line`。`drafts` は、コメントにレポートがないときだけ) |
 | `session`、`session_role` | 手元(`runs/<id>.json`。`task _run` が実装エージェントの起動の前に書き、`launch` が空に戻す) | その起動の `{session}`(UUID)と段階(`agent`、`retry`)。再開は同じ段階なら同じ値をコマンドに渡す。4.3 |
 | `link` | 手元(`runs/<id>.json`。`launch` が `issue()` のつなぎ先のコメントから)。`task done` は自分で読む `issue()` から | チームの Issue(`org/app#12`)。`finish` が PR の本文に `Closes` を足す。`set_status`、`comment`、`sync` のマージの処理が `to_team` でチームに写す。つないでいなければ空 |
 | `link_project` | `link` と同じコメントの `Project: owner/number` | 共有時に選んだ Project。実行の記録にも保存し、後の設定変更で共有先を変えない |
@@ -487,20 +485,6 @@ on と off のほかの値は、同期の前に `fail` します。時刻はテ�
 | レポートに `## Blocked` | Blocked(エージェント自身)→ replanner |
 | 変更なし、research ラベルなし | Blocked(`changed no files`) |
 | それ以外 | In review(変更があれば PR、research ならレポートだけ) |
-
-レポートの節の分け方:
-
-- `AgentReport` は、`without_strays` で決まりにない `## ` を下げてから、`report_parts` で Blocked、Report、Please review に分けます。
-  書いたコメントは、`digest`、`show_digest`、`build_prompt` が同じ `report_parts` で読み直します。コードの囲みは `fences` が見分けます
-- `section` は、レビュー、replanner、Goldfish の判定のファイルを読む関数のままです(次の `## ` の行で終わる)
-- `fit_report` は、Issue のコメント(`finish`、`report_comment`、`cmd_fix`)と PR の本文が `GITHUB_MAX`(65,536 文字)を超えるとき、
-  `COMMENT_MAX`(60,000 文字)に収めます。
-  長い節だけを切り、`keep_report` が全文を `share/reports/` に書いて、切った所とログにそのファイルを出します
-- Issue に出ていないレポートを worktree から消す前には、`set_aside_report` が全文を `share/reports/` に移し、ログに置き場所を書きます。
-  呼ぶのは、差し戻しの前(`review_loop`)、`review` と `finishing` のほかから始まる `task _run`、`cmd_fix` の最初、worktree を消す前
-  (`cleanup`、Base branch を変えたときの `ensure_worktree`)です。Issue のコメントには
-  `An earlier report is not on this Issue. The whole of it is in <ファイル> ...` の 1 行が入ります。差し戻しのあとに新しい
-  レポートが書かれたら、この行は入りません。`cleanup` はコメントを書かず、ログだけに出します
 
 ### 4.4 ボードの読み取り(`task list`)
 
@@ -901,8 +885,7 @@ sequenceDiagram
 | `share/prompts/<id>-retry.md` | `review_loop`(差し戻しの前)。`launch` が消す | 再開した `task _run`(`retry` から) | Markdown(差し戻しのプロンプト) |
 | `share/prompts/<id>-review.json` | `review_loop`(差し戻しの前)、`review_retry`(差し戻しのあと)。`launch` が消す | 再開した `task _run`(`review`、`retry` から)の `review_stop` | JSON。`sent`(差し戻した指摘の列)、`sizes`(差し戻しごとに変えた行数)、`tree`(今の差し戻しの前の worktree の tree。`[runner] re_review = delta` のレビューの差分の起点)、`fixes` と `minor`(差し戻した前のレビューの blocking と Known issues。delta のレビューに渡す。古いファイルにない欄は空で、`fixes` が空なら `sent` を渡す) |
 | `share/prompts/<id>-notes.md` | `hide_notes`(reviewer を起動する前に、worktree の `.task-notes.md` をバイトのまま移す)。`unhide_notes`(reviewer が終われば、すべての `task _run` の最初)が戻して消す | `unhide_notes` | エージェントの作業メモ(Markdown)。worktree の `.task-notes.md` は、レポートがある実行の終わりに消す |
-| `share/prompts/<id>-report.md` | `hide_report`(goldfish の視点、light と delta のレビュアーを起動する前に、worktree の `.task-report.md` を移す)。`unhide_report`(視点が終われば、`review`、`finishing` から再開した `task _run`)が worktree に戻して消す。ほかの段から始まる `task _run` と `cleanup` は `share/reports/` に移す(`set_aside_report`) | `unhide_report`、`sync`(死んだ実行のレポートを Issue に書くとき) | Markdown(実装エージェントのレポート) |
-| `share/reports/<id>-<hash>.md` | `keep_report`(`fit_report` がコメントを切ったとき。`cmd_fix` がコメントを書けなかったとき。`set_aside_report` が Issue に出ていないレポートをよけたとき) | 人(コメントとログがこのファイルを指す)。自動では消さない | Markdown(切る前のレポートのコメントか、エージェントが書いたままのレポート。名前は中身の SHA-256 の先頭 10 文字) |
+| `share/prompts/<id>-report.md` | `hide_report`(goldfish の視点、light と delta のレビュアーを起動する前に、worktree の `.task-report.md` を移す)。`unhide_report`(視点が終われば、`review`、`finishing` から再開した `task _run`)が worktree に戻して消す。`launch` と、ほかの段から始まる `task _run` も消す | `unhide_report`、`sync`(死んだ実行のレポートを Issue に書くとき) | Markdown(実装エージェントのレポート) |
 | `share/prompts/<id>-finish.json` | `task _run`(`finishing` の前)。`launch` が消す | 再開した `task _run`(`finishing` から) | `{code, review, blocked, verdict}`: エージェントの終了コード、自動レビューの節、レビューの Blocked の理由、Review 欄に入れる最後の判定(レビューがなければ空。古い記録にはない) |
 | `state/kiro-extension-seen` | `kiro_extension_run`(Kiro にボードの拡張があるのを見たとき、入れたとき) | `kiro_extension_run --install-missing` | 中身のない印。あれば、拡張のない Kiro に入れ直さない(手で入れて記録のない拡張を、人が外したとき)。アンインストール(Mac、Windows)が消す |
 | `state/install-manifest.json` | Mac: `kiro/install.sh`、`note_install_copy`(フックとワークフローの SHA-256 だけ)。Windows: `windows/install.ps1`、`note_install_copy` | アンインストール、診断、インストーラ自身 | JSON。`python`(`task` が使う Python)、`installed`(インストーラが置いたものだけ。すでにあった git、Python、gh は書かない。`uv-python` は uv にその版がなかったときだけ。`git-credential` はインストーラの gh を git のログインに使う設定をしたときの gh。アンインストールはその gh を指す `credential.<URL>.helper` だけを外す。Mac も同じ)、`sha256`。Windows の `installed` は `git`、`git-path`、`uv`、`uv-python`、`gh`、`git-credential`、`kiro-cli`、`kiro-cli-path`、`task-hub`、`task`(`task.cmd`)、`task-sh`(Git Bash 用)、`user-path`(`*-path` はユーザーの PATH に足した項目)、`config`(作ったときだけ)、`kiro-skill-task`、`kiro-skill-chief`(ジャンクション)、`kiro-steering`、`kiro-hook`、`kiro-workflow`(コピー。`sha256` に中身。フックとワークフローは `task _kiro-copy` が書く Windows の形)、`kiro-settings`(Workflows を有効にした settings.json。消さない)、`kiro-extension`(`<拡張の ID>@<タグ>`。かんたんセットアップが拡張のない Kiro に入れたときだけ。`windows/uninstall.ps1` は、記録があり、拡張がまだ Kiro にあるときだけ `--uninstall-extension` で外す。`windows/doctor.ps1` は拡張の有無と版を言うだけ)、`watch`(`scheduled-task:task-hub watch` か、スタートアップの `.lnk`)、`slack-triage`(`slack-triage.cmd`)、`slack-triage-autostart`(`scheduled-task:task-hub slack-triage` か `.lnk`) |
@@ -993,7 +976,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | すること | 動かすもの | 決まり |
 |---|---|---|
 | 開く | `task show <id> --json` | 要対応のカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す |
-| レポートを分ける | `parseReport`(節は `report_parts` と同じ分け方。決まりどおりのレポートなら、task-gpui の `report.rs` の `parse` とも同じ) | `## Blocked`、`## Report` の `### Summary`、`### How to check it yourself`、`### Details`(知らない `###` と、Report の中の決まりにない `##` も Details へ。2 つ目の Summary なども Details に残す)、`## Please review` の一番上の項目と `Learning route:`、`## Automated review` の機械が読む 1 行(なければ `Verdict:` の行)、最後の `PR:` の行。コードの囲みの中の見出しは見出しにしない |
+| レポートを分ける | `parseReport`(task-gpui の `report.rs` の `parse` と同じ分け方) | `## Blocked`、`## Report` の `### Summary`、`### How to check it yourself`、`### Details`(知らない `###` と `##` も Details へ)、`## Please review` の一番上の項目と `Learning route:`、`## Automated review` の機械が読む 1 行(なければ `Verdict:` の行)、最後の `PR:` の行。コードの囲みの中の見出しは見出しにしない |
 | チェック | globalState の `taskHub.ticks` | `{"<id>": {reported, ticked: [項目の文]}}`。`reported` が今のレポートの `createdAt` と同じものだけを付ける。付けると、そのカードの古いものを置き換える |
 | 操作 | `argsOf`: `merge <id>`、`send-back <id> -`、`comment <id> -`、`start <id>`(もう一度。ボードの行の始める)、`done <id>`(完了にする。ボードの行の取り消す) | `applies`: 承認は PR のある In review と Blocked、差し戻しは In review、wait for merge、Blocked、メモはどれでも、もう一度は Blocked、完了にするは PR のない In review、始めるは Backlog、取り消すは Backlog と Blocked。メモ以外はモーダルで確かめる。`startNote` が `task start` の出力から、始まったか(`status: In progress`)、Ready のまま待っているかを言う。同じカードは確かめている間も動いている間も 1 つだけ。文は標準入力で、差し戻しとメモは空なら動かさない。1 つのタブで同時に 1 つ |
 | 済んだあと | ボードの更新(`--max-age 0`)、`task show --json` | 成功: 結果を出し、文を消し、読み直す。失敗: `task` の出力を出し、文を残し、読み直さない。タブを閉じていたら通知 |
@@ -1192,8 +1175,6 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | GitHub の失敗(同期の中) | その回の `github_errors` に出し、次の回にまた試す。watch は止めない |
 | GitHub の呼び出しが `NET_SECONDS` 返事をしない | 子を止めて `NetTimeout`(`RuntimeError`)にする。同期の中なら上の行と同じ。開始の中ならカードを Blocked にしない。書き込みはすぐやり直さない(上の「時間制限」) |
 | GitHub の失敗(実行の終わり) | レポートを worktree に残し、次の同期が止まった実行として Blocked にする(段階が空なので再開しない) |
-| レポートが長すぎて GitHub が受け取らない | 送る前に `fit_report` が切り、全文を `share/reports/` に残す。カードの行き先は変わらない |
-| 競合の直しのレポートを Issue に書けない | `cmd_fix` が `share/reports/` に残し、ログに置き場所を出す |
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、もここ(エージェントは起動しない) |
 | 残高が足りない(`[balance]` が 0 以外、60 秒で終わらない) | エージェントを起動せずに Blocked(`blocked_by: balance`)。理由はコマンドの出力の最後の行。replanner は動かさない |
@@ -1317,12 +1298,6 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     読めない選択肢は選択肢のない Blocked と同じに扱い、実行を止めない。digest の `reason` は選択肢の有無にかかわらず 1 行目だけ
     (`test_send_back_choice_answers_with_one_comment_and_reruns_on_the_same_pr`、`test_send_back_choice_refuses_without_writing_anything`、
     `test_an_old_one_line_blocked_and_a_broken_one_keep_the_text_and_never_stop_the_run`)
-34. エージェントのレポートは、見出しの決まりを守っていなくても、長すぎても、本文が消えない。Issue に全部あるか、全文が
-    `share/reports/` にあり、置き場所がログに出る。長すぎて切ったときと、前の実行のレポートが Issue に出ていないときと、差し戻しの
-    あとにレポートが書かれなかったときは、Issue にも置き場所が出る。決まりどおりのレポートのコメントは、見出しも本文も書いたまま。書いたコメントを読み直すと同じ節に分かれる
-    (`test_a_report_with_headings_of_its_own_loses_nothing`、`test_a_report_too_long_for_a_comment_is_cut_and_kept_whole_here`、
-    `test_report_sections_and_fences`、`test_the_report_before_a_retry_that_crashes_is_kept_and_the_issue_says_where`、
-    `test_a_report_left_by_a_usage_limit_is_kept_when_the_card_is_started_by_hand_or_done`)
 
 ## 10. テストの仕組み
 

@@ -1,6 +1,6 @@
 // The decision view's data, without `vscode`: what `task show <id> --json` printed, task-hub's latest report split
-// into the parts the view shows (the format is docs/task-format.md's; task-gpui's gpui/src/report.rs splits a report
-// that keeps to it the same way), which actions a card's status allows, and the Please review ticks kept on this machine.
+// into the parts the view shows (the format is docs/task-format.md's; task-gpui's gpui/src/report.rs splits it the
+// same way), which actions a card's status allows, and the Please review ticks kept on this machine.
 import { base } from '../../../claude/task-board/hooks/parse.ts'
 
 export const REPORT_MARK = '<!-- task-hub report -->'
@@ -59,61 +59,23 @@ export const parseShow = (exitCode: number, stdout: string): Shown | { reason: s
   }
 }
 
-// A line that opens a fenced code block: after at most 3 spaces, or right after the mark of a list item.
-const FENCE_OPEN = /^( {0,3}|[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)+)(`{3,}(?=[^`]*$)|~{3,})/
-const indentOf = (line: string): number => line.length - line.trimStart().length
-
-// Whether each line is in a fenced code block, as task-hub's fences() tells it: one that never closes is not code (a
-// forgotten ``` must not hide the sections after it), and one opened in a list item ends with the item.
-const inFence = (lines: string[]): boolean[] => {
-  const code = lines.map(() => false)
-  let item = false // line i is in a list item
-  for (let i = 0; i < lines.length; i++) {
-    if (/^[ \t]*(?:[-*+]|\d+[.)])[ \t]/.test(lines[i]!)) item = true
-    else if (/^\S/.test(lines[i]!)) item = false
-    const m = lines[i]!.match(FENCE_OPEN)
-    if (!m) continue
-    const [lead, fence] = [m[1]!, m[2]!]
-    const inside = lead.trim() !== '' ? lead.length : item ? 1 : 0 // the least indent the item goes on with
-    for (let j = i + 1; j < lines.length; j++) {
-      const mark = lines[j]!.trim()
-      const itemEnds = inside > 0 && mark !== '' && indentOf(lines[j]!) < inside
-      if (!itemEnds && !(mark.length >= fence.length && [...mark].every(c => c === fence[0])
-        && indentOf(lines[j]!) < lead.length + 4)) continue
-      const last = itemEnds ? j - 1 : j
-      code.fill(true, i, last + 1)
-      i = last
-      break
-    }
-  }
-  return code
-}
-
-// The headings of a level in order, outside code fences: [name, body]. Text before the first one is under ''.
+// `## name` sections in order, outside code fences: [name, body]. Text before the first heading is under ''.
 const splitHeadings = (text: string, level: string): [string, string][] => {
   const out: [string, string[]][] = [['', []]]
-  const lines = text.split('\n')
-  const code = inFence(lines)
-  lines.forEach((line, n) => {
-    if (!code[n] && line.startsWith(level)) out.push([line.slice(level.length).trim(), []])
-    else out[out.length - 1]![1].push(line)
-  })
+  let fence = ''
+  for (const line of text.split('\n')) {
+    const trimmed = line.trimStart()
+    if (fence !== '') {
+      if (trimmed.startsWith(fence)) fence = ''
+    } else if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      fence = trimmed.slice(0, 3)
+    } else if (line.startsWith(level)) {
+      out.push([line.slice(level.length).trim(), []])
+      continue
+    }
+    out[out.length - 1]![1].push(line)
+  }
   return out.map(([n, b]) => [n, b.join('\n').trim()])
-}
-
-// The `##` sections of a report comment, as task-hub's report_parts() reads them: any other `##` heading, or a second
-// one of the same name, is text of the section it is in (shown one level lower). '' is what comes before the first.
-const SECTIONS = ['Blocked', 'Report', 'Please review', 'Automated review', 'Suggested instructions']
-const splitSections = (text: string): Map<string, string> => {
-  const out = new Map([['', '']])
-  let current = ''
-  splitHeadings(text, '## ').forEach(([name, part], n) => {
-    if (n > 0 && SECTIONS.includes(name) && !out.has(name)) {
-      current = name
-      out.set(name, part)
-    } else out.set(current, joined([out.get(current)!, n > 0 ? `### ${name}\n\n${part}`.trim() : part]))
-  })
-  return out
 }
 
 // `- `, `* `, `+ `, `1. `, `1) ` at the very start of the line: the marker's length, else 0.
@@ -191,23 +153,20 @@ export const parseReport = (comment: string): Report => {
   }
   const r: Report = { blocked: '', summary: '', howToCheck: '', details: '', review: [], learningRoute: '',
     automatedReview: '', pr }
-  const extra: string[] = [] // what no part of the view is for: shown in Details
-  for (const [name, part] of splitSections(text)) {
-    if (name === '') extra.push(part)
-    else if (name === 'Blocked') r.blocked = part
+  const extra: string[] = [] // `##` sections that are not task-hub's own: shown in Details
+  for (const [name, part] of splitHeadings(text, '## ')) {
+    if (name === '') continue
+    if (name === 'Blocked') r.blocked = part
     else if (name === 'Report') {
       const subs = splitHeadings(part, '### ')
       const named = subs.some(([n]) => n !== '')
       const details: string[] = []
-      const shown = new Set<string>() // a second Summary, How to check or Details never replaces the first
       for (const [sub, body] of subs) {
-        const first = !shown.has(sub)
-        shown.add(sub)
-        if (sub === '' && !named) r.summary = joined([r.summary, body]) // an old report without ### headings: all of it is the summary
+        if (sub === '' && !named) r.summary = body // an old report without ### headings: all of it is the summary
         else if (sub === '') details.push(body)
-        else if (sub === 'Summary' && first) r.summary = body
-        else if (sub === 'How to check it yourself' && first) r.howToCheck = body
-        else if (sub === 'Details' && first) details.unshift(body)
+        else if (sub === 'Summary') r.summary = body
+        else if (sub === 'How to check it yourself') r.howToCheck = body
+        else if (sub === 'Details') details.unshift(body)
         else details.push(`#### ${sub}\n\n${body}`) // a heading the format does not name: kept, under its own name
       }
       r.details = joined(details)

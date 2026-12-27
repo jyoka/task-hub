@@ -82,7 +82,7 @@ flowchart TB
     subgraph local["手元の状態"]
         cfg["設定<br/>~/.config/task-hub/config.ini"]
         state["状態<br/>~/.local/state/task-hub/<br/>runs、logs、events、metrics、キャッシュ"]
-        data["作業場所<br/>~/.local/share/task-hub/<br/>repos、worktrees、prompts、reports"]
+        data["作業場所<br/>~/.local/share/task-hub/<br/>repos、worktrees、prompts"]
     end
 
     subgraph ext["外のもの"]

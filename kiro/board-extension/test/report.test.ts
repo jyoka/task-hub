@@ -102,31 +102,6 @@ test('レポートを分ける: 日本語、入れ子、知らない見出しは
     '#### Notes\n\nn\n\n#### Extra\n\ne')
 })
 
-test('レポートを分ける: 決まりにない ## の見出しがあっても、本文が欠けない', () => {
-  // as an older task-hub, or its own stop, wrote it: the agent's headings at the level of the sections
-  const r = parseReport(['<!-- task-hub report -->', '## Report', '### Summary', '- s', '### Details',
-    '````markdown', '## Please review', '```', '## Blocked', '```', '````', '1. ```sh', '   run', '   ```', '- see: ```sh', '  ## Report', '  ```',
-    '## 1. What and why', 'memo one', '## Summary', 'memo two', '## Report', 'again',
-    '## Please review', '- a', '```', '## Report', 'in the fence', '```', '- b', '## Afterword', 'memo last',
-    '## Automated review', 'Verdict: pass', '## Suggested instructions', 'fix it', 'PR: https://x/pull/3'].join('\n'))
-  assert.equal(r.blocked, '')
-  assert.equal(r.summary, '- s')
-  for (const kept of ['## Please review\n```\n## Blocked\n```\n````', 'run', '#### 1. What and why\n\nmemo one',
-    '#### Summary\n\nmemo two', '#### Report\n\nagain', '#### Suggested instructions\n\nfix it']) {
-    assert.ok(r.details.includes(kept), kept)
-  }
-  assert.equal(r.review.length, 2)
-  assert.ok(r.review[0]!.includes('## Report\nin the fence'))
-  assert.ok(r.review[1]!.startsWith('b') && r.review[1]!.includes('### Afterword\n\nmemo last'))
-  assert.deepEqual([r.verdict?.verdict, r.pr], ['pass', 'https://x/pull/3'])
-})
-
-test('レポートを分ける: 閉じていないコードの囲みは、あとの節を隠さない。目印と最初の節の間の文も残す', () => {
-  const r = parseReport('<!-- task-hub report -->\n\nbefore\n\n## Report\n\n```\ncode\n\n## Please review\n\n- r')
-  assert.deepEqual([r.summary, r.review, r.details], ['```\ncode', ['r'], 'before'])
-  assert.equal(parseReport('<!-- task-hub report -->\n\n## Report\n\none\n\n### \n\ntwo').summary, 'one\n\ntwo') // an empty heading
-})
-
 const SHOW = {
   task: { id: '12', title: 'Add hello', status: 'In review', repo: 'you/app', base: 'main', agent: 'claude',
     url: 'https://github.com/you/tasks/issues/12', pr: 'https://github.com/you/app/pull/41', waits_for: '' },
