@@ -2431,31 +2431,26 @@ def ensure_clone(repo):
     return d
 
 
-def stage_all(t, wt):
+def stage_all(wt):
     """git add -A in a worktree; the paths left out again (lld.md, Unicode names on macOS). macOS takes a name in NFC
     and the same name in NFD as one file, so a new path that differs from one the index already has only in that
     form is never a file the agent made: it is that file again (precomposeunicode on, or a file deleted and made anew
-    under the other form). It is taken out of the index; the tracked name keeps the file's content.
-    New since the PR left its base, so a double the agent committed itself goes too; then new since HEAD, for a file
-    the PR itself adds, whose first name only HEAD has."""
+    under the other form). It is taken out of the index; the tracked name keeps the file's content."""
     git_shared(wt, "add", "-A", check=True)
     if sys.platform != "darwin":
         return []
     raw = ("-c", "core.precomposeunicode=false")  # names as the index has them, and argv not turned into NFC
-    left_out = []
-    for since in dict.fromkeys((fork_point(t, wt), "HEAD")):
-        added = [p for p in git_shared(wt, *raw, "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames",
-                                       "-z", since, "--").stdout.split("\0") if p and not p.isascii()]
-        if not added:
-            continue
-        new = set(added)
-        tracked = {unicodedata.normalize("NFC", p) for p in git_shared(wt, *raw, "ls-files", "-z").stdout.split("\0")
-                   if p and not p.isascii() and p not in new}
-        twins = [p for p in added if unicodedata.normalize("NFC", p) in tracked]
-        if twins:
-            git_shared(wt, *raw, "update-index", "--force-remove", "--", *twins, check=True)
-            left_out += twins
-    return left_out
+    added = [p for p in git_shared(wt, *raw, "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z",
+                                   "HEAD", "--").stdout.split("\0") if p and not p.isascii()]
+    if not added:
+        return []
+    new = set(added)
+    tracked = {unicodedata.normalize("NFC", p): p for p in git_shared(wt, *raw, "ls-files", "-z").stdout.split("\0")
+               if p and not p.isascii() and p not in new}
+    twins = [p for p in added if unicodedata.normalize("NFC", p) in tracked]
+    if twins:
+        git_shared(wt, *raw, "update-index", "--force-remove", "--", *twins, check=True)
+    return twins
 
 
 def check_base(base):
@@ -2473,11 +2468,6 @@ def base_ref(t, git_dir):
         return f"origin/{t['base']}"
     return git_shared(git_dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").stdout.strip() \
         or "origin/main"
-
-
-def fork_point(t, wt):
-    """The commit where the branch left its base: what the whole PR is compared with."""
-    return git_shared(wt, "merge-base", base_ref(t, wt), "HEAD").stdout.strip() or "HEAD"
 
 
 def exclude_file(wt):
@@ -3423,15 +3413,17 @@ def build_prompt(t, i, comments=""):
 def staged_diff(t):
     """The whole PR as it will be pushed: all files, new ones included, from where the branch left its base."""
     wt = t["worktree"]
-    stage_all(t, wt)
-    return git_shared(wt, "diff", "--cached", fork_point(t, wt), "--").stdout
+    stage_all(wt)
+    fork = git_shared(wt, "merge-base", base_ref(t, wt), "HEAD").stdout.strip() or "HEAD"
+    return git_shared(wt, "diff", "--cached", fork, "--").stdout
 
 
 def pr_files(t):
     """The paths the whole PR changes (staged_diff): added, changed, deleted, and both sides of a rename."""
     wt = t["worktree"]
-    stage_all(t, wt)
-    return [p for p in git_shared(wt, "diff", "--cached", "--name-only", "--no-renames", "-z", fork_point(t, wt), "--")
+    stage_all(wt)
+    fork = git_shared(wt, "merge-base", base_ref(t, wt), "HEAD").stdout.strip() or "HEAD"
+    return [p for p in git_shared(wt, "diff", "--cached", "--name-only", "--no-renames", "-z", fork, "--")
             .stdout.split("\0") if p]
 
 
@@ -3469,9 +3461,9 @@ def branch_compare(t, base):
         raise
 
 
-def snapshot(t, wt):
+def snapshot(wt):
     """Everything in the worktree, staged, as (tree, HEAD): what a read-only helper must leave as it found it."""
-    stage_all(t, wt)
+    stage_all(wt)
     return (git_shared(wt, "write-tree", check=True).stdout.strip(),
             git_shared(wt, "rev-parse", "HEAD", check=True).stdout.strip())
 
@@ -3479,7 +3471,7 @@ def snapshot(t, wt):
 def hold_snapshot(t):
     """snapshot of the run's worktree, also kept in its record until release_snapshot: if the run dies before then,
     the next launch restores it (ensure_worktree)."""
-    t["snap"] = " ".join(snapshot(t, Path(t["worktree"])))
+    t["snap"] = " ".join(snapshot(Path(t["worktree"])))
     save_run(t)
     return t["snap"].split()
 
@@ -3508,9 +3500,6 @@ def restore(wt, snap):
         git_shared(wt, "read-tree", tree, check=True)
         git_shared(wt, "checkout-index", "-a", "-f", check=True)
     git_shared(wt, "clean", "-fdq", check=True)  # also removes new files it had staged
-    if sys.platform == "darwin":
-        # and a tracked file whose name on disk is in the other Unicode form (stage_all left that name out): put back
-        git_shared(wt, "checkout-index", "-a", "-f", check=True)
     return edited
 
 
@@ -4565,7 +4554,7 @@ def review_scope(t, state):
     if not state.get("sent") or not state.get("tree") or t.get("research") or re_review() == "full":
         return "full", "", ""
     wt = t["worktree"]
-    size = change_size(t, wt, state["tree"])
+    size = change_size(wt, state["tree"])
     diff = git_shared(wt, "diff", "--cached", state["tree"], "--") if size else None  # staged by change_size
     if not diff or diff.returncode:  # the tree is gone (a git gc during a long wait): the change cannot be told
         return "full", "Scope: the whole pull request: the change since the earlier review cannot be read", ""
@@ -4736,7 +4725,7 @@ def review_loop(t, report, code, say, record, resume_at="", why=""):
         set_aside_report(t, "drafts", say)  # a retry that dies must not pass for the first run's report
         save_run(t)
         t["head"] = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
-        state = {"sent": state["sent"] + review.findings, "sizes": state["sizes"], "tree": staged_tree(t, wt),
+        state = {"sent": state["sent"] + review.findings, "sizes": state["sizes"], "tree": staged_tree(wt),
                  "fixes": review.findings, "minor": list_items(review.minor)}
         write_atomic(review_state_file(t), json.dumps(state))
         t["review_attempt"] = str(attempt)  # the retry's number, then the next review's
@@ -4752,7 +4741,7 @@ def review_retry(t, feedback, state, say, record, why=""):
     wt = Path(t["worktree"])
     code = run_worker(t, feedback, "retry", "agent retry after review", say, record, why)
     if state["tree"]:  # none: a run resumed in a retry it started before task-hub kept the tree
-        state["sizes"].append(changed_lines(t, wt, state["tree"]))
+        state["sizes"].append(changed_lines(wt, state["tree"]))
         write_atomic(review_state_file(t), json.dumps(state))
     return code, agent_file(wt / REPORT_FILE) or ""
 
@@ -4785,20 +4774,20 @@ def plural(n, one, many):
     return f"{'one' if n == 1 else n} {one if n == 1 else many}"
 
 
-def staged_tree(t, wt):
+def staged_tree(wt):
     """The worktree as git would commit it now: a tree object, to measure what the next agent changes in it."""
-    stage_all(t, wt)
+    stage_all(wt)
     return git_shared(wt, "write-tree", check=True).stdout.strip()
 
 
-def changed_lines(t, wt, tree):
+def changed_lines(wt, tree):
     """Lines added and removed in the worktree since tree (staged_tree); a binary file counts as one."""
-    return (change_size(t, wt, tree) or (0, 0))[0]
+    return (change_size(wt, tree) or (0, 0))[0]
 
 
-def change_size(t, wt, tree):
+def change_size(wt, tree):
     """(changed_lines, the number of files changed) in the worktree since tree; None when git cannot tell."""
-    stage_all(t, wt)
+    stage_all(wt)
     numstat = git_shared(wt, "diff", "--cached", "--numstat", tree, "--")
     if numstat.returncode:
         return None
@@ -5219,7 +5208,7 @@ def goldfish(agent, role, prompt, repo_dir, ref, t, say, usage):
     try:
         with GOLDFISH_WORKTREES:  # the clone's info/exclude, which all its worktrees share
             ensure_internal_excludes(wt)
-        snap = snapshot(t, wt)
+        snap = snapshot(wt)
         code = run_agent_process(agent, prompt, wt, say, role, usage)
         if restore(wt, snap):
             return None, f"the {role} changed files; its edits were undone. A Goldfish must only read the code"
@@ -5434,7 +5423,7 @@ def cmd_review(a):
 
     def launch(prompt, label):
         shared_unlink(wt / REVIEW_FILE)
-        snap = snapshot(t, wt)
+        snap = snapshot(wt)
         code = run_agent_process(reviewer, prompt, wt, say, label, usage)
         return review_result(label, code, restore(wt, snap), agent_file(wt / REVIEW_FILE))
     for s in INTERRUPTS:  # a closed pane or kill stops the reviewer too, as Ctrl-C does
@@ -5556,8 +5545,6 @@ def run_task(t, say):
     if stage:  # read once: whatever starts `_run` again next must say so again
         t["resume_stage"] = t["resume_why"] = ""
         save_run(t)
-    # a resume makes no worktree: the task-hub that started the run may not have excluded all the names this one does
-    ensure_internal_excludes(wt)
     for name in (REVIEW_FILE, REPLAN_FILE):
         shared_unlink(wt / name)
     unhide_notes(t)  # a run cut short during a review had moved them out
@@ -5697,7 +5684,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     review_verdict: the run's last automated review for the Review field (set_review; "": none, cleared)."""
     parsed = AgentReport(report, auto_review=auto_review)
     wt = t["worktree"]
-    twins = stage_all(t, wt)
+    twins = stage_all(wt)
     if twins:
         say(f"== left out {', '.join(twins)}: each is a file the repo tracks, under its other Unicode form (NFC/NFD)")
     if git_shared(wt, "diff", "--cached", "--quiet").returncode != 0:
@@ -7134,7 +7121,7 @@ def fix_conflicts(t, wt, base, say):
         if not merging():
             return "the conflict fixer ended the merge itself (a commit, an abort or a reset); task-hub makes the " \
                    "merge commit", report, conflicted, False
-        stage_all(t, wt)
+        stage_all(wt)
         left = unmerged(wt) + [f for f in conflicted
                                if re.search(CONFLICT_MARKER, (shared_read(wt / f) or b"").decode(errors="replace"))]
         if left:

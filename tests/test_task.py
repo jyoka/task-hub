@@ -694,21 +694,6 @@ if mode == "nfcagain":  # deletes the repo's NFD-named file and makes it anew un
     nfd = next(n for n in os.listdir(".") if not n.isascii())
     os.remove(nfd)
     Path(unicodedata.normalize("NFC", nfd)).write_text("made anew\n")
-if mode == "nfccommit":  # the same, and commits it itself: both names are in HEAD when task-hub stages
-    import unicodedata
-    nfd = next(n for n in os.listdir(".") if not n.isascii())
-    os.remove(nfd)
-    Path(unicodedata.normalize("NFC", nfd)).write_text("made anew\n")
-    subprocess.run(["git", "add", "-A"], check=True)
-    subprocess.run(["git", "commit", "-qm", "my own commit"], check=True)
-if mode == "nfdnew":  # commits a new file of its own under an NFD name, then makes it anew under its NFC name
-    import unicodedata
-    nfd = unicodedata.normalize("NFD", "\u30c9\u30ad\u30e5.csv")
-    Path(nfd).write_text("first\n")
-    subprocess.run(["git", "add", "-A"], check=True)
-    subprocess.run(["git", "commit", "-qm", "my own commit"], check=True)
-    os.remove(nfd)
-    Path(unicodedata.normalize("NFC", nfd)).write_text("made anew\n")
 if mode == "precompose":  # turns git's precomposeunicode back on (the clone's config is the agent's to write)
     subprocess.run(["git", "config", "core.precomposeunicode", "true"], check=True)
 if mode == "pycache":  # the test run left bytecode behind, in a repo without a .gitignore
@@ -6343,35 +6328,6 @@ wait
         self.assertEqual(self.pr_paths(tid), [("A", "hello.txt"), ("M", self.NFD)])  # its new content, its old name
         self.assertIn("under its other Unicode form", (self.root / f".local/state/task-hub/logs/{tid}.log").read_text())
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS takes a name in NFC and in NFD as one file; Linux does not")
-    def test_nfd_named_file_the_agent_committed_under_its_nfc_name_stays_one_file(self):
-        """The agent's own commit has both names, so HEAD has them: only the base tells which one is the repo's."""
-        self.nfd_file_on_origin()
-        tid = self.new("nfccommit")
-        self.task("start", tid)
-        self.assertEqual(self.wait(tid), "In review")
-        self.assertEqual(self.pr_paths(tid), [("A", "hello.txt"), ("M", self.NFD)])
-        self.assertIn("under its other Unicode form", (self.root / f".local/state/task-hub/logs/{tid}.log").read_text())
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS takes a name in NFC and in NFD as one file; Linux does not")
-    def test_nfd_named_file_made_anew_is_still_there_after_a_review(self):
-        """Undoing what a reviewer left (git clean) must not take the file: on disk it has the name left out of git."""
-        self.nfd_file_on_origin()
-        self.write_config(reviewer=True)
-        for mode in ("nfcagain", "nfccommit"):
-            with self.subTest(mode):
-                tid = self.new(mode)
-                self.task("start", tid)
-                self.assertEqual(self.wait(tid), "In review")
-                self.assertEqual(self.pr_paths(tid), [("A", "hello.txt"), ("M", self.NFD)])
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS takes a name in NFC and in NFD as one file; Linux does not")
-    def test_nfd_named_file_new_in_the_pr_is_not_doubled_either(self):
-        tid = self.new("nfdnew")
-        self.task("start", tid)
-        self.assertEqual(self.wait(tid), "In review")
-        self.assertEqual(self.pr_paths(tid), [("A", "hello.txt"), ("A", unicodedata.normalize("NFD", "\u30c9\u30ad\u30e5.csv"))])
-
     def test_reviewer_sees_the_goal_and_new_files(self):
         self.write_config(reviewer=True)
         tid = self.new("ok")
@@ -7292,23 +7248,6 @@ wait
                 self.assertNotIn("# Your notes from before", self.agent_calls()[before - 1]["prompt"])
                 self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "hello.txt"])
                 self.wait_for(lambda: not self.notes_file(tid).exists())  # the run ended with its report
-
-    def test_notes_stay_out_of_the_pr_of_a_run_started_before_the_clone_excluded_them(self):
-        """A task-hub from before the notes started the run, so info/exclude lacks their name; this one resumes it."""
-        tid = self.new("slow NOTES=ok")
-        self.task("start", tid)
-        self.kill_run_and_agent(tid)
-        exclude = self.root / ".local/share/task-hub/repos/jyoka/app/.git/info/exclude"
-        lines = exclude.read_text().splitlines()
-        self.assertIn(".task-notes.md", lines)
-        exclude.write_text("\n".join([line for line in lines if line != ".task-notes.md"] + ["/kept.env"]) + "\n")
-        self.task()
-        self.assertEqual(self.wait(tid), "In review")
-        self.assertIn("NOTE-MARKER-7", self.agent_calls()[1]["prompt"])
-        self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "hello.txt"])
-        after = exclude.read_text().splitlines()
-        self.assertIn(".task-notes.md", after)
-        self.assertIn("/kept.env", after)  # what the first start wrote for [env] stays
 
     def test_notes_of_a_run_that_ended_without_a_report_go_into_the_next_start(self):
         """Resumed once and stopped again: Blocked. The notes stay, and the person's restart gives them to the agent."""

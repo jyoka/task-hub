@@ -399,9 +399,7 @@ flowchart TB
 再開のエージェントのプロンプトの終わりには、エージェント自身の作業メモ(worktree の `.task-notes.md`、`NOTES_FILE`)の中身が
 「# Your notes from before」として入ります(`read_notes`、`notes_section`)。`worker/PROMPT.md` が、方針を決めたとき、まとまった
 変更を終えたとき、長いテストの前に、全体を書き直すよう頼みます。メモは `git info/exclude`(`NEVER_COMMIT`)に入り、コミットも
-PR も Issue も通知も通りません。exclude は worktree を用意するときのほか、`run_task` の始めにも確かめ、足りない名前だけを
-足します(`ensure_internal_excludes`)。再開は worktree を用意し直さないので、前の版が始めた実行では名前が足りないことが
-あるためです。レポートと同じ `agent_file`(`[sandbox] mode = user` ではエージェントのユーザーとして読む)で
+PR も Issue も通知も通りません。レポートと同じ `agent_file`(`[sandbox] mode = user` ではエージェントのユーザーとして読む)で
 読み、制御文字を落とし、`NOTES_LIMIT`(6000 文字)で切ります(切ったら `(cut at 6000 characters)`)。ない、空、読めないときは
 節を足さず、再開は今までどおり進みます。`runs/<id>.json` の項目と `MAX_RESUMES` は変わりません。
 - reviewer には見せません。`run_review` の `launch` が起動の前に `hide_notes` で `prompts/<id>-notes.md` へバイトのまま移し、
@@ -430,16 +428,12 @@ NFC の名前のファイルに見え、`git add -A` が同じ中身をもう 1 
 - `ensure_clone` は、macOS で clone の `core.precomposeunicode` が `false` でなければ `false` にします。clone を作るたびではなく
   呼ぶたびに見るので、前からある clone も次の実行で直ります(`task update` での移行は要りません)。worktree は clone の設定を
   共有するので、エージェント自身の `git status` にも重複は見えません。
-- worktree の `add -A` はすべて `stage_all` を通します。macOS では、足した後に、PR の分かれ目(`fork_point`。base との
-  merge-base)になく足された非 ASCII の名前のうち、index にすでにある名前と NFC にすると同じになるものを index から外します
-  (`update-index --force-remove`。名前はどちらも `-c core.precomposeunicode=false` で、index の形のまま読み書きする)。設定が `false` でも、エージェントが NFD の名前の
+- worktree の `add -A` はすべて `stage_all` を通します。macOS では、足した後に、HEAD になく今度足された非 ASCII の名前のうち、
+  index にすでにある名前と NFC にすると同じになるものを index から外します(`update-index --force-remove`。名前はどちらも
+  `-c core.precomposeunicode=false` で、index の形のまま読み書きする)。設定が `false` でも、エージェントが NFD の名前の
   ファイルを消して NFC の名前で作り直すと、ディスクの名前が NFC になって同じことが起きるためです。追跡している名前の
-  ほうが同じファイルを指すので、中身の変更はそちらに入ります。HEAD でなく分かれ目と比べるのは、エージェントが自分で
-  commit した重複は HEAD に入っているためです。index から外れるので、`finish` の commit で PR から消えます。続けて HEAD とも
-  比べます。PR が新しく足したファイルを別の形で作り直したときは、分かれ目にはどちらの名前もないためです。外したときは、`finish` がログに
+  ほうが同じファイルを指すので、中身の変更はそちらに入ります。外したときは、`finish` がログに
   `== left out <名前>: ...` を 1 行出します。止めて Blocked にはしません。人が直すのも同じ `rm --cached` になるためです。
-- 外した名前は、ディスクには残っていて、git には追跡していないファイルに見えます。`restore`(reviewer などの後片付け)の
-  `git clean` はそれを消すので、macOS では続けて `checkout-index -a -f` を実行し、追跡している名前で戻します。
 - Linux と Windows では何もしません(設定も書かず、`stage_all` は `add -A` だけ)。NFC と NFD の名前は別のファイルなので、
   両方を足すのが正しいことがあります。
 
@@ -1347,8 +1341,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `config.ini` の `[merge] queue = on` は、ファイルを新しく作るときだけ書く。VSIX が取れない、入れられないときも更新は成功し、手で入れる案内を出す。VSIX の版は `bin/task` の
     `VERSION` と同じ(`npm run package`)
 29. macOS で、リポジトリが NFD の名前で追跡しているファイルは、PR に NFC の名前でもう一度入らない。エージェントが
-    `precomposeunicode` を戻しても、そのファイルを NFC の名前で作り直しても、それを自分で commit しても同じ(作り直した中身は
-    追跡している名前の変更になる)。自動レビューの後片付けでも、そのファイルは消えない。
+    `precomposeunicode` を戻しても、そのファイルを NFC の名前で作り直しても同じ(作り直した中身は追跡している名前の変更になる)。
     Linux と Windows の `add -A` は足す前と同じ
 30. `[runner] fallback` を書かなければ、開始は足す前と同じ。書いても、カードのエージェントの `[check]` が通れば
     代わりは使わない。代わりで始めても、カードの Agent 欄は変えない
@@ -1357,8 +1350,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_a_write_that_timed_out_is_not_done_twice`)。`task _run` が始まらなかった開始は、再開の回数を使わず
     (`test_a_start_that_timed_out_after_reaching_github_is_no_resume`)、人のコメントを次の開始に渡す
     (`test_a_start_that_timed_out_keeps_the_comments_for_the_next_start`)
-32. 作業メモ `.task-notes.md` は、コミット、PR、Issue、通知、reviewer のプロンプトと worktree のどれにも出ない。メモを知らない
-    前の版が始めた実行を再開しても同じ(前の版がすでに commit したメモは外さない)。レビューの前後で
+32. 作業メモ `.task-notes.md` は、コミット、PR、Issue、通知、reviewer のプロンプトと worktree のどれにも出ない。レビューの前後で
     中身は変わらず、レビュー中に止まっても残る。ない、空、壊れた文字、`NOTES_LIMIT` より大きいメモでも再開は進む。
     メモは再開のプロンプトと、レポートなしで終わった実行の次の開始のプロンプトに入り、レポートがある実行の終わりに消える
 33. Blocked の選択肢の答え(`task send-back --choice`)は、いちばん新しい質問にだけ効く。選択肢がない、番号が範囲の外、新しい Status の
