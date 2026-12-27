@@ -27,8 +27,7 @@ and redraws within a second when task-hub changes the local files.
 | space, PgUp, PgDn, g, G | Page, top, bottom |
 | Esc | Back to the board |
 | r | Reload now |
-| q, Ctrl-Q, Cmd-Q (macOS) | Quit |
-| Cmd-W (macOS), Ctrl-W (elsewhere) | Close the window; it is the only one, so the app ends too |
+| q, Ctrl-Q | Quit |
 
 The mouse works too: click a card. Under 1000 px wide, the details go under the list.
 
@@ -132,9 +131,9 @@ The comment box is many lines; long lines wrap at its width.
 | ← → ↑ ↓, Home, End | Move (by line for ↑ ↓ Home End); with shift, select |
 | ctrl-a, ctrl-c, ctrl-x, ctrl-v | Select all, copy, cut, paste (cmd on macOS) |
 
-While the box has focus, every plain key types into it: j, k, q, space and the rest do not reach the board. The keys
-that quit or close the window (Ctrl-Q, Cmd-Q, Cmd-W) still work there. The box is written for an input method (fcitx5,
-ibus): the pre-edit text is underlined in place and the candidate window is placed at the caret.
+While the box has focus, every key types into it: j, k, q, space and the rest do not reach the board. The box
+is written for an input method (fcitx5, ibus): the pre-edit text is underlined in place and the candidate window is
+placed at the caret.
 
 `TASK_GPUI_TASK=<program>` runs another `task` program: a fake one in a test, or a checkout's `bin/task` for a
 command the installed release does not have yet (`task comment` and `task send-back` are newer than v0.15.0).

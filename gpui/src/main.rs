@@ -40,7 +40,7 @@ use std::time::Duration;
 
 // ---------- 1. actions: what the user can do, independent of which key does it ----------
 
-actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit, CloseWindow,
+actions!(task_gpui, [SelectNext, SelectPrev, PageDown, PageUp, Top, Bottom, OpenIssue, OpenLog, OpenBrowser, Back, Reload, Quit,
     ToggleIssue, NextItem, PrevItem, ToggleTick, FoldDetails, FoldRoute, FoldComments, FoldFiles,
     EditComment, LeaveBox, Approve, SendBack, Note, Confirm]);
 
@@ -81,10 +81,8 @@ fn keymap() -> Vec<KeyBinding> {
         KeyBinding::new("s", SendBack, c),
         KeyBinding::new("m", Note, c),
         KeyBinding::new("y", Confirm, c),
-        // anywhere, the comment box included. secondary is cmd on macOS and ctrl elsewhere; ctrl-q stays on every system
+        // anywhere, the comment box included
         KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-w", CloseWindow, None),
         KeyBinding::new("escape", LeaveBox, Some(comment_box::CONTEXT)),
     ];
     keys.extend(comment_box::keymap());
@@ -868,11 +866,6 @@ impl Board {
         cx.quit();
     }
 
-    /// The app has one window, so closing it ends the app too (on_window_closed in main()).
-    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
-    }
-
     // ---------- 5. render: pieces of the tree ----------
 
     fn header(&self) -> impl IntoElement {
@@ -1301,7 +1294,6 @@ impl Render for Board {
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::reload))
             .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::toggle_issue))
             .on_action(cx.listener(Self::next_item))
             .on_action(cx.listener(Self::prev_item))
@@ -1378,9 +1370,6 @@ impl Render for Board {
 fn main() {
     Application::new().run(|cx: &mut App| {
         cx.bind_keys(keymap());
-        // macOS keeps an app running without windows, and this one has no way to open another: end it with its last
-        // window, however that was closed (secondary-w or the title bar's button)
-        cx.on_window_closed(|cx| if cx.windows().is_empty() { cx.quit() }).detach();
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1399,30 +1388,4 @@ fn main() {
         .expect("could not open a window (GPUI needs Vulkan on Linux)");
         cx.activate(true);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{KeyContext, Keymap, Keystroke};
-
-    /// Whether `key` runs `action` with the focus in these key contexts (outermost first).
-    fn runs(key: &str, action: &dyn gpui::Action, contexts: &[&str]) -> bool {
-        let stack: Vec<_> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
-        let (found, _) = Keymap::new(keymap()).bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
-        found.first().is_some_and(|b| b.action().partial_eq(action))
-    }
-
-    #[test]
-    fn quit_and_close_keys_work_on_the_board_and_in_the_comment_box() {
-        let modifier = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
-        for contexts in [&[CONTEXT][..], &[CONTEXT, comment_box::CONTEXT]] {
-            assert!(runs(&format!("{modifier}-q"), &Quit, contexts), "{contexts:?}");
-            assert!(runs(&format!("{modifier}-w"), &CloseWindow, contexts), "{contexts:?}");
-            assert!(runs("ctrl-q", &Quit, contexts), "{contexts:?}");
-        }
-        // a plain q quits from the board only: in the box it is a letter
-        assert!(runs("q", &Quit, &[CONTEXT]));
-        assert!(!runs("q", &Quit, &[CONTEXT, comment_box::CONTEXT]));
-    }
 }
