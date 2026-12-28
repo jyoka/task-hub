@@ -1100,17 +1100,20 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 
 | すること | 動かすもの | 決まり |
 |---|---|---|
-| 開く | `task show <id> --json` | 判断できるカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す |
+| 開く | `task show <id> --json` | 判断できるカード(`decidable`: In review、wait for merge、Blocked。段階つきも)の行の `taskHub.card.decide`、または番号。番号は数字だけ。1 枚に 1 つのタブで、開き直すとそのタブを前に出して読み直す。控えがあれば `task show` が答える前に描き、「21:04 に読んだもの · 読み直しています」の 1 行を出す(今日のものでなければ日付も)。なければボードのカードの欄と「読んでいます」(`notice`)。答えたら描き直す |
+| 控え | `decide.ts` の `copies`(メモリの Map)と `read` | カードごとの、最後に読めた `task show --json` の中身と読んだ時刻。読みに始めた順の番号を付け、後から始めた読みの答えだけが置き換える。同じカードの読みが動いていれば、その答えを使う。ただし「読み直す」と操作のあとは、それより後に始めた読みだけを使う。読み直しが失敗しても消さず、同じ行に理由を出す。ボードからなくなったカードの控えは、画面が開いていなければ消す |
+| 先読み | `boardRead`、`readAhead`。`task show <id> --json` | `task list` が読めるたびに、判断できるカードが増えたか、Status が変わっていれば 1 回読む。先読みどうしは同時に 1 つで、ボードの並びの順。人が開いたときの読みは待たせない。控えを新しくするだけで、開いている画面は描き直さず、失敗も出さない。ボードが読めなかったときは何もしない |
+| 描き直し | `page` の HTML を `webview.html` に入れ直す。`media/decide.js` の `save` と、読み込んだときの復元 | `setState` に、カードの番号、スクロールの位置、開いた節(`data-fold`)、コメント欄の文と選んだ範囲とフォーカスを残す。戻すのは `data-card` が同じページだけ。文は、送って空にした回数(`data-sent`)も同じときだけなので、送った文は戻らない |
 | レポートを分ける | `parseReport`(節は `report_parts` と同じ分け方。決まりどおりのレポートなら、task-gpui の `report.rs` の `parse` とも同じ) | `## Blocked`、`## Report` の `### Summary`、`### How to check it yourself`、`### Details`(知らない `###` と、Report の中の決まりにない `##` も Details へ。2 つ目の Summary なども Details に残す)、`## Please review` の一番上の項目と `Learning route:`、`## Automated review` の機械が読む 1 行(なければ `Verdict:` の行)、最後の `PR:` の行。コードの囲みの中の見出しは見出しにしない |
 | チェック | globalState の `taskHub.ticks` | `{"<id>": {reported, ticked: [項目の文]}}`。`reported` が今のレポートの `createdAt` と同じものだけを付ける。付けると、そのカードの古いものを置き換える |
 | 操作 | `argsOf`: `merge <id>`、`send-back <id> -`、`comment <id> -`、`start <id>`(もう一度。ボードの行の始める)、`done <id>`(完了にする。ボードの行の取り消す) | `applies`: 承認は PR のある In review と Blocked、差し戻しは In review、wait for merge、Blocked、メモはどれでも、もう一度は Blocked、完了にするは PR のない In review、始めるは Backlog、取り消すは Backlog と Blocked。メモ以外はモーダルで確かめる。取り消すの確かめは、PR が残ることも言う(`prStays`。PR は押したときに `events.jsonl` から `prIn` が読む。`reverted` の `pr` は revert のものなので使わない)。`startNote` が `task start` の出力から、始まったか(`status: In progress`)、Ready のまま待っているかを言う。同じカードは確かめている間も動いている間も 1 つだけ。文は標準入力で、差し戻しとメモは空なら動かさない。1 つのタブで同時に 1 つ |
-| 済んだあと | ボードの読み直し(`task list`。`--max-age 0` は付けない。列が変われば `board-cache.stale` の印で、`task` が GitHub から読む)、`task show --json` | 成功: 結果を出し、文を消し、読み直す。失敗: `task` の出力を出し、文を残し、読み直さない。タブを閉じていたら通知 |
+| 済んだあと | ボードの読み直し(`task list`。`--max-age 0` は付けない。列が変われば `board-cache.stale` の印で、`task` が GitHub から読む)、`task show --json` | 成功: 結果を出し、文を消し、読み直す(操作より前に始めた読みの答えは使わない)。失敗: `task` の出力を出し、文を残し、読み直さない。タブを閉じていたら通知 |
 
 - 画面が読むのは同梱の `decide.js` と `decide.css` だけ(CSP の `script-src` は nonce)。Markdown は `markdown.api.render`
   (なければ `<pre>` の文字)で、その HTML からスクリプト、フォーム、枠、`on*` 属性、`javascript:` のリンクを除く(`clean`)
 - 画面からの知らせ(`tick`、`draft`、`act`、`open`、`command`)は形を確かめてから使う。`open` は `https:` だけ、`command` は
   `goal`、`changes`、`log`、`reload` だけ
-- 拡張は手元のファイルを書かない(書くのは `task`)。チェックは Kiro の globalState で、task-hub のファイルではない
+- 拡張は手元のファイルを書かない(書くのは `task`)。控えはメモリだけ。チェックは Kiro の globalState で、task-hub のファイルではない
 
 ## 6. 並行と所有
 
@@ -1166,8 +1169,8 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | PR の大きさ(task-rs の `fetch_pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個まで | 人が `task-rs tui` で PR のあるカードの判断の画面を開いたとき 1 回、レポートが別の PR を指したとき、そこで `f` を押したとき。別のスレッドで読み、画面は待たない |
 | `task merge <id>`、`task start <id>`、`task send-back <id> -`、`task comment <id> -`(task-rs の判断の画面。`comment` は Issue の表示からも。`rust/src/actions.rs` の `run`) | 子プロセス。自分のプロセスグループで動かすので、ターミナルを閉じても最後まで動く。標準入力は、差し戻しとメモでは文、ほかは空。文と出力は、名前を消した一時ファイル(読めるのは本人だけ)で受け渡す。5 分で止める(グループに TERM、2 秒後に KILL)。動かす `task` は `TASK_RS_TASK`、なければ PATH の `task` | それぞれのコマンドと同じ。成功したらボードの読み直し(task-rs の `fetch`: `ITEMS_QUERY` と、1 時間より古ければ `PROJECT_QUERY`)を 1 回。失敗したときとメモのあとは Issue のコメントを 1 回 | 人が `a`、`s`、`m` を押し、`y` で確かめたときだけ。一度に 1 つ |
 | `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない |
-| `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ。`board-cache.stale` が変わったあとは、開いているカードを 1 回読む(窓がいくつあっても 1 つだけ) | `board-cache.json`、`board-cache.stale`、`events.jsonl`、`runs/` の更新時刻が変わったとき(`src/extension.ts` の `watchFiles` が 1 秒ごとに stat だけで見る)、1 分ごと、操作が済んだあと、更新ボタン(これだけ `--max-age 0`)。同時に 1 つ。動いている間に変わったら、終わったあと 1 回だけ |
-| `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ。開いているカードで、キャッシュが新しければ `issue()` の `gh issue view` 1 回だけ。古ければ開いているカードの読み(`ITEMS_QUERY`)を足す。開いているカードになければ(Done など)Project と、Done を含む全部のカードも読む | 人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
+| `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ。`board-cache.stale` が変わったあとは、開いているカードを 1 回読む(窓がいくつあっても 1 つだけ) | `board-cache.json`、`board-cache.stale`、`events.jsonl`、`runs/` の更新時刻が変わったとき(`src/extension.ts` の `watchFiles` が 1 秒ごとに stat だけで見る)、1 分ごと、操作が済んだあと、更新ボタン(これだけ `--max-age 0`)。同時に 1 つ。動いている間に変わったら、終わったあと 1 回だけ。動いている間に更新ボタンが押されたら、その 1 回が `--max-age 0` になる |
+| `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ。開いているカードで、キャッシュが新しければ `issue()` の `gh issue view` 1 回だけ。古ければ開いているカードの読み(`ITEMS_QUERY`)を足す。開いているカードになければ(Done など)Project と、Done を含む全部のカードも読む | 判断できるカードが増えたか Status が変わったとき(先読み。窓ごとに 1 枚 1 回、同時に 1 つ)、人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
 | PR の大きさ(`task show <id> --json --files` の `pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個までで、PR のファイルがそれより多ければ `truncated` が true | `--files` を付けたときだけ 1 回。PR はカードの `pr`(このマシンの実行の記録)、なければレポートの最後の `PR:` の行。カードの `pr` があれば、`gh issue view` と同時に別のスレッドで読む。なければ Issue を読んだあと。PR がなければ呼ばず、欄もない。まだ呼ぶ画面はない(Kiro の拡張の判断の画面が使う予定: [designs/board-extension-parity.md](designs/board-extension-parity.md) のカード 7) |
 | `task merge <id>`、`task send-back <id> -`、`task comment <id> -`、`task start <id>`、`task done <id>`(Kiro の拡張の判断の画面とボードの行) | 同じ子プロセス。文は標準入力。5 分で止める | それぞれのコマンドと同じ。済んだらボードの読み直し(`task list`。`--max-age 0` は付けない)と `task show --json` を 1 回ずつ | 人がボタンを押して確かめたときだけ |
 | ボードの拡張の更新と、かんたんセットアップでの追加(`kiro_extension_run`): IDE の CLI の `--list-extensions --show-versions`、古ければ(`--install-missing` では、記録がなく拡張のない Kiro も) `gh release download <tag> -p task-hub-board-<版>.vsix` と `--install-extension <vsix> --force` | 子プロセス(`ide_clis` が PATH の `kiro`、`code` と、Mac のアプリの中、Windows の `%LOCALAPPDATA%\Programs` から IDE ごとに 1 つ)。1 回 120 秒で止める | GitHub はリリースのファイルの読み 1 回(gh。拡張が古い IDE があるときだけ)。API の点数は使わない | `task update`、インストーラの 9 の段階 |
@@ -1529,8 +1532,15 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_show_files_says_why_the_pr_could_not_be_read_and_still_shows_the_card`)
 46. Kiro の拡張は、`board-cache.json`、`board-cache.stale`、`events.jsonl`、`runs/` の更新時刻が変わると `task list` で読み直す。
     見るのは更新時刻だけで、ないものは変化なしとする。GitHub を読むかは `task` が決め、拡張が `--max-age 0` を付けるのは
-    更新ボタンだけ。`task list` は同時に 1 つで、動いている間の変化は、終わったあとの 1 回にまとめる。拡張を閉じると見るのを
-    やめる(`extension.test.ts` の「手元のファイル: ...」と「判断の画面: 承認は確かめてから task merge ...」)
+    更新ボタンだけ。`task list` は同時に 1 つで、動いている間の変化は、終わったあとの 1 回にまとめる。動いている間に更新ボタンが
+    押されたら、その 1 回に `--max-age 0` を付ける。拡張を閉じると見るのを
+    やめる(`extension.test.ts` の「手元のファイル: ...」、「更新ボタン: ...」、「判断の画面: 承認は確かめてから task merge ...」)
+47. Kiro の拡張の判断の画面は、前に読んだ中身(控え)を先に出し、裏で読み直す。読み直しが失敗しても控えを消さず、理由を 1 行で出す。
+    操作より前に始めた読みの答えで、操作のあとの中身を上書きしない。控えはメモリだけで、手元のファイルにも globalState にも
+    書かない。判断を待つカードの先読みは、増えたか Status が変わったときの 1 回だけで、同時に 2 つ動かず、失敗を知らせない。
+    描き直しても、同じカードならコメント欄の文が残り、別のカードの文と、もう送った文は出ない(`extension.test.ts` の
+    「判断の画面: 2 回目は、...」、「判断の画面: 読み直しが失敗しても...」、「判断の画面: 読んでいる間に操作しても...」、「先読み: ...」、
+    「判断の画面: 描き直しても、...」、「拡張はファイルを書かない: ...」)
 
 ## 10. テストの仕組み
 

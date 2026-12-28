@@ -249,6 +249,8 @@ test('画面: task-gpui の順、チェック、畳んだ部分、使えない�
   // while an action runs, nothing can be pressed
   const busy = page({ shown, report, ticked: [], draft: '', readAt: '10:05', busy: true, result: { kind: 'busy', text: 'task merge 12' } }, md => md, ASSETS)
   assert.equal((busy.match(/data-act="\w+" data-off="" disabled/g) ?? []).length, 3)
+  assert.match(busy, /<textarea[^>]* readonly /)
+  assert.doesNotMatch(html, /<textarea[^>]* readonly /)
   assert.match(busy, /class="result busy"><span class="kind">実行中<\/span><pre>task merge 12<\/pre>/)
   // no report yet
   const none = page({ shown: { ...shown, report: '', reported: '' }, report: parseReport(''), ticked: [], draft: '',

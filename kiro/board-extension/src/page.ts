@@ -7,7 +7,11 @@ import { ACTIONS, LABELS, applies, shows, takesText } from './report.ts'
 export type Result = { kind: 'done' | 'failed' | 'notrun' | 'busy'; text: string }
 export type Page = {
   shown: Shown; report: Report; ticked: string[]; draft: string; readAt: string; result?: Result; busy: boolean
+  reading?: boolean // `task show` is running again: this is what it said at readAt
+  trouble?: string // why that failed: this is still what it said at readAt
+  sent?: number // how often the comment box was emptied because its text was sent (media/decide.js)
 }
+export type CardLine = { status: string; repo: string; waitsFor: string }
 export type Assets = { csp: string; nonce: string; script: string; style: string }
 export type Render = (markdown: string) => string
 
@@ -30,8 +34,9 @@ export const markdownOf = (shown: Shown, r: Report): string[] => [
 
 const section = (title: string, body: string, cls = ''): string =>
   body === '' ? '' : `<section class="${cls}"><h2>${esc(title)}</h2>${body}</section>`
-const fold = (title: string, body: string): string =>
-  body === '' ? '' : `<details><summary>${esc(title)}</summary><div class="fold">${body}</div></details>`
+// `name` is what media/decide.js remembers an open one by: the title may change (the number of comments).
+const fold = (name: string, title: string, body: string): string =>
+  body === '' ? '' : `<details data-fold="${name}"><summary>${esc(title)}</summary><div class="fold">${body}</div></details>`
 const link = (url: string, text: string): string =>
   /^https:\/\//.test(url) ? `<a href="${esc(url)}">${esc(text)}</a>` : ''
 
@@ -44,6 +49,13 @@ const verdictLine = (r: Report): string => {
   const cls = v.verdict === 'pass' ? 'pass' : v.verdict === 'needs changes' ? 'changes' : 'other'
   return `<p class="verdict ${cls}">自動レビュー: <strong>${esc(v.verdict)}</strong>${esc(counts)}${how ? ` (${esc(how)})` : ''}</p>`
 }
+
+const cardLine = (c: CardLine): string =>
+  `<p class="meta"><span class="status">${esc(c.status)}</span>${c.repo ? ` · ${esc(c.repo)}` : ''}${c.waitsFor ? ` · 待ち: ${esc(c.waitsFor)}` : ''}</p>`
+// When this was read, on a line of its own that is always there, so the page does not move as it changes.
+const readLine = (p: Page): string => p.trouble
+  ? `<p class="read failed">${esc(p.readAt)} に読んだもの · 読み直せませんでした: ${esc(p.trouble)}</p>`
+  : `<p class="read">${esc(p.readAt)} に読んだ${p.reading ? 'もの · 読み直しています' : ''}</p>`
 
 const WHY_NOT: Record<Action, string> = {
   approve: 'PR のある In review か Blocked のカードだけ承認できます',
@@ -64,7 +76,8 @@ export const page = (p: Page, render: Render, a: Assets): string => {
   const md = (s: string): string => s.trim() === '' ? '' : `<div class="md">${clean(render(s))}</div>`
   const head = `<header>
 <h1>#${esc(t.id)} ${esc(t.title)}</h1>
-<p class="meta"><span class="status">${esc(t.status)}</span>${t.repo ? ` · ${esc(t.repo)}` : ''}${t.waitsFor ? ` · 待ち: ${esc(t.waitsFor)}` : ''} · ${esc(p.readAt)} に読んだ</p>
+${cardLine(t)}
+${readLine(p)}
 <p class="links">${[link(t.url, 'Issue'), link(t.pr || r.pr, 'PR')].filter(s => s).join(' · ')}
 <span class="tools"><button data-cmd="reload" title="task show をもう一度">読み直す</button><button data-cmd="goal">Goal</button><button data-cmd="changes">変更</button><button data-cmd="log">ログ</button></span></p>
 ${verdictLine(r)}
@@ -91,14 +104,14 @@ ${verdictLine(r)}
 <link rel="stylesheet" href="${esc(a.style)}">
 <title>#${esc(t.id)} 判断</title>
 </head>
-<body>
+<body data-card="${esc(t.id)}">
 ${head}
 <main>
 ${body}
-${fold('Details', md(r.details))}${fold('Learning route', md(r.learningRoute))}${fold('Automated review', md(r.automatedReview))}${fold(`コメント ${others.length} 件`, comments)}
+${fold('details', 'Details', md(r.details))}${fold('route', 'Learning route', md(r.learningRoute))}${fold('review', 'Automated review', md(r.automatedReview))}${fold('comments', `コメント ${others.length} 件`, comments)}
 </main>
 <footer>
-<textarea id="box" rows="4" placeholder="${esc(needText)}の文(Issue にあなたのコメントとして残ります)">${esc(p.draft)}</textarea>
+<textarea id="box" rows="4" data-sent="${p.sent ?? 0}"${p.busy ? ' readonly' : ''} placeholder="${esc(needText)}の文(Issue にあなたのコメントとして残ります)">${esc(p.draft)}</textarea>
 <div class="buttons">${buttons}</div>
 ${resultLine(p.result)}
 </footer>
@@ -107,8 +120,8 @@ ${resultLine(p.result)}
 </html>`
 }
 
-// Before `task show` answers, and when it fails.
-export const notice = (title: string, text: string, a: Assets, retry: boolean): string => `<!DOCTYPE html>
+// Before the first `task show` of a card answers, and when it fails: what the board says of the card, and `text`.
+export const notice = (title: string, text: string, a: Assets, retry: boolean, card?: CardLine): string => `<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
@@ -117,7 +130,7 @@ export const notice = (title: string, text: string, a: Assets, retry: boolean): 
 <title>${esc(title)}</title>
 </head>
 <body>
-<header><h1>${esc(title)}</h1></header>
+<header><h1>${esc(title)}</h1>${card ? cardLine(card) : ''}</header>
 <p class="notice">${esc(text)}</p>
 ${retry ? '<p><button data-cmd="reload">読み直す</button></p>' : ''}
 <script nonce="${a.nonce}" src="${esc(a.script)}"></script>

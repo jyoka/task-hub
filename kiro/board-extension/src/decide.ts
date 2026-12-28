@@ -2,6 +2,8 @@
 // Please review ticks kept on this machine, a comment box, and Approve / Send back / Note. It reads the card with
 // `task show <id> --json` and acts with `task merge`, `task send-back` and `task comment`: all the logic stays in
 // bin/task, this only runs it and shows what it printed. src/report.ts splits the report; src/page.ts writes the page.
+// What a card's `task show` said last is kept in memory (never in a file) and shown at once while it is read again; the
+// cards waiting on you are read ahead, one at a time.
 import * as vscode from 'vscode'
 import { randomBytes } from 'node:crypto'
 
@@ -29,20 +31,32 @@ export const ACTION_MS = 300_000
 
 const KIND_LABEL: Record<Result['kind'], string> = { done: '済み', failed: '失敗', notrun: '動かしていません', busy: '実行中' }
 
+// `n` numbers the reads in the order they began.
+type Copy = { shown: Shown; report: Report; at: Date; n: number }
+// `shown` and `report` are what the page shows. `loads` and `draws` count, so that only the latest of each goes on.
 type Open = {
   id: string; panel: vscode.WebviewPanel; nonce: string; closed: boolean
-  shown?: Shown; report?: Report; draft: string; busy: boolean; result?: Result; reading: number
+  shown?: Shown; report?: Report; draft: string; sent: number; busy: boolean; result?: Result
+  reading: boolean; trouble: string; loads: number; draws: number
 }
 
 const validId = (id: string): boolean => /^\d{1,9}$/.test(id)
+// The time, with the day when it is not today's: a window may stay open for days.
+const clock = (at: Date): string => (at.toDateString() === new Date().toDateString() ? '' : `${at.getMonth() + 1}/${at.getDate()} `) +
+  at.toTimeString().slice(0, 5)
 const output = (r: Ran): string => 'reason' in r ? r.reason : `${r.stdout}${r.stderr}`.trim()
 
 // Registers the command taskHub.task.decide. `cards` gives the board's cards as last read, in the view's order; `refresh` reads the board
 // again (`task list`, which asks GitHub after a board change; never --max-age 0, the refresh button's); `events` reads
-// events.jsonl; `taskCli` runs `task` (src/task.ts execTask; a fake one in tests).
+// events.jsonl; `taskCli` runs `task` (src/task.ts execTask; a fake one in tests). Returns what to call each time the board was
+// read: it reads the cards waiting on you ahead.
 export const registerDecide = (context: vscode.ExtensionContext, cards: () => Card[], refresh: () => Promise<void>,
-  events: () => Promise<string>, taskCli: Exec = execTask): void => {
+  events: () => Promise<string>, taskCli: Exec = execTask): (() => void) => {
   const open = new Map<string, Open>()
+  const copies = new Map<string, Copy>() // by card, in memory only: gone with the window
+  const running = new Map<string, { n: number; got: Promise<Copy | { reason: string }> }>() // each card's latest read
+  let reads = 0
+  let stopped = false
   const media = vscode.Uri.joinPath(context.extensionUri, 'media')
 
   const assets = (o: Open): Assets => {
@@ -62,42 +76,94 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
 
   const ticks = () => asTicks(context.globalState.get(TICKS_KEY))
 
-  const draw = async (o: Open): Promise<void> => {
-    if (!o.shown || !o.report || o.closed) return
-    const pieces = markdownOf(o.shown, o.report)
+  // `task show <id> --json`: its answer, kept as the card's copy unless a read that began later has answered already.
+  // A read of the card that is running and began after read number `after` is used instead of another one.
+  const read = (id: string, after: number): Promise<Copy | { reason: string }> => {
+    const now = running.get(id)
+    if (now && now.n > after) return now.got
+    const n = ++reads
+    const got = taskCli(['show', id, '--json'], SHOW_MS).catch((e: unknown) => ({ reason: String(e) })).then(ran => {
+      if (running.get(id)?.n === n) running.delete(id)
+      const shown = 'reason' in ran ? ran : parseShow(ran.exitCode, ran.stdout)
+      if ('reason' in shown) return { reason: shown.reason }
+      const copy = { shown, report: parseReport(shown.report), at: new Date(), n }
+      if ((copies.get(id)?.n ?? 0) < n) copies.set(id, copy)
+      return copy
+    })
+    running.set(id, { n, got })
+    return got
+  }
+
+  const draw = async (o: Open, copy: Copy): Promise<void> => {
+    const mine = ++o.draws
+    const s = copy.shown
+    const pieces = markdownOf(s, copy.report)
     const html = new Map<string, string>()
     for (const md of pieces) if (!html.has(md)) html.set(md, await render(md))
-    if (o.closed) return
-    const s = o.shown
+    if (o.closed || mine !== o.draws) return
+    o.shown = s
+    o.report = copy.report
     o.panel.title = `#${s.task.id} 判断`
-    o.panel.webview.html = page({ shown: s, report: o.report, ticked: tickedOf(ticks(), o.id, s.reported),
-      draft: o.draft, readAt: new Date().toTimeString().slice(0, 5), result: o.result, busy: o.busy },
+    o.panel.webview.html = page({ shown: s, report: copy.report, ticked: tickedOf(ticks(), o.id, s.reported),
+      draft: o.draft, readAt: clock(copy.at), result: o.result, busy: o.busy, reading: o.reading, trouble: o.trouble, sent: o.sent },
     md => html.get(md) ?? `<pre>${esc(md)}</pre>`, assets(o))
   }
 
-  // `task show <id> --json`, then the page. A later read wins over an earlier one that answers after it.
-  const load = async (o: Open): Promise<void> => {
-    const mine = ++o.reading
-    if (!o.shown) o.panel.webview.html = notice(`#${o.id} 判断`, `task show ${o.id} --json で読んでいます...`, assets(o), false)
-    const ran = await taskCli(['show', o.id, '--json'], SHOW_MS).catch((e: unknown) => ({ reason: String(e) }))
-    if (mine !== o.reading || o.closed) return
-    const got = 'reason' in ran ? ran : parseShow(ran.exitCode, ran.stdout)
-    if ('reason' in got) {
-      o.shown = undefined
-      o.report = undefined
-      o.panel.webview.html = notice(`#${o.id} 判断`, `読めませんでした: ${got.reason}`, assets(o), true)
-      return
+  // What the board says of the card, when there is no copy to show.
+  const plain = (o: Open, text: string, retry: boolean): void => {
+    const card = cards().find(c => c.id === o.id)
+    o.panel.webview.html = notice(card ? `#${o.id} ${card.title}` : `#${o.id} 判断`, text, assets(o), retry, card)
+  }
+
+  // The copy at once (else the board's line about the card), then what `task show` says now. A failure keeps the copy
+  // and says why. A later load wins over an earlier one that answers after it. `after`: see read().
+  const load = async (o: Open, after: number): Promise<void> => {
+    const mine = ++o.loads
+    const got = read(o.id, after)
+    const copy = copies.get(o.id)
+    o.reading = true
+    o.trouble = ''
+    if (copy) await draw(o, copy)
+    else plain(o, `task show ${o.id} --json で読んでいます...`, false)
+    const answer = await got
+    if (mine !== o.loads || o.closed) return
+    o.reading = false
+    const latest = copies.get(o.id)
+    if ('reason' in answer) o.trouble = answer.reason
+    if (latest) await draw(o, latest)
+    else if ('reason' in answer) plain(o, `読めませんでした: ${answer.reason}`, true)
+  }
+
+  // Reading ahead: a card that came to wait on you, or whose Status changed while it does, is read once, one card at a
+  // time in the view's order. It only fills the copies: an open page is left as it is, and a failure is not told (the
+  // card is read again when it is opened).
+  let statuses = new Map<string, string>()
+  const queue = new Map<string, number>() // the card, and the number of the last read begun when it was put here
+  let ahead = false
+  const readAhead = async (): Promise<void> => {
+    if (ahead) return
+    ahead = true
+    for (const [id, n] of queue) { // also what is added while one is read
+      queue.delete(id)
+      if (!decidable(statuses.get(id) ?? '') || (copies.get(id)?.n ?? 0) > n) continue // gone, or read since
+      await read(id, n)
     }
-    o.shown = got
-    o.report = parseReport(got.report)
-    await draw(o)
+    ahead = false
+  }
+  const boardRead = (): void => {
+    if (stopped) return
+    const now = new Map(cards().map(c => [c.id, c.status]))
+    for (const [id, s] of now) if (decidable(s) && statuses.get(id) !== s) queue.set(id, reads)
+    statuses = now
+    for (const id of [...copies.keys()]) if (!now.has(id) && !open.has(id)) copies.delete(id) // left the board
+    void readAhead()
   }
 
   const status = (o: Open, r: Result, clear = false): void => {
     o.result = r
     if (o.closed) return
     void o.panel.webview.postMessage({ type: 'status', kind: r.kind, label: KIND_LABEL[r.kind], text: r.text, busy: o.busy,
-      clear }).then(undefined, () => {})
+      clear, ...(clear ? { sent: o.sent } : {}) }).then(undefined, () => {})
   }
 
   // The cards with an action asking or running (a button, or a row's): the same card is never run twice at once.
@@ -139,9 +205,13 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     const ran = await taskCli(argsOf(action, t.id), ACTION_MS, takesText(action) ? text : undefined)
       .catch((e: unknown) => ({ reason: String(e) }))
     o.busy = false
+    const since = reads // a read begun before now may not have seen what this did
     const ok = 'exitCode' in ran && ran.exitCode === 0
     const result: Result = { kind: ok ? 'done' : 'failed', text: `${line}\n${said(action, ran)}`.trim() }
-    if (ok && takesText(action)) o.draft = '' // a failure keeps the text, to try again
+    if (ok && takesText(action)) { // a failure keeps the text, to try again
+      o.draft = ''
+      o.sent++
+    }
     if (o.closed) {
       const told = `#${t.id} ${label}: ${ok ? '済み' : '失敗'}。${ok ? said(action, ran).split('\n').pop() : output(ran).split('\n').find(l => l.startsWith('error: ')) ?? ''}`
       void (ok ? vscode.window.showInformationMessage(told) : vscode.window.showWarningMessage(told))
@@ -150,7 +220,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     }
     if (!ok) return
     await refresh().catch(() => {})
-    if (!o.closed) await load(o)
+    if (!o.closed) await load(o, since)
   }
 
   const receive = (o: Open, m: unknown): void => {
@@ -170,7 +240,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     } else if (msg.type === 'command') {
       const command = { goal: 'taskHub.task.goal', changes: 'taskHub.task.changes', log: 'taskHub.task.log' }[String(msg.name)]
       if (command) void vscode.commands.executeCommand(command, o.id)
-      else if (msg.name === 'reload' && !o.busy) void load(o)
+      else if (msg.name === 'reload' && !o.busy) void load(o, reads)
     }
   }
 
@@ -213,13 +283,14 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
         { modal: true, detail: stays ? `${line}\n\n${stays}` : line }, yes)
       if (answer !== yes) return
       const ran = await taskCli(argsOf(action, given), ACTION_MS).catch((e: unknown) => ({ reason: String(e) }))
+      const since = reads
       const ok = 'exitCode' in ran && ran.exitCode === 0
       const text = `#${given} ${label}: ${ok ? '済み' : '失敗'}\n${line}\n${said(action, ran)}`.trim()
       void (ok ? vscode.window.showInformationMessage(text) : vscode.window.showWarningMessage(text))
       if (!ok) return
       await refresh().catch(() => {})
       const have = open.get(given)
-      if (have && !have.busy && !have.closed) await load(have)
+      if (have && !have.busy && !have.closed) await load(have, since)
     })
   }
 
@@ -229,12 +300,13 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     const have = open.get(id)
     if (have) {
       have.panel.reveal()
-      if (!have.busy) await load(have)
+      if (!have.busy) await load(have, 0)
       return
     }
     const panel = vscode.window.createWebviewPanel(VIEW_TYPE, `#${id} 判断`, vscode.ViewColumn.Active,
       { enableScripts: true, localResourceRoots: [media], retainContextWhenHidden: true })
-    const o: Open = { id, panel, nonce: randomBytes(16).toString('hex'), closed: false, draft: '', busy: false, reading: 0 }
+    const o: Open = { id, panel, nonce: randomBytes(16).toString('hex'), closed: false, draft: '', sent: 0,
+      busy: false, reading: false, trouble: '', loads: 0, draws: 0 }
     open.set(id, o)
     const sub = panel.webview.onDidReceiveMessage((m: unknown) => receive(o, m))
     panel.onDidDispose(() => {
@@ -242,11 +314,16 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
       sub.dispose()
       if (open.get(id) === o) open.delete(id)
     })
-    await load(o)
+    await load(o, 0)
   }
 
   context.subscriptions.push(vscode.commands.registerCommand(DECIDE_COMMAND, openDecide),
     vscode.commands.registerCommand(START_COMMAND, rowAction('start')),
     vscode.commands.registerCommand(CANCEL_COMMAND, rowAction('cancel')),
-    { dispose: () => { for (const o of [...open.values()]) o.panel.dispose() } })
+    { dispose: () => {
+      stopped = true
+      queue.clear()
+      for (const o of [...open.values()]) o.panel.dispose()
+    } })
+  return boardRead
 }
