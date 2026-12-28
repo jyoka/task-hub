@@ -38,7 +38,8 @@ const validId = (id: string): boolean => /^\d{1,9}$/.test(id)
 const output = (r: Ran): string => 'reason' in r ? r.reason : `${r.stdout}${r.stderr}`.trim()
 
 // Registers the command taskHub.task.decide. `cards` gives the board's cards as last read, in the view's order; `refresh` reads the board
-// again from GitHub (the refresh button's); `events` reads events.jsonl; `taskCli` runs `task` (src/task.ts execTask; a fake one in tests).
+// again (`task list`, which asks GitHub after a board change; never --max-age 0, the refresh button's); `events` reads
+// events.jsonl; `taskCli` runs `task` (src/task.ts execTask; a fake one in tests).
 export const registerDecide = (context: vscode.ExtensionContext, cards: () => Card[], refresh: () => Promise<void>,
   events: () => Promise<string>, taskCli: Exec = execTask): void => {
   const open = new Map<string, Open>()

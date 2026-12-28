@@ -119,7 +119,8 @@ help: restart it with `launchctl kickstart -k gui/501/com.task-hub.watch`; if yo
 
 ### ボードの読み取りを共有する(`--max-age`)
 
-Claude Code の mod と Kiro の拡張は、窓ごとに 1 分おきに `task list` を実行します。窓が増えても GitHub への
+Claude Code の mod と Kiro の拡張は、窓ごとに 1 分おきに `task list` を実行します。Kiro の拡張は、手元のボードや
+実行の記録が変わったときにも実行します。窓が増えても GitHub への
 問い合わせが増えないように、`task list` は直近に読んだボードを共有します。
 
 - task-hub のコマンドが GitHub から開いているカードを読むと、`~/.local/state/task-hub/board-cache.json` に書きます。
