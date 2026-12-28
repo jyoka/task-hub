@@ -928,7 +928,7 @@ sequenceDiagram
 | `state/logs/<id>-check.log` | `cmd_check` | 人 | テキスト。Goldfish の出力(`Steps`)と段の行 |
 | `state/board-cache.json` | `fetch_items`(開いているカードを読んだとき) | `task list`、Kiro の拡張(Goal のタブ。`items[].content.body`) | `{key, fetched_at, items}` |
 | `state/task-rs/comments-<owner>_<repo>-<番号>.json` | `task-rs tui` だけ(`rust/src/main.rs` の `fetch_comments`。Issue のコメントを読めたとき) | `task-rs tui`(`saved_comments`。Issue の表示と判断の画面) | `{key: ["<owner>/<repo>", 番号], fetched_at, total, comments}`。`comments` は GitHub の返事のまま(新しい 100 件、古い順)。読めないときは、この控えと時刻を出す |
-| `state/task-rs/checks.json` | `task-rs tui` だけ(`rust/src/report.rs` の `save_checks`。判断の画面で `x` を押したとき。読んで 1 枚を変え、一時ファイルから置き換える) | `task-rs tui`(`load_checks`) | `{key: "<owner>/<repo>", cards: {id: {report, checked: [項目の文]}}}`。`report` はレポートのコメントの `createdAt`。`key` か `report` が今と違えばチェックなし。ロックはない。2 つの task-rs が同時に書くと片方のチェックが消えうる(見た目だけ)。どこにも送らない |
+| `state/task-rs/checks.json` | `task-rs tui` だけ(`rust/src/report.rs` の `save_checks`。判断の画面で `x` を押したか、チェックの箱の行をクリックしたとき。読んで 1 枚を変え、一時ファイルから置き換える) | `task-rs tui`(`load_checks`) | `{key: "<owner>/<repo>", cards: {id: {report, checked: [項目の文]}}}`。`report` はレポートのコメントの `createdAt`。`key` か `report` が今と違えばチェックなし。ロックはない。2 つの task-rs が同時に書くと片方のチェックが消えうる(見た目だけ)。どこにも送らない |
 | `state/board-cache.stale` | `gh()`(ボードを変える呼び出しのあと) | `cached_items` | UNIX 時刻 |
 | `state/board-meta.json` | `board()` | `task list`、task-rs の `list`(Review の列があるか)と `fetch`(id と欄の名前)、`rust/bench.py` は偽物を作る | `{key, at, board}` |
 | `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
@@ -1429,7 +1429,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 38. task-rs が動かす `task` は `merge <id>`、`start <id>`、`send-back <id> -`、`comment <id> -`、`open <id>` だけ(`open` 以外の `<id>` は
     数字だけ)。差し戻しとメモの文はいつも標準入力で、書いたまま(改行、日本語、引用符)渡す。空の文では動かない。`open` 以外は、番号と
     タイトルを全部出した確かめに、0.3 秒の静かな時間のあとの `y` で答えたときだけ、1 回動く。動かすカード、操作、文は、確かめを出した
-    ときに決まる。貼り付けた文は操作にならず、Lazygit も開かない。コメント欄の中では文になり、欄の外では捨てる。欄にいる間は、Esc の
+    ときに決まる。クリックは操作にも確かめの答えにもならない(動かすのはチェック、畳んだ見出し、PR の URL だけ)。
+    貼り付けた文は操作にならず、Lazygit も開かない。コメント欄の中では文になり、欄の外では捨てる。欄にいる間は、Esc の
     ほかのキーも操作にならない。書きかけの文はメモリだけに残り、残っている間の `q` は続けて 2 回で終わる。操作が失敗しても文は消えない。
     ターミナルが貼り付けの印(bracketed paste)を通さないときは、静かな時間と、続けて届いたキーを断ることだけが
     守る(Lazygit は `g` の直後の Enter を断る)。task-rs 自身が `gh` で呼ぶのは query と `pr view` だけで、GitHub に書かない

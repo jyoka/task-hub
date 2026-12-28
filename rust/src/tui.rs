@@ -13,10 +13,11 @@ use super::text_box::TextBox;
 use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-                                EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+                                EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+                                MouseEvent, MouseEventKind};
 use ratatui::crossterm::terminal::{enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen};
 use ratatui::crossterm::execute;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
@@ -25,8 +26,10 @@ use ratatui::{DefaultTerminal, Frame, Terminal};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
@@ -558,6 +561,15 @@ struct Head {
     rule: bool,
 }
 
+/// What a left click in the reader acts on. The actions (approve, send back, note) are not among them: only their
+/// keys and `y` run them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Spot {
+    Head(String),  // a heading of the Issue, by its key: opened or closed
+    Stop(Rc<str>), // an item or a folded section of the decision view, by its key: ticked, or opened or closed
+    Pr,            // the PR's URL in the decision view: opened in the browser
+}
+
 /// The Issue: its Goal from the local copy of the board, then its comments, oldest first, as last read from GitHub.
 /// Each comment has a rule and a heading; the newest Report is open, the others are one line until opened (`opened`
 /// says which the person opened or closed). An open comment shows its first section and the headings of the others,
@@ -810,6 +822,7 @@ struct Reader {
     bottom: usize, // the last top row that still fills the body, at the last draw
     right: usize,  // the last first column (the diff), at the last draw
     size: (u16, u16), // the body's width and height at the last draw
+    spots: Vec<(Rect, Spot)>, // where the last draw put what a click acts on; empty once the lines are made again
     comments: Option<Comments>, // the Issue's comments; None until the Issue or the decision view is first shown
     offset: i64,
     age: f64,                       // the local board's age at the last fill
@@ -828,7 +841,8 @@ impl Reader {
         let log = Pos { follow: true, ..Pos::default() }; // the log opens at its end
         Reader { task, gone: false, view, pos: [Pos::default(), Pos::default(), log, Pos::default()],
                  lines: vec![], rows: None, stale: true, log_path: String::new(), log_from: 0, log_seen: None, page: 1, bottom: 0, right: 0, size: (0, 0),
-                 comments: None, offset, age: 0.0, heads: vec![], folds: vec![], cursor: None, opened: HashMap::new(),
+                 spots: vec![], comments: None, offset, age: 0.0, heads: vec![], folds: vec![], cursor: None,
+                 opened: HashMap::new(),
                  issue_width: TEXT_MAX, decide: Decide::default(), decided: false, problem: None }
     }
 
@@ -881,6 +895,7 @@ impl Reader {
         self.age = age;
         self.heads.clear();
         self.folds.clear();
+        self.spots.clear();
         let t = &self.task;
         self.lines = match self.view {
             View::Issue => {
@@ -966,6 +981,22 @@ impl Reader {
         let Some(h) = self.cursor.and_then(|i| self.heads.get(i)).filter(|_| self.view == View::Issue) else { return };
         self.opened.insert(h.key.clone(), !h.open);
         self.fill(self.age);
+    }
+
+    /// A left click at this cell of the screen. A heading gets the cursor and opens or closes, an item gets it and is
+    /// ticked or unticked; on the PR's URL, returns it for the browser. Anywhere else, nothing.
+    fn click(&mut self, at: Position) -> Option<String> {
+        match self.spots.iter().find(|(area, _)| area.contains(at))?.1.clone() {
+            Spot::Head(key) => {
+                self.cursor = self.heads.iter().position(|h| h.key == key);
+                self.toggle();
+            }
+            Spot::Stop(key) => if self.decide.point(&key) {
+                if self.decide.on_fold() { self.toggle() } else { self.tick() }
+            },
+            Spot::Pr => return self.decide.pr(),
+        }
+        None
     }
 
     /// Opens every section of the open comments, or closes them all when all are open. The heading under the cursor
@@ -1095,6 +1126,21 @@ impl Reader {
             self.cursor = self.heads.iter().position(|h| shown(h.line));
         }
         let mark = self.cursor.and_then(|i| self.heads.get(i)).map(|h| h.line);
+        // where each thing to click is on the screen now: the part of its rows and columns inside the body
+        let spot = |row: usize, columns: Range<usize>, spot: &Spot| {
+            let y = row.checked_sub(p.top).filter(|y| *y < height)?;
+            let area = Rect::new(body.x + columns.start as u16, body.y + y as u16, columns.len() as u16, 1);
+            Some((area.intersection(body), spot.clone()))
+        };
+        self.spots = if self.view == View::Decide {
+            self.decide.spots.iter().filter_map(|(row, columns, s)| spot(*row, columns.clone(), s)).collect()
+        } else {
+            self.heads.iter().flat_map(|h| {
+                let first: usize = rows.iter().take(h.line).sum();
+                (first..first + rows[h.line]).filter_map(|row| spot(row, 0..width as usize, &Spot::Head(h.key.clone())))
+                    .collect::<Vec<_>>()
+            }).collect()
+        };
 
         let mut right = vec![];
         if self.gone {
@@ -1615,10 +1661,22 @@ impl App {
         }
     }
 
-    /// The wheel scrolls the reader (the terminal reports it only there), not behind a question.
-    fn mouse(&mut self, kind: MouseEventKind) {
+    /// The wheel scrolls the reader and a left click acts on what it is on (the terminal reports them only there), not
+    /// behind a question. A click never runs an action of the card: those have keys only.
+    fn mouse(&mut self, m: MouseEvent) {
         let Some(r) = self.reader.as_mut().filter(|_| self.confirm.is_none() && self.ask.is_none()) else { return };
-        match kind {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if m.modifiers.is_empty() => {
+                (self.alert, self.quit_asked) = (false, false); // as after a key
+                let url = r.click(Position::new(m.column, m.row));
+                let problem = r.problem.take();
+                if let Some(url) = url {
+                    self.status = open_url(&url);
+                }
+                if let Some(problem) = problem {
+                    self.warn(problem);
+                }
+            }
             MouseEventKind::ScrollDown => r.scroll(WHEEL),
             MouseEventKind::ScrollUp => r.scroll(-WHEEL),
             MouseEventKind::ScrollRight => r.sideways(SIDEWAYS as isize),
@@ -2008,7 +2066,7 @@ fn lazygit(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> std::io::
 
 fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     let mut app = App::new();
-    // the terminal reports the wheel in the reader only: on the board it keeps its own mouse selection
+    // the terminal reports the wheel and clicks in the reader only: on the board it keeps its own mouse selection
     let mut mouse = false;
     // a paste comes as one event, marked by the terminal: its letters are not keys
     execute!(std::io::stdout(), EnableBracketedPaste)?;
@@ -2037,7 +2095,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
                     }
                 }
                 Event::Paste(text) => app.paste(&text),
-                Event::Mouse(m) => app.mouse(m.kind),
+                Event::Mouse(m) => app.mouse(m),
                 _ => {}
             }
         }
@@ -2761,5 +2819,123 @@ mod tests {
             assert_eq!(app.status, "wait: task start 8 is still running");
             assert!(!app.quit && app.ask.is_none());
         }
+    }
+    /// The screen as the app draws it, and a left click on the cell where `text` starts, `right` columns further.
+    fn seen(app: &mut App, term: &mut Terminal<TestBackend>) -> Vec<String> {
+        screen(&term.draw(|f| app.draw(f)).unwrap().buffer.clone())
+    }
+
+    fn place(rows: &[String], text: &str, right: u16) -> Position {
+        let y = rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text}: {rows:#?}"));
+        Position::new(cols(&rows[y][..rows[y].find(text).unwrap()]) as u16 + right, y as u16)
+    }
+
+    fn click(app: &mut App, term: &mut Terminal<TestBackend>, text: &str, right: u16) -> Vec<String> {
+        let at = place(&seen(app, term), text, right);
+        press(app, at, MouseEventKind::Down(MouseButton::Left), KeyModifiers::NONE);
+        press(app, at, MouseEventKind::Up(MouseButton::Left), KeyModifiers::NONE);
+        seen(app, term)
+    }
+
+    fn press(app: &mut App, at: Position, kind: MouseEventKind, modifiers: KeyModifiers) {
+        app.mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers });
+    }
+
+    #[test]
+    fn a_click_on_the_decision_view_finds_what_was_drawn_there() {
+        use super::super::decision::tests::{decide, PR, REPORT};
+        let long = "long words ".repeat(12);
+        let mut app = app(vec![card(5, "In review")]);
+        let mut r = Reader::new(app.board[0].clone(), View::Decide, 0);
+        let mut c = comments(&[&REPORT.replace("second item", &format!("second item {long}SECOND-ROW"))]);
+        c.saved["key"] = serde_json::json!(["o/r", 5]);
+        (r.comments, r.decide) = (Some(c), decide("clicks"));
+        r.fill(0.0);
+        app.reader = Some(r);
+        let mut term = Terminal::new(TestBackend::new(130, 50)).unwrap();
+        let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+
+        // an item's box, then its text: ticked, and off again; the cursor goes there
+        let rows = click(&mut app, &mut term, "☐ second item", 0);
+        assert!(has(&rows, "▌ ☑ second item") && has(&rows, "☐ first item") && has(&rows, "· 1/2 checked"), "{rows:#?}");
+        let rows = click(&mut app, &mut term, "☑ second item", 8);
+        assert!(has(&rows, "▌ ☐ second item"), "{rows:#?}");
+        // the size of the PR and the title of its files open and close them
+        let rows = click(&mut app, &mut term, "3 files, +120", 0);
+        assert!(has(&rows, "▾ Files changed (3)") && has(&rows, "src/a.rs"), "{rows:#?}");
+        let rows = click(&mut app, &mut term, "▾ Files changed", 5);
+        assert!(has(&rows, "▸ Files changed (3)") && !has(&rows, "src/a.rs"), "{rows:#?}");
+        // the other sections too, and scrolled
+        let rows = click(&mut app, &mut term, "▸ Details", 0);
+        assert!(has(&rows, "▾ Details") && has(&rows, "DETAILS-TEXT"), "{rows:#?}");
+        let mut small = Terminal::new(TestBackend::new(130, 20)).unwrap();
+        seen(&mut app, &mut small);
+        app.key(KeyCode::End, false);
+        let rows = click(&mut app, &mut small, "▸ Learning route", 0);
+        assert!(app.reader.as_ref().unwrap().pos[View::Decide as usize].top > 0 && has(&rows, "▾ Learning route"), "{rows:#?}");
+        app.key(KeyCode::Home, false);
+
+        // nothing on these: the text, an item's later rows, right of the text's 100 columns, the box, the actions
+        let before = seen(&mut app, &mut term);
+        for (text, right) in [("SUMMARY", 0), ("SECOND-ROW", 0), ("☐ first item", 110), ("In review", 0), ("3 more to decide", 0),
+                              ("Comment on #5", 0), (" a Approve ", 1), (" s Send back ", 1), (" m Note ", 1), ("Esc back", 0)] {
+            assert_eq!(click(&mut app, &mut term, text, right), before, "{text}");
+            assert!(app.ask.is_none() && app.running.is_none() && !app.writing, "{text}");
+        }
+        // nor another button, a modifier, the release alone, or a click behind a question
+        let at = place(&before, "☐ first item", 0);
+        for (kind, modifiers) in [(MouseEventKind::Down(MouseButton::Right), KeyModifiers::NONE),
+                                  (MouseEventKind::Down(MouseButton::Left), KeyModifiers::ALT),
+                                  (MouseEventKind::Drag(MouseButton::Left), KeyModifiers::NONE),
+                                  (MouseEventKind::Up(MouseButton::Left), KeyModifiers::NONE)] {
+            press(&mut app, at, kind, modifiers);
+            assert_eq!(seen(&mut app, &mut term), before, "{kind:?}");
+        }
+        app.key(KeyCode::Char('a'), false);
+        assert!(app.ask.is_some());
+        press(&mut app, at, MouseEventKind::Down(MouseButton::Left), KeyModifiers::NONE);
+        assert!(app.ask.take().is_some());
+        assert_eq!(seen(&mut app, &mut term), before);
+
+        // the PR's URL, from its first column to its last, goes to the browser (not opened here)
+        let r = app.reader.as_mut().unwrap();
+        for (right, url) in [(0, Some(PR)), (cols(PR) as u16 - 1, Some(PR)), (cols(PR) as u16, None)] {
+            assert_eq!(r.click(place(&before, PR, right)).as_deref(), url, "{right}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_issue_opens_and_closes_the_heading_it_is_on() {
+        let report = "<!-- task-hub report -->\n\n## Report\n\nSUMMARY\n\n## Details\n\nDETAILS-TEXT\n\n## Please review\n\nREVIEW-TEXT";
+        let mut app = app(vec![Task { body: (1..=30).map(|n| format!("goal {n}\n\n")).collect(), ..card(5, "Ready") }]);
+        let mut r = Reader::new(app.board[0].clone(), View::Issue, 0);
+        r.comments = Some(comments(&[&format!("PERSON-START {}\n\nPERSON-END", "y ".repeat(60)), report]));
+        r.fill(0.0);
+        app.reader = Some(r);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+        seen(&mut app, &mut term);
+        app.key(KeyCode::End, false);
+        // not the first heading on screen, where the cursor is
+        let rows = click(&mut app, &mut term, "▸ Please review", 3);
+        assert!(has(&rows, "▾ Please review") && has(&rows, "▸ Details"), "{rows:#?}");
+        app.key(KeyCode::End, false);
+        assert!(has(&seen(&mut app, &mut term), "REVIEW-TEXT"));
+        let rows = click(&mut app, &mut term, "▾ Please review", 3);
+        assert!(has(&rows, "▸ Please review") && !has(&rows, "REVIEW-TEXT"), "{rows:#?}");
+        // a comment, on its author; its rule and its text do nothing
+        let rows = click(&mut app, &mut term, "▸ Comment · jyoka", 14);
+        assert!(has(&rows, "▾ Comment · jyoka") && has(&rows, "PERSON-END"), "{rows:#?}");
+        for text in ["PERSON-END", "────"] {
+            assert_eq!(click(&mut app, &mut term, text, 0), rows, "{text}");
+        }
+        let rows = click(&mut app, &mut term, "▾ Comment · jyoka", 0);
+        assert!(has(&rows, "▸ Comment · jyoka") && !has(&rows, "PERSON-END"), "{rows:#?}");
+        // the diff has nothing to click, whatever was there on the Issue
+        let at = place(&rows, "▸ Comment · jyoka", 0);
+        app.key(KeyCode::Char('d'), false);
+        let rows = seen(&mut app, &mut term);
+        press(&mut app, at, MouseEventKind::Down(MouseButton::Left), KeyModifiers::NONE);
+        assert_eq!(seen(&mut app, &mut term), rows);
     }
 }

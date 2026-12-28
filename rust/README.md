@@ -100,6 +100,7 @@ The reader stays on the task you opened it on. No key in it selects another card
 | ↑ ↓ (or j k), mouse wheel | Scroll one row (the wheel: three) |
 | PgUp, PgDn (or Space) | Scroll one screen |
 | Home, End | The beginning, the end |
+| Left click | On the Issue: open or close the comment or section whose heading you click. On the decision view, see [below](#the-decision-view) |
 | ← → | Scroll the diff sideways. Its lines are not wrapped or cut: the header shows the column |
 | i, d, l | Switch to the Issue, the diff, the log. Each keeps its place while the reader is open |
 | Enter | On the diff or the log: the decision view, or the Issue of a card that has none, as on the board |
@@ -129,7 +130,7 @@ are not shown. The Markdown is read as task-gpui reads it (`pulldown-cmark`, `sr
 breaks stay where the text has them, and a line without indent right under a list item is not part of the item. A table
 wider than the Issue has its widest columns cut (`…`); a table with too many columns wraps.
 
-The reader turns on the terminal's mouse reports so that the wheel scrolls. To select text with the mouse there, hold
+The reader turns on the terminal's mouse reports so that the wheel scrolls and clicks work. To select text with the mouse there, hold
 Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the mouse to the terminal.
 
 ### The decision view
@@ -160,9 +161,13 @@ says what `a` runs, or why the card cannot be approved.
 | n, p | The next, the previous checklist item or folded section. A cyan `▌` marks the one the keys act on |
 | x | Tick or untick the checklist item |
 | Enter, o | Open or close the folded section. On a checklist item, Enter does nothing and `o` is `task open` |
+| Left click | On a checklist item's first row (the one with its box): tick or untick it. On a folded section's title: open or close it. On the PR's size: open or close the changed files. On the PR's URL: open it in the browser |
 | i, d, l | The Issue, the diff, the log. Esc comes back to the decision view |
 | b | Open the PR this view names |
 | f | Fetch the board, and read the comments and the PR's size again |
+
+A click never approves, sends back or leaves a note, and does not enter the comment box: those have keys only. Every
+click has a key that does the same, for a terminal that sends no clicks.
 
 The ticks are for you, on this machine: they are kept in `~/.local/state/task-hub/task-rs/checks.json` and sent
 nowhere. They belong to one report, so a newer report starts with none. task-gpui keeps its own ticks.
