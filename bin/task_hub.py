@@ -236,7 +236,9 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "review_attempt",
             "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session", "session_role", "budget",
             "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits", "resume_why", "comments_since",
-            "undelivered", "drafts", "withheld"]
+            "undelivered", "drafts", "withheld", "display"]
+# display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
+# was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
 # link: the team's Issue (`task share`) as launch read it, so finish adds its Closes without asking GitHub again.
 # agent_pid, agent_started: the agent running now (its own process group, agent_process), so what is left of it can be
@@ -2309,7 +2311,7 @@ def check_slow(t):
     return reason
 
 
-# ---------- herdr ----------
+# ---------- displays: where you watch the runs ----------
 
 def herdr(*args):
     return run("herdr", *args)
@@ -2330,23 +2332,18 @@ def herdr_json(*args):
 
 
 def remember_where_asked(t, keep=False):
-    """When a task is registered or started inside herdr (/task, /chief in an agent's pane), note that workspace for its tab.
-
-    keep: a start does not replace the workspace the task was registered in.
-
-    Only HERDR_WORKSPACE_ID counts: outside herdr, `herdr pane current` answers with whatever pane has the focus.
-    The label is kept too, because herdr can hand the same id to another workspace after a restart.
-    """
-    ws = os.environ.get("HERDR_WORKSPACE_ID", "") if os.environ.get("HERDR_ENV") == "1" else ""
+    """When a task is registered or started inside a display (/task, /chief in an agent's pane), note that place for its
+    tab. keep: a start does not replace the place the task was registered in."""
     if keep and read_asked(t):  # a broken file is no workspace to keep
         return
-    info = herdr_json("workspace", "get", ws) if ws and herdr_available() else None
-    if info:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
-        write_atomic(ASKED / f"{t['id']}.json", json.dumps({"workspace": ws, "label": info["workspace"]["label"]}))
+    asked = next(filter(None, (d.here() for d in DISPLAYS)), None)
+    if asked:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
+        write_atomic(ASKED / f"{t['id']}.json", json.dumps(asked))
 
 
 def read_asked(t):
-    """The task's asked/<id>.json as {"workspace", "label"} (remember_where_asked), or {} when there is none.
+    """The task's asked/<id>.json as {"workspace", "label"} (remember_where_asked), or {} when there is none. One with
+    no `display` is herdr's (display_named).
     A file that is empty, cut short, or of another shape counts as none and is removed: one bad file must not
     block every start of the card (#47)."""
     f = ASKED / f"{t['id']}.json"
@@ -2384,18 +2381,139 @@ def task_workspace(t):
     return ""
 
 
-def close_herdr(t):
-    """Close this task's tab (or its own workspace). Only if it still carries this task's label: ids get reused."""
-    if not (t.get("tab") or t.get("workspace")) or not herdr_available():
-        return
-    if t.get("tab"):
-        info = herdr_json("tab", "get", t["tab"])
-        if info and info["tab"]["label"].startswith(f"#{t['id']} "):
-            herdr("tab", "close", t["tab"])
-    else:
-        info = herdr_json("workspace", "get", t["workspace"])
-        if info and info["workspace"]["label"].startswith(f"task {t['id']} "):
-            herdr("workspace", "close", t["workspace"])
+class Display:
+    """Where you watch the runs: the program a run's tab is opened in. herdr is one; another is another class with the
+    same methods, in DISPLAYS. The run flow (start_run, run_task, cleanup, sync) only calls these and names none.
+    (docs/architecture/designs/rex-migration.md)"""
+
+    name = ""  # in runs/<id>.json and asked/<id>.json as `display`
+
+    def here(self):
+        """The asked/<id>.json record of the place this process runs in, or None when that is not in this display."""
+        raise NotImplementedError
+
+    def available(self, asked):
+        """Whether a tab can be opened now. asked: the task's record (read_asked), {} when there is none."""
+        raise NotImplementedError
+
+    def open(self, t, asked, cwd, cmd):
+        """Open a place for the task's run and put its ids in t["tab"] and t["workspace"]. Returns what starts cmd in
+        it (start_run calls it once the run record is saved), or None when the run goes in the background."""
+        raise NotImplementedError
+
+    def close(self, t, asked):
+        """Close the place `open` made for t, only if it is still this task's: ids get reused."""
+        raise NotImplementedError
+
+    def where(self, t):
+        """The place of t's run, in words."""
+        return f"{self.name} tab {t['tab']}" if t["tab"] else f"{self.name} workspace {t['workspace']}"
+
+
+class HerdrDisplay(Display):
+    """The run itself goes in the tab, so closing the tab ends it."""
+
+    name = "herdr"
+
+    def here(self):
+        """Only HERDR_WORKSPACE_ID counts: outside herdr, `herdr pane current` answers with whatever pane has the focus.
+        The label is kept too, because herdr can hand the same id to another workspace after a restart."""
+        ws = os.environ.get("HERDR_WORKSPACE_ID", "") if os.environ.get("HERDR_ENV") == "1" else ""
+        info = herdr_json("workspace", "get", ws) if ws and herdr_available() else None
+        return {"workspace": ws, "label": info["workspace"]["label"]} if info else None
+
+    def available(self, asked):
+        return herdr_available()
+
+    def open(self, t, asked, cwd, cmd):
+        home_ws = task_workspace(t)
+        if home_ws:  # a tab next to where you work on this repo
+            r = herdr("tab", "create", "--workspace", home_ws, "--cwd", cwd, "--label",
+                      f"#{t['id']} {t['title']}"[:40], "--no-focus")
+        else:
+            r = herdr("workspace", "create", "--cwd", cwd, "--label",
+                      f"task {t['id']} · {t['repo'].split('/')[-1]}: {t['title']}"[:60], "--no-focus")
+        if r.returncode != 0:
+            raise RuntimeError(f"herdr could not open a {'tab' if home_ws else 'workspace'}: {r.stderr.strip()[-200:]}")
+        res = json.loads(r.stdout)["result"]
+        t["workspace"] = res["root_pane"]["workspace_id"]
+        t["tab"] = res["tab"]["tab_id"] if home_ws else ""
+        return lambda: self.start(t, res["root_pane"]["pane_id"], cmd)
+
+    def start(self, t, pane, cmd):
+        """Type cmd into the pane through a launcher, and see that it began."""
+        # the pane's shell starts with the herdr server's environment, not ours: a small launcher
+        # carries over what the run depends on (config/data under HOME, agents on PATH, settings, [runner] pass_env)
+        names = ("HOME", "PATH", *pass_env())
+        keep = {k: v for k, v in os.environ.items()
+                if k in names or k.startswith(("TASK_", "GIT_AUTHOR_", "GIT_COMMITTER_"))}
+        launcher = DATA / "run" / f"{t['id']}.sh"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.touch(mode=0o600)
+        launcher.chmod(0o600)  # it may hold API keys
+        # it may hold API keys: gone once read. Already gone: task-hub gave up on this start, so it must not run
+        launcher.write_text("#!/bin/sh\nrm " + shlex.quote(str(launcher)) + " || exit 1\n"
+                            "exec " + shlex.join(["env", *(f"{k}={v}" for k, v in keep.items()), *cmd]) + "\n")
+        herdr("pane", "run", pane, shlex.join(["sh", str(launcher)]))
+        # the run has begun once the launcher removed itself: a file, not the pane's screen, where a redraw or a
+        # flood of output can hide the run's first line (#43). A brand-new shell can swallow the Enter while it is
+        # still starting up: one more Enter, then give up
+        for retry in (False, True):
+            if retry:
+                herdr("pane", "send-keys", pane, "enter")
+            end = time.time() + HERDR_START_SECONDS
+            while launcher.exists() and time.time() < end:
+                time.sleep(0.2)
+            if not launcher.exists():
+                break
+        else:
+            # whoever removes the launcher first decides: the run, which then goes on, or this, after which it never can
+            with contextlib.suppress(FileNotFoundError):
+                launcher.unlink()
+                raise RuntimeError(f"the run did not start in {self.where(t)}")
+
+    def close(self, t, asked):
+        """The task's tab, or its own workspace. Only if it still carries this task's label."""
+        if not herdr_available():
+            return
+        if t.get("tab"):
+            info = herdr_json("tab", "get", t["tab"])
+            if info and info["tab"]["label"].startswith(f"#{t['id']} "):
+                herdr("tab", "close", t["tab"])
+        else:
+            info = herdr_json("workspace", "get", t["workspace"])
+            if info and info["workspace"]["label"].startswith(f"task {t['id']} "):
+                herdr("workspace", "close", t["workspace"])
+
+
+DISPLAYS = (HerdrDisplay(),)  # in the order they are asked `here`
+
+
+def display_named(name):
+    """The display of a record's `display`, or None for one this task-hub does not know. A record without a name is
+    herdr's: it was the only one when the name was not written."""
+    return next((d for d in DISPLAYS if d.name == (name or HerdrDisplay.name)), None)
+
+
+def display_for(t):
+    """The display to open the task's run in: the one it was asked for in, or herdr when that was noted nowhere.
+    None when it cannot be used now: the run then goes in the background."""
+    asked = read_asked(t)
+    display = display_named(asked.get("display"))
+    return display if display and display.available(asked) else None
+
+
+def close_display(t):
+    """Close what t's run was opened in (t: its run record), if anything."""
+    if t.get("tab") or t.get("workspace"):
+        display = display_named(t.get("display"))
+        if display:
+            display.close(t, read_asked(t))
+
+
+def run_place(t):
+    """Where to watch the run just started: its tab or workspace, else its log."""
+    return display_named(t["display"]).where(t) if t["workspace"] else home(t["log"])
 
 
 # ---------- starting a run ----------
@@ -2885,7 +3003,7 @@ def launch(t):
 
 
 def start_run(t, status=""):
-    """Start `task _run <number>` in a herdr tab or workspace (in place of the run's last one), or as a background
+    """Start `task _run <number>` in the task's display (in place of the run's last tab there), or as a background
     process: for launch, and for relaunch when a run is resumed. status: the card's new Status, set once the run
     record is saved and before the run begins (launch); the card of a resumed run stays where it is."""
     cmd = [sys.executable, str(BIN), "_run", t["id"]]  # alive() and task-rs know a run by this command
@@ -2893,56 +3011,17 @@ def start_run(t, status=""):
     # with [sandbox] on, your shell, its prompt, and the run itself stay out of the worktree: a git-aware prompt (or
     # gh) there would run git as you on the config the agent can write
     here = wt if sandbox_mode() == "off" else DATA
-    t["workspace"], t["tab"] = "", ""
-    if herdr_available():
-        close_herdr(load_run(t["id"]))  # a re-run replaces this task's old tab or workspace, never anyone else's
-        home_ws = task_workspace(t)
-        if home_ws:  # a tab next to where you work on this repo
-            r = herdr("tab", "create", "--workspace", home_ws, "--cwd", here, "--label",
-                      f"#{t['id']} {t['title']}"[:40], "--no-focus")
-        else:
-            r = herdr("workspace", "create", "--cwd", here, "--label",
-                      f"task {t['id']} · {t['repo'].split('/')[-1]}: {t['title']}"[:60], "--no-focus")
-        if r.returncode != 0:
-            raise RuntimeError(f"herdr could not open a {'tab' if home_ws else 'workspace'}: {r.stderr.strip()[-200:]}")
-        res = json.loads(r.stdout)["result"]
-        t["workspace"] = res["root_pane"]["workspace_id"]
-        t["tab"] = res["tab"]["tab_id"] if home_ws else ""
+    close_display(load_run(t["id"]))  # a re-run replaces this task's old tab or workspace, never anyone else's
+    t["display"], t["workspace"], t["tab"] = "", "", ""
+    display, begin = display_for(t), None
+    if display:
+        begin = display.open(t, read_asked(t), here, cmd)
+        t["display"] = display.name
     save_run(t)  # saved before the run starts: the run reads it, then records its pid
     if status:
         set_status(t, status)
-    if t["workspace"]:
-        # the pane's shell starts with the herdr server's environment, not ours: a small launcher
-        # carries over what the run depends on (config/data under HOME, agents on PATH, settings, [runner] pass_env)
-        names = ("HOME", "PATH", *pass_env())
-        keep = {k: v for k, v in os.environ.items()
-                if k in names or k.startswith(("TASK_", "GIT_AUTHOR_", "GIT_COMMITTER_"))}
-        launcher = DATA / "run" / f"{t['id']}.sh"
-        launcher.parent.mkdir(parents=True, exist_ok=True)
-        launcher.touch(mode=0o600)
-        launcher.chmod(0o600)  # it may hold API keys
-        # it may hold API keys: gone once read. Already gone: task-hub gave up on this start, so it must not run
-        launcher.write_text("#!/bin/sh\nrm " + shlex.quote(str(launcher)) + " || exit 1\n"
-                            "exec " + shlex.join(["env", *(f"{k}={v}" for k, v in keep.items()), *cmd]) + "\n")
-        pane = res["root_pane"]["pane_id"]
-        herdr("pane", "run", pane, shlex.join(["sh", str(launcher)]))
-        # the run has begun once the launcher removed itself: a file, not the pane's screen, where a redraw or a
-        # flood of output can hide the run's first line (#43). A brand-new shell can swallow the Enter while it is
-        # still starting up: one more Enter, then give up
-        for retry in (False, True):
-            if retry:
-                herdr("pane", "send-keys", pane, "enter")
-            end = time.time() + HERDR_START_SECONDS
-            while launcher.exists() and time.time() < end:
-                time.sleep(0.2)
-            if not launcher.exists():
-                break
-        else:
-            # whoever removes the launcher first decides: the run, which then goes on, or this, after which it never can
-            with contextlib.suppress(FileNotFoundError):
-                launcher.unlink()
-                raise RuntimeError("the run did not start in herdr "
-                                   f"{'tab ' + t['tab'] if t['tab'] else 'workspace ' + t['workspace']}")
+    if begin:
+        begin()
     else:
         start_logged(cmd, here, t["log"])
 
@@ -5554,7 +5633,7 @@ def run_task(t, say):
     """The run of cmd_run, from the setup to the card's new Status; a resumed one (relaunch), from its stage."""
     wt = Path(t["worktree"])
     if sandbox_mode() != "off":
-        os.chdir(DATA)  # nothing of task-hub's own (gh, herdr) runs in the folder the agent writes
+        os.chdir(DATA)  # nothing of task-hub's own (gh, a display's CLI) runs in the folder the agent writes
     stage, why = t.get("resume_stage") or "", t.get("resume_why") or t.get("interrupted") or "the run process is gone"
     uncounted = bool(t.get("resume_why"))  # after a usage limit, or its agent never ran: no resume of MAX_RESUMES
     if stage:  # read once: whatever starts `_run` again next must say so again
@@ -5673,9 +5752,9 @@ def run_task(t, say):
     if status == IN_REVIEW and (t.get("tab") or t.get("workspace")):  # nothing more to see here: `task log` keeps it
         say(f"== task {t['id']} is now {status}. Closing this tab; `task log {t['id']}` has the output.")
         closing = dict(t)
-        t["tab"] = t["workspace"] = ""
-        save_run(t)  # forget the ids first: herdr may give them to someone else's tab later
-        close_herdr(closing)  # this process ends with its tab
+        t["display"] = t["tab"] = t["workspace"] = ""
+        save_run(t)  # forget the ids first: they may be given to someone else's tab later
+        close_display(closing)  # this process ends with its tab
         return
     say(f"== task {t['id']} is now {status}. This pane stays open; `task done {t['id']}` closes it.")
 
@@ -5879,14 +5958,14 @@ def repo_setting_lines(repos):
 
 
 def cleanup(t):
-    """Close this task's herdr tab or workspace, remove its worktree and its local branch (only ones task-hub made).
+    """Close this task's tab or workspace, remove its worktree and its local branch (only ones task-hub made).
 
     The branch on GitHub is the PR's: delete_merged_branch deletes it when the card is Done because its PR was
     merged, before this. The local one would only pile up in task-hub's clone.
     Returns "" when done, else what is left: the run record then stays, so the next check tries again.
     """
     t = {**t, **load_run(t["id"])}  # remove the saved run's resources, even if the card's settings changed
-    close_herdr(t)
+    close_display(t)
     with contextlib.suppress(RuntimeError):  # what a cut-short agent left running must not write on in its worktree
         stop_left_commands(t, lambda _line: None)
     if sandbox_mode() == "off":
@@ -7166,7 +7245,7 @@ def sync(started_here=False):
     open_ = tasks()
     queued = {e["id"] for e in read_queue()} if merge["queue"] else set()
     # a card that left the open columns (GitHub moves it to Done when its Issue closes, e.g. the PR
-    # was merged) no longer needs its worktree or herdr workspace: clean up from local state only
+    # was merged) no longer needs its worktree or tab: clean up from local state only
     all_ = None  # every card, Done ones too: read once, and only when a run's card left the open columns
     for f in RUNS.glob("*.json") if RUNS.exists() else []:
         t = {"id": f.stem, **load_run(f.stem)}
@@ -7314,9 +7393,7 @@ def sync(started_here=False):
                 set_status(t, BLOCKED, reason=f"could not start: {str(e)[:300]}")
                 lines.append(f"error: task {t['id']} could not start: {e}")
                 continue
-        started.append({"id": t["id"], "agent": t["agent"],
-                        "where": f"herdr tab {t['tab']}" if t["tab"] else
-                        f"herdr workspace {t['workspace']}" if t["workspace"] else home(t["log"])})
+        started.append({"id": t["id"], "agent": t["agent"], "where": run_place(t)})
         if card_readiness(t, readiness) == "warn" and t.get("readiness") not in ("GO", "research"):  # only said
             why = f"started without a GO for its current Goal: {READINESS_WHY[t.get('readiness') or 'unknown']}"
             emit(t, "readiness", reason=why)

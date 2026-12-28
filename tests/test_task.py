@@ -5,6 +5,8 @@
 - The agent is a fake CLI whose behaviour is chosen by a MODE word in the task's goal.
 - herdr is disabled (TASK_HERDR=0): runs use the background-process path, except in tests that call
   use_herdr(), which put a fake herdr (workspaces, tabs, panes in one JSON file) on PATH.
+- What herdr and Rex set in their panes (OUTSIDE_DISPLAY) is taken out of the environment, and TASK_REX=0 is set:
+  the owner runs these tests inside Rex, and they must not open a tab there.
 """
 import contextlib
 import datetime
@@ -12,6 +14,7 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -44,6 +47,7 @@ GROUP_SHELL = BIN.parent.parent / "worker" / "group-shell"  # what pi's and Clau
 KIRO_HOOK = BIN.parent.parent / "kiro" / "task-events-since"
 KIRO_WATCH = BIN.parent.parent / "kiro" / "task-events-watch"
 KIRO_WORKFLOW = BIN.parent.parent / "kiro" / "workflows" / "task-hub-events.workflow.json"
+OUTSIDE_DISPLAY = ("REX_", "OSC7577_TOKEN", "HERDR_")  # what Rex and herdr set in the panes these tests are run from
 UNEXPECTED_MOVE = "not in StatusLifecycle.transitions"  # set_status's warning
 SANDBOX_USER = os.environ.get("TASK_TEST_SANDBOX_USER", "task-agent")  # tests/test_task.py runs as it when it can
 
@@ -1495,6 +1499,12 @@ def read_pty_until_exit(master, p, timeout):
 
 class TaskTest(unittest.TestCase):
     def setUp(self):
+        # out of this process too, not only self.env: some tests call task_hub.py's functions in it
+        outside = unittest.mock.patch.dict(os.environ, {"TASK_REX": "0"})
+        outside.start()
+        self.addCleanup(outside.stop)
+        for name in [k for k in os.environ if k.startswith(OUTSIDE_DISPLAY)]:
+            del os.environ[name]
         self.tmp = tempfile.TemporaryDirectory()
         root = self.root = Path(self.tmp.name)
         self.db = root / "gh.json"
@@ -4290,6 +4300,82 @@ wait
         self.wait(tid)
         self.assertIn(old_tab, self.herdr_db()["closed"])
         self.assertNotEqual(self.run_state(tid)["tab"], old_tab)
+
+    def test_records_without_a_display_are_herdrs(self):
+        # runs/ and asked/ files written before `display` was in them: their tabs are still found and closed
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        tid = self.new("stuck")
+        asked = self.root / ".local/state/task-hub/asked" / f"{tid}.json"
+        asked.parent.mkdir(parents=True, exist_ok=True)
+        asked.write_text(json.dumps({"workspace": "w2", "label": "別のプロジェクト"}))
+        run_file = self.root / ".local/state/task-hub/runs" / f"{tid}.json"
+
+        def blocked_run():
+            self.task("start", tid)
+            self.assertEqual(self.wait(tid), "Blocked")
+            self.wait_ended(tid)
+            state = self.run_state(tid)
+            self.assertTrue(state["tab"].startswith("w2:t"))
+            self.assertEqual(state.pop("display"), "herdr")
+            run_file.write_text(json.dumps(state))
+            return state["tab"]
+
+        first = blocked_run()
+        second = blocked_run()  # a new start closes the old record's tab
+        self.assertEqual(self.herdr_db()["closed"], [first])
+        self.task("done", tid)  # and so does the cleanup
+        self.assertEqual(self.herdr_db()["closed"], [first, second])
+
+    def test_a_tab_of_another_display_is_not_closed_in_herdr(self):
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        tid = self.new_in_herdr("w2", "stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        state = self.run_state(tid)
+        (self.root / ".local/state/task-hub/runs" / f"{tid}.json").write_text(json.dumps({**state, "display": "other"}))
+        self.task("done", tid)
+        self.assertEqual(self.herdr_db()["closed"], [])
+
+    def test_the_run_flow_names_no_display(self):
+        task = self.hub_module()
+        for flow in (task.start_run, task.run_task, task.cleanup, task.sync):
+            with self.subTest(flow.__name__):
+                self.assertNotRegex(inspect.getsource(flow), "(?i)herdr")
+
+    def test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes(self):
+        import bench
+        import durable_bench
+        import live_board
+        import media
+        pane = {"REX_BLOCK": "b1", "REX_SERVER": "unix:///tmp/rex.sock", "REX_BIN_DIR": "/opt/rex", "REX_APP": "1",
+                "OSC7577_TOKEN": "token", "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_PANE_ID": "w1:p1"}
+
+        def folder(name):
+            (self.root / name).mkdir()
+            return self.root / name
+
+        with unittest.mock.patch.dict(os.environ, {**pane, "TASK_HUB_LIVE_TOKEN": "t"}):
+            os.environ.pop("TASK_REX", None)
+            hub = TaskTest("task")
+            self.addCleanup(hub.doCleanups)
+            hub.setUp()
+            self.addCleanup(hub.tearDown)
+            in_process = dict(os.environ)
+            hub.doCleanups()  # the pane's variables are back for the others
+            self.assertEqual(os.environ["REX_BLOCK"], "b1")
+            opts = types.SimpleNamespace(pi_dir=self.root / "pi-dir", fake=True, node="node", model="m", thinking="off",
+                                         pi="pi")
+            with unittest.mock.patch.object(durable_bench.Box, "config", lambda _box: ""):
+                box = durable_bench.Box(folder("durable"), {"id": "t"}, opts)
+            envs = {"test_task.py": hub.env, "test_task.py, in its own process": in_process,
+                    "bench.py": bench.Sandbox(folder("bench"), 1, []).env, "durable_bench.py": box.env,
+                    "live_board.py": live_board.environment(self.root / "live"),
+                    "media.py": media.World(folder("media")).env}
+        for name, env in envs.items():
+            with self.subTest(name):
+                self.assertEqual([k for k in env if k.startswith(OUTSIDE_DISPLAY)], [])
+                self.assertEqual(env.get("TASK_REX"), "0")
 
     def test_list_reads_the_board_and_starts_nothing(self):
         tid = self.new("ok")

@@ -32,6 +32,17 @@ print("stand-in agent: done")
 '''
 
 
+def environment(home):
+    """What gh and bin/task run with: this HOME and token, and nothing herdr or Rex set in the pane this is run from."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "REX_", "OSC7577_TOKEN"))}
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "GH_TOKEN": os.environ["TASK_HUB_LIVE_TOKEN"],
+                "TASK_HERDR": "0", "TASK_REX": "0", "TASK_NO_UPDATE_NOTIFIER": "1", "GIT_AUTHOR_NAME": "task-hub ci",
+                "GIT_AUTHOR_EMAIL": "ci@example.com", "GIT_COMMITTER_NAME": "task-hub ci",
+                "GIT_COMMITTER_EMAIL": "ci@example.com", "GIT_CONFIG_GLOBAL": str(home / ".gitconfig")})
+    env.pop("PYTHONUTF8", None)  # bin/task turns it on itself
+    return env
+
+
 def main():
     need = ["TASK_HUB_LIVE_TOKEN", "TASK_HUB_LIVE_PROJECT", "TASK_HUB_LIVE_ISSUES", "TASK_HUB_LIVE_REPO"]
     missing = [k for k in need if not os.environ.get(k)]
@@ -46,11 +57,7 @@ def main():
         f"[board]\nproject = {os.environ['TASK_HUB_LIVE_PROJECT']}\nissues = {os.environ['TASK_HUB_LIVE_ISSUES']}\n\n"
         f"[runner]\nagent = live\nparallel = 1\nreviewer = off\n\n[agents]\nlive = {Path(sys.executable).as_posix()} {agent.as_posix()} {{prompt}}\n",
         encoding="utf-8")
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "GH_TOKEN": os.environ["TASK_HUB_LIVE_TOKEN"],
-           "TASK_HERDR": "0", "TASK_NO_UPDATE_NOTIFIER": "1", "GIT_AUTHOR_NAME": "task-hub ci",
-           "GIT_AUTHOR_EMAIL": "ci@example.com", "GIT_COMMITTER_NAME": "task-hub ci",
-           "GIT_COMMITTER_EMAIL": "ci@example.com", "GIT_CONFIG_GLOBAL": str(home / ".gitconfig")}
-    env.pop("PYTHONUTF8", None)  # bin/task turns it on itself
+    env = environment(home)
 
     def run(*args, check=True):
         r = subprocess.run(args, env=env, capture_output=True, encoding="utf-8", errors="replace",

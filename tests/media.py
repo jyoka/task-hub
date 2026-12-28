@@ -197,7 +197,8 @@ class World:
                   "GIT_CONFIG_NOSYSTEM": "1"}
         keep = ("PATH", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL")
         self.env = {**{k: os.environ[k] for k in keep if k in os.environ}, **git_id, "HOME": str(root),
-                    "TZ": "UTC", "TASK_GH": str(root / "gh"), "TASK_HERDR": "0", "TASK_TEST_GH_DB": str(self.db),
+                    "TZ": "UTC", "TASK_GH": str(root / "gh"), "TASK_HERDR": "0", "TASK_REX": "0",
+                    "TASK_TEST_GH_DB": str(self.db),
                     "TASK_CLONE_URL": f"file://{root}/origins/{{repo}}.git", "TASK_MEDIA_GATES": str(self.gates),
                     "TASK_NO_UPDATE_NOTIFIER": "1",
                     "TASK_CHECKS_GRACE_SECONDS": "0"}

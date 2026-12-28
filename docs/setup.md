@@ -21,6 +21,7 @@ Windows では、[windows.md](windows.md) だけで進められます(インス�
 - ログイン済みのエージェント CLI が 1 つ以上: `claude`、`codex`、`pi`、`kiro-cli`。[agents.md](agents.md) を参照してください
 - 任意: 起動中の herdr。あると、各実行が herdr サイドバーに専用のワークスペースを持ちます。
   herdr がない場合、実行はバックグラウンドで行われ、`task log <id>` で進行を追います
+- 任意: Rex。ターミナルを Ghostty や herdr から Rex に移す手順と、iPad などからつなぐ手順は [rex.md](rex.md) にあります
 - 任意: `fzf`。`task start` で矢印キーの選択リストを使うためのものです(ない場合は番号付きメニュー)
 
 ## 0.4 から 0.5 に上げるとき

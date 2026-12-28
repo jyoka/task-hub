@@ -268,11 +268,14 @@ class Box:
         cfg = self.home / ".config" / "task-hub" / "config.ini"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(self.config(), encoding="utf-8")
-        # nothing of the caller's task-hub, GitHub, Claude Code or pi settings: they could point outside this HOME
+        # nothing of the caller's task-hub, GitHub, Claude Code, herdr, Rex or pi settings: they could point outside
+        # this HOME
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("TASK_", "XDG_", "CLAUDE_", "GH_", "GITHUB_", "HERDR_", "PI_", "BENCH_"))}
+                    if not k.startswith(("TASK_", "XDG_", "CLAUDE_", "GH_", "GITHUB_", "HERDR_", "REX_",
+                                        "OSC7577_TOKEN", "PI_", "BENCH_"))}
         self.env.update(HOME=str(self.home), TASK_GH=str(fakebin / "gh"), TASK_TEST_GH_DB=str(self.db),
-                        TASK_HERDR="0", TASK_NO_UPDATE_NOTIFIER="1", TASK_CHECKS_GRACE_SECONDS="0",
+                        TASK_HERDR="0", TASK_REX="0", TASK_NO_UPDATE_NOTIFIER="1",
+                        TASK_CHECKS_GRACE_SECONDS="0",
                         TASK_CLONE_URL=f"file://{root}/origins/{{repo}}.git", PATH=f"{fakebin}:{os.environ['PATH']}",
                         GIT_AUTHOR_NAME="bench", GIT_AUTHOR_EMAIL="bench@example.invalid",
                         GIT_COMMITTER_NAME="bench", GIT_COMMITTER_EMAIL="bench@example.invalid",
