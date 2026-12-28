@@ -393,12 +393,16 @@ installs it: it follows only `v1.2.3` tags, so other task-hub users do not get t
 ```sh
 uname -m    # must print arm64
 gh release download task-rs-v0.4.0 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
-  -O ~/.local/bin/task-rs --clobber
-chmod +x ~/.local/bin/task-rs
+  -O ~/.local/bin/task-rs.new --clobber &&
+  chmod +x ~/.local/bin/task-rs.new &&
+  mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs
 task-rs fetch && task-rs tui
 ```
 
-To update, run the same `gh release download` with the newer tag. If macOS refuses to open it, run
+To update, run the same steps with the newer tag. Do not download straight onto `~/.local/bin/task-rs`: if the old
+version is still running (an open `task-rs tui`), macOS kills the new one at start (`Killed: 9`, exit code 137).
+If that happened, run `cp ~/.local/bin/task-rs ~/.local/bin/task-rs.new && mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs`.
+An open `task-rs tui` stays on the old version until you restart it. If macOS refuses to open the new one, run
 `xattr -d com.apple.quarantine ~/.local/bin/task-rs` once.
 
 task-rs needs task-hub's config (`~/.config/task-hub/config.ini`) and `gh` logged in on that Mac.
