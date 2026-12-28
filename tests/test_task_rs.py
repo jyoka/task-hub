@@ -33,6 +33,8 @@ if not WINDOWS:
     import pty
     import struct
     import termios
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_task  # its fakes; the module, not the class, so that its tests do not run here again
 
 ENTER_ALT, LEAVE_ALT, SHOW_CURSOR = "\x1b[?1049h", "\x1b[?1049l", "\x1b[?25h"
 ROWS, COLS = 40, 140
@@ -250,11 +252,14 @@ class TuiCase(unittest.TestCase):
 
     # ---------- the terminal ----------
 
+    def env(self):
+        return {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
+                "TASK_GH": str(self.tmp / "gh"), "TASK_RS_TASK": str(self.tmp / "task"), "LANG": "en_US.UTF-8",
+                "TMPDIR": str(self.tmp)}
+
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
         """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
-        env = {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
-               "TASK_GH": str(self.tmp / "gh"), "TASK_RS_TASK": str(self.tmp / "task"), "LANG": "en_US.UTF-8",
-               "TMPDIR": str(self.tmp)}
+        env = self.env()
         argv = [str(self.binary), "tui"]
         if then_stty:
             argv = ["/bin/sh", "-c", f'"$0" tui; echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
@@ -1389,10 +1394,10 @@ class DecisionViewTest(DecisionViewCase):
 
 
 FAKE_TASK = r"""#!/bin/sh
-# a fake task: notes its arguments and its process group, waits while $T/wait is there, prints $T/out, exits with $T/code
+# a fake task: notes its arguments, its stdin and its process group, waits while $T/wait is there, prints $T/out, exits with $T/code
 echo "$*" >> "$T/calls"
 echo "$$ $(ps -o pgid= -p $$)" > "$T/group"
-if [ -t 0 ]; then echo "stdin is the terminal" >> "$T/calls"; fi
+if [ -t 0 ]; then echo "stdin is the terminal" >> "$T/calls"; else cat > "$T/stdin"; fi
 while [ -f "$T/wait" ]; do sleep 0.1; done
 if [ -f "$T/board" ]; then cp "$T/board" "$T/../home/.local/state/task-hub/board-cache.json"; fi
 if [ -f "$T/out" ]; then cat "$T/out"; else echo "ok: $*"; fi || echo "could not print" >> "$T/calls"
@@ -1403,8 +1408,9 @@ PASTE = "\x1b[200~{}\x1b[201~"  # a bracketed paste, as a terminal sends it
 
 
 class ActionsTest(DecisionViewCase):
-    """`a` on the decision view approves its card through the `task` CLI, once, and only after a `y` that a person
-    typed. Pasted text is never a key."""
+    """`a` on the decision view approves its card through the `task` CLI, `s` sends it back with the text of the comment
+    box, and `m` leaves that text as a note: once, and only after a `y` that a person typed. Pasted text is never a
+    key: in the box it is text, elsewhere nothing."""
 
     def setUp(self):
         super().setUp()
@@ -1434,16 +1440,16 @@ class ActionsTest(DecisionViewCase):
         self.press("\r")
         self.wait_screen("3 files, +120 −40")
 
-    def ask(self, command):
-        """`a`, the question for this command, and the quiet time after it."""
-        self.press("a")
+    def ask(self, command, key="a"):
+        """The key, the question for this command, and the quiet time after it."""
+        self.press(key)
         self.wait_screen("y yes · n or Esc no")
         self.assertIn(command, self.screen.text())
         self.settle(0.5)
 
     def test_nothing_runs_before_y_and_then_task_merge_runs_once_and_the_next_card_opens(self):
         self.open_first()
-        self.wait_screen(" a Approve   task merge 5")
+        self.wait_screen("a runs task merge 5")
         self.ask("task merge 5")
         self.assertIn("#5 Alpha", self.body())
         for key in ("\r", "Y", "a", "q", " "):  # none of them is a yes
@@ -1473,7 +1479,7 @@ class ActionsTest(DecisionViewCase):
         self.assertEqual(pid, group)
 
         # the last one: back to the board, which says what happened
-        self.wait_screen("a Approve   task merge 6")
+        self.wait_screen("a runs task merge 6")
         self.ask("task merge 6")
         self.press("y")
         self.wait_screen(" Board ")
@@ -1498,7 +1504,7 @@ class ActionsTest(DecisionViewCase):
         self.press("\x1b")
         self.wait_screen(" Board ")
         self.press("j\r")
-        self.wait_screen("a Approve (Ready)   task start 8")
+        self.wait_screen("a runs task start 8")
         self.ask("task start 8")
         self.assertIn("#8 Delta", self.body())
         # as task start does, the fake writes the board: the card has moved
@@ -1525,7 +1531,7 @@ class ActionsTest(DecisionViewCase):
         self.assertIn(" Board ", self.screen.text())
         # on the decision view, where a asks
         self.press("\r")
-        self.wait_screen("a Approve   task merge 5")
+        self.wait_screen("a runs task merge 5")
         self.press(PASTE.format("a\ry\rg\r"))
         self.wait_screen("paste ignored", self.status)
         self.assertNotIn("y yes", self.screen.text())
@@ -1583,6 +1589,120 @@ class ActionsTest(DecisionViewCase):
         self.assertEqual(self.ran(), ["merge 5", "merge 5"])
         self.assertEqual(self.quit(), 0)
 
+    def test_two_japanese_lines_and_a_paste_are_sent_back_as_they_were_written(self):
+        self.open_first()
+        self.press("s")
+        self.wait_screen("a send-back needs a text: press e", self.status)
+        self.press("e")
+        self.wait_screen("write here; nothing is sent before you confirm it")
+        # the letters of the actions are text here, and so is a paste with a y in it
+        self.press("挨拶を大文字に。\rasqy: 二行目")
+        self.wait_screen("│ asqy: 二行目")
+        at = self.screen.text().split("\n").index(next(r for r in self.screen.text().split("\n") if "asqy" in r))
+        self.assertEqual((self.screen.row, self.screen.col), (at, 2 + 6 + 6))  # the terminal's cursor, for an IME
+        self.assertTrue(self.out.rindex(SHOW_CURSOR) > self.out.rindex("\x1b[?25l"))
+        self.press(PASTE.format("\ry\r貼った「文」 'q' $HOME\r\ny\r"))
+        self.wait_screen("│ 貼った「文」 'q' $HOME")
+        self.settle(0.6)
+        self.press("y")
+        self.settle(0.6)
+        self.assertNotIn("y yes", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.assertGreater(self.out.rindex("\x1b[?25l"), self.out.rindex(SHOW_CURSOR))
+        # outside the box, letters that come at once are no answer, though there is a text to send
+        self.press("s\ry\r")
+        self.wait_screen("y yes · n or Esc no")
+        self.press(PASTE.format("y"))
+        self.press("y")
+        self.settle(1)
+        self.assertEqual(self.ran(), [])
+        self.press("n")
+        self.wait_screen("not done: task send-back 5", self.status)
+
+        self.ask("task send-back 5", key="s")
+        self.assertIn("#5 Alpha", self.body())
+        self.assertIn("▎ 挨拶を大文字に。", self.body())
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)
+        self.wait_screen("task send-back 5: done")
+        self.assertEqual(self.ran(), ["send-back 5 -"])
+        self.assertEqual((self.t / "stdin").read_text(encoding="utf-8"),
+                         "挨拶を大文字に。\nasqy: 二行目\ny\n貼った「文」 'q' $HOME\ny\ny")
+        self.assertIn("e to write", self.body())  # the other card's box is empty
+        self.assertNotIn("mutation", "\n".join(self.calls()))
+        self.assertEqual(self.quit(), 0)  # the text was sent: nothing to lose
+
+    def test_a_note_asks_too_and_stays_on_the_card_and_on_a_ready_cards_issue(self):
+        self.open_first()
+        self.press("m")  # nothing written yet: the box
+        self.wait_screen("write the note, then Esc and m", self.status)
+        self.press("メモ")
+        self.wait_screen("│ メモ")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        comments = sum("comments(last: 100)" in c for c in self.calls())
+        self.ask("task comment 5", key="m")
+        self.assertEqual(self.ran(), [])
+        self.press("y")
+        self.wait_screen("task comment 5: done")
+        self.settle(1)
+        self.assertIn("#5 Alpha", self.header())
+        self.assertIn("1 more to decide", self.body())
+        self.assertIn("e to write", self.body())
+        self.assertEqual(sum("comments(last: 100)" in c for c in self.calls()), comments + 1)
+        self.assertEqual((self.ran(), (self.t / "stdin").read_text(encoding="utf-8")), (["comment 5 -"], "メモ"))
+        # on the Issue of a card with nothing to decide: no box until it is written in, and nothing to send back
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("jj\r")
+        self.wait_screen("READY-GOAL")
+        self.assertNotIn("Comment on #7", self.screen.text())
+        self.press("s")
+        self.press("m")
+        self.wait_screen("Comment on #7")
+        self.press("note")
+        self.wait_screen("│ note")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.ask("task comment 7", key="m")
+        self.press("y")
+        self.wait_screen("task comment 7: done")
+        self.assertIn(" Issue ", self.header())
+        self.assertIn("#7 Gamma", self.header())
+        self.assertNotIn("Comment on #7", self.screen.text())
+        self.assertEqual(self.ran(), ["comment 5 -", "comment 7 -"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_failed_send_back_keeps_the_text_and_q_asks_before_it_is_lost(self):
+        (self.t / "out").write_text("error: task 5 is still running (agent)\nhelp: send it back once it has finished\n")
+        (self.t / "code").write_text("1")
+        self.open_first()
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("直して")
+        self.wait_screen("│ 直して")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.ask("task send-back 5", key="s")
+        self.press("y")
+        self.wait_screen("task send-back 5 failed")
+        self.wait_screen("help: send it back once it has finished")
+        self.assertIn("#5 Alpha", self.header())
+        self.assertIn("│ 直して", self.body())
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("q")
+        self.wait_screen("the text on #5 is not sent and would be lost: press q again to quit", self.status)
+        self.press("\r")
+        self.wait_screen("│ 直して")  # it is still there
+        self.press("q")
+        self.wait_screen("press q again to quit", self.status)
+        self.assertEqual(self.quit(), 0)
+        self.assertFalse([f for f in self.tmp.rglob("*") if f.is_file() and f.parent != self.t
+                          and "直して".encode() in f.read_bytes()], "the text is on the disk")
+
     def test_without_task_it_says_how_to_find_it(self):
         (self.tmp / "task").unlink()
         self.open_first()
@@ -1599,7 +1719,7 @@ class ActionsTest(DecisionViewCase):
         self.press("y")
         self.wait_ran(1)
         self.wait_screen("running: task merge 5")
-        for key in ("q", "a"):
+        for key in ("q", "a", "s", "m"):
             self.press(key)
             self.wait_screen("wait: task merge 5 is still running", self.status)
             self.assertNotIn("y yes", self.screen.text())
@@ -1617,6 +1737,70 @@ class ActionsTest(DecisionViewCase):
         (self.t / "wait").unlink()
         self.assertEqual(self.wait_ran(1, "ended"), ["merge 5"])
         self.assertEqual(self.ran(), ["merge 5"])  # once, and it could still print
+
+
+COMMENTS_GH = """#!{python}
+# gh for the end-to-end test: task-rs's read of an Issue's comments, else the fake of tests/test_task.py
+import json, os, sys
+if "comments(last: 100)" in " ".join(sys.argv):
+    number = next(a for a in sys.argv if a.startswith("number=")).split("=")[1]
+    with open(os.environ["TASK_TEST_GH_DB"]) as f:
+        bodies = json.load(f)["issues"][number]["comments"]
+    nodes = [{{"author": {{"login": "jyoka"}}, "createdAt": f"2026-10-10T05:{{n:02}}:00Z",
+              "body": b if isinstance(b, str) else b["body"]}} for n, b in enumerate(bodies)]
+    print(json.dumps({{"data": {{"repository": {{"issue": {{"comments": {{"totalCount": len(nodes), "nodes": nodes}}}}}}}}}}))
+else:
+    os.execv("{gh}", ["{gh}", *sys.argv[1:]])
+"""
+
+
+class SendBackEndToEndTest(TuiCase):
+    """The real bin/task behind the TUI, with the fake GitHub and agent of tests/test_task.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub = test_task.TaskTest("task")  # its HOME, fake GitHub and helpers, not its tests
+        self.hub.setUp()
+        self.addCleanup(self.hub.tearDown)
+        self.gh = self.hub.root / "gh-with-comments"
+        self.gh.write_text(COMMENTS_GH.format(python=sys.executable, gh=self.hub.root / "gh"))
+        self.gh.chmod(0o755)
+
+    def env(self):
+        return {**self.hub.env, "TERM": "xterm-256color", "TASK_GH": str(self.gh), "TASK_RS_TASK": str(test_task.BIN)}
+
+    def test_a_send_back_from_the_tui_is_on_the_issue_as_written_and_the_agent_runs_again_with_it(self):
+        tid = self.hub.new("ok", "日本語の題名")
+        self.hub.task("start", tid)
+        self.assertEqual(self.hub.wait(tid), "In review")
+        self.hub.wait_ended(tid)
+        self.hub.task("list")  # the local board, as task-rs reads it
+        before = self.hub.comments(tid)
+        self.start()
+        self.press("\r")
+        self.wait_screen(f"a runs task merge {tid}")
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("挨拶を大文字に。\r\r- 二行目は \"引用\" と `code`")
+        self.wait_screen("│ - 二行目は")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.press("s")
+        self.wait_screen("y yes · n or Esc no")
+        self.assertIn(f"task send-back {tid}", self.screen.text())
+        self.assertEqual(self.hub.comments(tid), before)
+        self.settle(0.5)
+        self.press("y")
+        self.wait_screen(f"task send-back {tid}: done", timeout=60)
+        text = "挨拶を大文字に。\n\n- 二行目は \"引用\" と `code`"
+        sent = self.hub.comments(tid)[len(before)]
+        self.assertEqual(sent.strip(), text)  # no mark of task-hub's: it is the person's
+        self.assertIn("Ready", [e["event"] for e in self.hub.events_of(tid)][-3:])
+        self.hub.wait_for(lambda: len(self.hub.agent_calls()) == 2)
+        self.assertIn("> 挨拶を大文字に。\n>", self.hub.agent_calls()[1]["prompt"])
+        self.assertEqual(self.hub.wait(tid), "In review")
+        self.hub.wait_ended(tid)
+        self.assertEqual(self.quit(), 0)
 
 
 class HerdrPaneTest(TuiCase):

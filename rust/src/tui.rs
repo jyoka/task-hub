@@ -2,13 +2,14 @@
 //! Two screens: the board, to choose a task, and the reader, its decision view (decision.rs), Issue, diff or log over
 //! the whole terminal. It reads only local files and redraws when they change. GitHub is read only when the user
 //! presses `f`, and for the comments of a card opened in the reader and the size of its PR.
-//! It changes nothing itself: the decision view's actions run the `task` CLI (actions.rs), after a `y`.
+//! It changes nothing itself: the reader's actions run the `task` CLI (actions.rs), after a `y`.
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
 
 use super::actions::{self, next_to_decide, Action, Answer, Ask};
 use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
 use super::markdown::{heading_line, markdown_lines, QUOTE};
+use super::text_box::TextBox;
 use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -36,6 +37,7 @@ const ORDER: [&str; 7] = ["In review", "Blocked", "In progress", "Ready", "wait 
 const KEYS: &str = "↑↓ jk task  ⏎ issue  d diff  l log  PgUp/PgDn details  b browser  o open  g lazygit  f fetch  q quit";
 const LOG_TAIL: u64 = 1 << 20; // the log's last 1 MB, when the reader opens it and while it follows new output
 const LOG_MAX: u64 = 4 << 20; // the most it grows to while the reader stays on older output
+const EXCERPT: usize = 4; // the most rows of the text the question shows
 const WHEEL: isize = 3; // rows per notch of the mouse wheel
 const SIDEWAYS: usize = 8; // columns per ← or → in the diff
 const TEXT_MAX: u16 = 100; // the Issue's widest rows, so that its lines stay easy to read in a wide terminal
@@ -1142,7 +1144,18 @@ struct Running {
     id: String,
     status: String, // the card's when it was decided
     since: Instant,
+    text: String, // what it sends: the card's box is emptied when it worked
     done: Receiver<Result<String, Vec<String>>>,
+}
+
+impl Running {
+    fn wait(&self) -> String {
+        format!("wait: {} is still running", self.action.command(&self.id))
+    }
+
+    fn line(&self) -> Span<'static> {
+        format!("running: {} ({}s)", self.action.command(&self.id), self.since.elapsed().as_secs()).yellow()
+    }
 }
 
 /// What the last action came to, in green or red.
@@ -1174,6 +1187,9 @@ struct App {
     running: Option<Running>,
     notice: Option<Notice>,
     decided: HashMap<String, String>, // cards decided here and their status then: not offered while the copy still has it
+    drafts: HashMap<String, TextBox>, // each card's comment box, in memory only
+    writing: bool,     // the keys go to the box of the reader's card
+    quit_asked: bool,  // the last key was a `q` refused for a text not sent: another one quits
     confirm: Option<(Target, String, Instant)>, // `g` asks first: the target, the card's title, and since when
     launch: Option<String>,            // the task whose worktree main_loop hands the terminal to Lazygit in
     quit: bool,
@@ -1187,7 +1203,7 @@ impl App {
             status: "GitHub is read only when you press f".into(), alert: false,
             offset: utc_offset(), seen: [None; 5], gate: Gate::load(), loaded_at: 0.0, fetching: None,
             after_action: false, again: false, ask: None, running: None, notice: None, decided: HashMap::new(),
-            confirm: None, launch: None, quit: false,
+            drafts: HashMap::new(), writing: false, quit_asked: false, confirm: None, launch: None, quit: false,
         };
         app.reload();
         app
@@ -1308,6 +1324,7 @@ impl App {
 
     /// Back to the overview, on the reader's card while it is on the board.
     fn close(&mut self) {
+        self.writing = false;
         if let Some(r) = self.reader.take() {
             if let Some(i) = self.board.iter().position(|t| t.id == r.task.id) {
                 self.selected.select(Some(i));
@@ -1324,22 +1341,77 @@ impl App {
         (self.fetching, self.after_action) = (Some(rx), after);
     }
 
-    /// `a` on the decision view: asks whether to approve its card, or says why it cannot be.
-    fn approve(&mut self) {
+    /// The reader is on a view that has the comment box: the Issue or the decision view.
+    fn has_box(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.view.has_comments())
+    }
+
+    /// `a`, `s` and `m` in the reader: asks whether to run the action on its card, or says why it cannot run.
+    fn act_on(&mut self, action: Action) {
         let Some(r) = &self.reader else { return };
-        let (t, action) = (&r.task, Action::approval(&r.task.status));
+        let (t, text) = (&r.task, self.drafts.get(&r.task.id));
+        let text = text.filter(|b| action.takes_text() && !b.is_blank()).map_or(String::new(), |b| b.text().to_string());
         let refusal = if let Some(run) = &self.running {
-            Some(format!("wait: {} is still running", run.action.command(&run.id)))
-        } else if r.gone {
-            Some(format!("#{} is no longer on the local board: nothing to approve", t.id))
+            Some(run.wait())
+        } else if r.gone && action != Action::Note {
+            Some(format!("#{} is no longer on the local board: nothing to {}", t.id,
+                         if action == Action::SendBack { "send back" } else { "approve" }))
         } else {
             action.refusal(&t.status, r.decide.pr().is_some()).map(|why| format!("#{} {why}", t.id))
         };
         if let Some(why) = refusal {
             return self.warn(why);
         }
-        self.ask = Some(Ask::new(action, t.id.clone(), t.title.clone(), t.status.clone(), Instant::now()));
+        if action.takes_text() && text.is_empty() {
+            if action == Action::Note {
+                self.write_text("write the note, then Esc and m");
+            } else {
+                self.warn("a send-back needs a text: press e and write what to change".into());
+            }
+            return;
+        }
+        self.ask = Some(Ask::new(action, t.id.clone(), t.title.clone(), t.status.clone(), text, Instant::now()));
         self.notice = None;
+    }
+
+    /// The keys go to the comment box from here on, until Esc.
+    fn write_text(&mut self, status: &str) {
+        (self.writing, self.status) = (true, status.into());
+    }
+
+    /// A key while the comment box has them: all are text or move in it, but Esc, which leaves it. The text stays.
+    fn write_key(&mut self, code: KeyCode) {
+        let Some(id) = self.reader.as_ref().map(|r| r.task.id.clone()) else {
+            self.writing = false;
+            return;
+        };
+        if code != KeyCode::Esc {
+            return self.drafts.entry(id).or_default().key(code);
+        }
+        self.writing = false;
+        self.status = if self.drafts.get(&id).map_or(true, TextBox::is_blank) { "nothing written".into() }
+            else { "not sent yet: the text stays here while task-rs runs".into() };
+    }
+
+    /// The cards with a text that was not sent, as "#5, #8".
+    fn unsent(&self) -> String {
+        let mut ids: Vec<&String> = self.drafts.iter().filter(|(_, b)| !b.is_blank()).map(|(id, _)| id).collect();
+        ids.sort_by_key(|id| (id.len(), id.as_str()));
+        ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// `q`: not while an action runs, and only the second time in a row while a text would be lost. One that came
+    /// with other keys, as in a paste, does not count.
+    fn ask_to_quit(&mut self, asked: bool, more: bool) {
+        let unsent = self.unsent();
+        if let Some(run) = &self.running {
+            self.warn(run.wait());
+        } else if unsent.is_empty() || (asked && !more) {
+            self.quit = true;
+        } else {
+            self.warn(format!("the text on {unsent} is not sent and would be lost: press q again to quit"));
+            self.quit_asked = !more;
+        }
     }
 
     /// A key while the question is up: only it gets them.
@@ -1358,17 +1430,18 @@ impl App {
     /// Runs the action that was answered with yes, on a thread: the screen goes on meanwhile.
     fn act(&mut self, ask: Ask) {
         let (tx, rx) = mpsc::channel();
-        let (action, id) = (ask.action, ask.id.clone());
+        let (action, id, text) = (ask.action, ask.id.clone(), ask.text.clone());
         thread::spawn(move || {
-            let _ = tx.send(actions::run(&actions::program(), action, &id, actions::DEADLINE));
+            let _ = tx.send(actions::run(&actions::program(), action, &id, &text, actions::DEADLINE));
         });
         self.status = String::new();
-        self.running = Some(Running { action, id: ask.id, status: ask.status, since: Instant::now(), done: rx });
+        self.running = Some(Running { action, id: ask.id, status: ask.status, since: Instant::now(), text: ask.text, done: rx });
     }
 
-    /// Takes the action's end, once it is there. When it worked: the board is read again, and a reader still on its
-    /// card goes to the next one to decide, or to the board. When it failed, the reader stays, with the comments read
-    /// again: the command may have done a part.
+    /// Takes the action's end, once it is there. When it worked: the board is read again, the text it sent leaves the
+    /// box, and a reader still on its card goes to the next one to decide, or to the board; not after a note, and not
+    /// while the person writes: their next keys would act on another card. When it failed, the reader and the text
+    /// stay. A reader that stays reads the comments again: the command wrote one, or may have done a part.
     fn action_ended(&mut self) {
         let Some(run) = &self.running else { return };
         let result = match run.done.try_recv() {
@@ -1382,23 +1455,28 @@ impl App {
         match result {
             Ok(line) => {
                 self.notice = Some(Notice { lines: vec![format!("{command}: {line}")], ok: true });
-                self.decided.insert(run.id.clone(), run.status);
+                if run.action.takes_text() && self.drafts.get(&run.id).is_some_and(|b| b.text() == run.text) {
+                    self.drafts.remove(&run.id); // unless more was written meanwhile
+                }
+                if run.action != Action::Note {
+                    self.decided.insert(run.id.clone(), run.status);
+                }
                 match self.fetching {
                     Some(_) => self.again = true,
                     None => self.fetch(true),
                 }
-                if here {
-                    self.next_card(&run.id);
+                if here && !self.writing && run.action != Action::Note {
+                    return self.next_card(&run.id);
                 }
             }
             Err(lines) => {
                 let lines = std::iter::once(format!("{command} failed")).chain(lines).collect();
                 self.notice = Some(Notice { lines, ok: false });
-                if let Some(r) = self.reader.as_mut().filter(|r| here && r.comments.is_some()) {
-                    r.read_comments();
-                    r.fill(self.age);
-                }
             }
+        }
+        if let Some(r) = self.reader.as_mut().filter(|r| here && r.comments.is_some()) {
+            r.read_comments();
+            r.fill(self.age);
         }
     }
 
@@ -1413,12 +1491,19 @@ impl App {
         }
     }
 
-    /// Text pasted into the terminal (bracketed paste). Nothing takes text yet, and it is never keys.
-    fn paste(&mut self) {
+    /// Text pasted into the terminal (bracketed paste): the comment box takes it while it has the keys. Elsewhere it is
+    /// left out, and it is never keys.
+    fn paste(&mut self, text: &str) {
+        self.quit_asked = false;
+        let id = self.reader.as_ref().filter(|_| self.writing).map(|r| r.task.id.clone());
+        if let Some(id) = id {
+            return self.drafts.entry(id).or_default().insert(text);
+        }
         if let Some(ask) = &mut self.ask {
             ask.disturb(Instant::now());
         }
-        self.warn("paste ignored: nothing here takes text".into());
+        let why = if self.has_box() && self.ask.is_none() { "press e to write" } else { "nothing here takes text" };
+        self.warn(format!("paste ignored: {why}"));
     }
 
     /// A failure in the status line, in yellow.
@@ -1429,6 +1514,10 @@ impl App {
     /// `more`: another key came with this one, as in a paste the terminal does not mark.
     fn key(&mut self, code: KeyCode, more: bool) {
         self.alert = false;
+        let quit_asked = std::mem::take(&mut self.quit_asked);
+        if self.writing {
+            return self.write_key(code);
+        }
         if let Some(ask) = self.ask.take() {
             return self.answer(ask, code, more);
         }
@@ -1445,12 +1534,15 @@ impl App {
             }
             return;
         }
+        let deciding = self.reader.as_ref().is_some_and(|r| r.view == View::Decide);
         match code {
-            KeyCode::Char('q') => match &self.running {
-                Some(run) => self.warn(format!("wait: {} is still running", run.action.command(&run.id))),
-                None => self.quit = true,
-            },
-            KeyCode::Char('a') if self.reader.as_ref().is_some_and(|r| r.view == View::Decide) => self.approve(),
+            KeyCode::Char('q') => self.ask_to_quit(quit_asked, more),
+            KeyCode::Char('a') if deciding => {
+                self.act_on(self.reader.as_ref().map_or(Action::Approve, |r| Action::approval(&r.task.status)));
+            }
+            KeyCode::Char('s') if deciding => self.act_on(Action::SendBack),
+            KeyCode::Char('m') if self.has_box() => self.act_on(Action::Note),
+            KeyCode::Char('e') if self.has_box() => self.write_text(""),
             KeyCode::Esc => match self.reader.as_mut().filter(|r| r.decided && r.view != View::Decide) {
                 Some(r) => r.switch(View::Decide, self.age),
                 None => self.close(),
@@ -1549,11 +1641,12 @@ impl App {
             // Enter on a card to decide opens the decision view
             None if self.current().is_some_and(|t| opens_decision(&t.status)) => KEYS.replace("⏎ issue", "⏎ decide  i issue"),
             None => KEYS.to_string(),
+            Some(_) if self.writing => "⏎ new line  ←→ ↑↓ Home End move  Esc leaves the box, the text stays".to_string(),
             Some(r) => {
                 let sideways = if r.view == View::Diff { "←→ sideways  " } else { "" };
                 let own = match r.view {
-                    View::Issue => "n p comment/section  ⏎ o open/close  a all sections",
-                    View::Decide => "n p item/section  x check  ⏎ o open/close  i issue",
+                    View::Issue => "n p comment/section  ⏎ o open/close  a all sections  e write  m note",
+                    View::Decide => "n p item/section  x check  ⏎ o open/close  e write  i issue",
                     _ if Reader::first_view(&r.task) == View::Decide => "⏎ decide  i issue",
                     _ => "i issue",
                 };
@@ -1566,20 +1659,60 @@ impl App {
         let foot_rows = width.div_ceil((f.area().width as usize).saturating_sub(10).max(1)).clamp(1, 3) as u16;
         let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(foot_rows)])
             .areas(f.area());
-        // under the text: what the last action came to, then the decision view's actions
-        let mut bar = self.notice_rows(body.width as usize);
-        if let Some(r) = self.reader.as_ref().filter(|r| r.view == View::Decide) {
-            bar.insert(0, Line::from("─".repeat(body.width.min(TEXT_MAX) as usize)).dim());
-            bar.push(self.buttons(r));
+        // under the text: what the last action came to, the comment box, then the decision view's actions. In a short
+        // terminal the text and what happened give up their rows first, and while the person writes, all but the box
+        let width = body.width.min(TEXT_MAX);
+        let mut notice = self.notice_rows(body.width as usize);
+        let shown = self.reader.as_ref().filter(|r| r.view.has_comments());
+        let deciding = shown.is_some_and(|r| r.view == View::Decide);
+        let buttons = match (shown, &self.running) {
+            (Some(r), _) if deciding => Some(self.buttons(r)),
+            (Some(_), Some(run)) => Some(Line::from(vec![Span::raw(" "), run.line()])),
+            _ => None,
+        };
+        // on the Issue, the box is there once there is something in it
+        let box_of = shown.map(|r| r.task.id.clone())
+            .filter(|id| deciding || self.writing || self.drafts.get(id).is_some_and(|b| !b.is_blank()));
+        let mut room = if self.writing { body.height } else { body.height / 2 };
+        let mut take = |rows: u16| {
+            let given = rows.min(room);
+            room -= given;
+            given
+        };
+        let tall = |id: &String| self.drafts.get(id).map_or(3, |b| b.height(width, body.height / 3));
+        let (box_rows, button_rows);
+        if self.writing {
+            box_rows = take(box_of.as_ref().map_or(0, tall));
+            button_rows = take(buttons.is_some() as u16);
+        } else {
+            button_rows = take(buttons.is_some() as u16);
+            box_rows = Some(take(box_of.as_ref().map_or(0, tall))).filter(|rows| *rows >= 3).unwrap_or(0);
         }
-        let [text, bar_area] = Layout::vertical([Constraint::Min(1), Constraint::Length((bar.len() as u16).min(body.height / 2))])
-            .areas(body);
+        notice.truncate(take(notice.len() as u16) as usize);
+        let [text, notice_area, box_area, button_area] = Layout::vertical([
+            Constraint::Min(0), Constraint::Length(notice.len() as u16), Constraint::Length(box_rows),
+            Constraint::Length(button_rows)]).areas(body);
         match &mut self.reader {
             Some(r) => r.draw(f, head, text),
             None => self.draw_overview(f, head, text),
         }
-        let cut = bar.len().saturating_sub(bar_area.height as usize); // a short terminal keeps the last rows
-        f.render_widget(Paragraph::new(bar.split_off(cut)), bar_area);
+        f.render_widget(Paragraph::new(notice), notice_area);
+        if let Some(line) = buttons {
+            f.render_widget(line, button_area);
+        }
+        if let Some(id) = box_of.filter(|_| box_rows > 0) {
+            let writing = self.writing;
+            let title = format!("Comment on #{id}");
+            let hint = match (writing, deciding) {
+                (true, _) => "write here; nothing is sent before you confirm it",
+                (_, true) => "e to write, then s sends the card back with it, m leaves it as a note",
+                _ => "e to write, then m leaves it as a note",
+            };
+            let area = Rect { width, ..box_area };
+            if let Some(at) = self.drafts.entry(id).or_default().draw(f, area, &title, hint, writing) {
+                f.set_cursor_position(at); // where the terminal shows what an input method is converting
+            }
+        }
         if let Some(ask) = &mut self.ask {
             draw_ask(f, body, ask);
         }
@@ -1606,18 +1739,21 @@ impl App {
         n.lines.iter().flat_map(|l| wrap_line(&Line::styled(format!(" {l}"), style), width)).take(8).collect()
     }
 
-    /// The decision view's actions, dimmed where they do not apply, and the one under way.
+    /// The decision view's actions, dimmed where they do not apply, then the one under way, or what `a` does.
     fn buttons(&self, r: &Reader) -> Line<'static> {
-        let action = Action::approval(&r.task.status);
-        let refusal = if r.gone { Some("is no longer on the local board".into()) }
+        let refusal = |action: Action| if r.gone && action != Action::Note { Some("is no longer on the local board".into()) }
             else { action.refusal(&r.task.status, r.decide.pr().is_some()) };
-        let label = format!(" a {} ", action.label());
-        let usable = refusal.is_none() && self.running.is_none();
-        let mut spans = vec![Span::raw(" "), if usable { label.bold().reversed() } else { label.dim() }, Span::raw("  ")];
-        spans.push(match (&self.running, refusal) {
-            (Some(run), _) => format!("running: {} ({}s)", run.action.command(&run.id), run.since.elapsed().as_secs()).yellow(),
+        let approve = Action::approval(&r.task.status);
+        let mut spans = vec![Span::raw(" ")];
+        for (key, action) in [('a', approve), ('s', Action::SendBack), ('m', Action::Note)] {
+            let label = format!(" {key} {} ", action.label());
+            let usable = refusal(action).is_none() && self.running.is_none();
+            spans.extend([if usable { label.bold().reversed() } else { label.dim() }, Span::raw("  ")]);
+        }
+        spans.push(match (&self.running, refusal(approve)) {
+            (Some(run), _) => run.line(),
             (None, Some(why)) => format!("#{} {why}", r.task.id).dim(),
-            (None, None) => action.command(&r.task.id).dim(),
+            (None, None) => format!("a runs {}", approve.command(&r.task.id)).dim(),
         });
         Line::from(spans)
     }
@@ -1762,8 +1898,9 @@ impl App {
     }
 }
 
-/// The question before an action, in a yellow frame at the bottom of the area. Without the room for the card's whole
-/// number and title it asks for a larger terminal instead, and `y` does nothing (Ask::fits).
+/// The question before an action, in a yellow frame at the bottom of the area, with the start of the text it sends as
+/// far as there is room. Without the room for the card's whole number and title it asks for a larger terminal instead,
+/// and `y` does nothing (Ask::fits).
 fn draw_ask(f: &mut Frame, area: Rect, ask: &mut Ask) {
     const KEYS: &str = " y yes · n or Esc no ";
     let width = area.width.min(TEXT_MAX);
@@ -1772,6 +1909,8 @@ fn draw_ask(f: &mut Frame, area: Rect, ask: &mut Ask) {
     lines.push(Line::from(ask.action.command(&ask.id)).cyan());
     lines.extend(wrap_line(&Line::from(ask.action.effect()).dim(), inner));
     ask.fits = inner >= cols(KEYS) && lines.len() + 2 <= area.height as usize;
+    let room = (area.height as usize).saturating_sub(lines.len() + 2);
+    lines.extend(excerpt(&ask.text, inner, room.min(EXCERPT)));
     if !ask.fits {
         lines = wrap_line(&Line::from("make the terminal larger").yellow(), inner);
     }
@@ -1782,6 +1921,19 @@ fn draw_ask(f: &mut Frame, area: Rect, ask: &mut Ask) {
         .padding(Padding::horizontal(1)).title(format!(" {}? ", ask.action.label()).bold())
         .title_bottom(Line::from(if ask.fits { KEYS } else { " Esc no " }).bold());
     f.render_widget(Paragraph::new(lines).block(block), frame);
+}
+
+/// The first lines of a text, one row each behind a bar, and how many more there are: at most `rows` rows.
+fn excerpt(text: &str, width: usize, rows: usize) -> Vec<Line<'static>> {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let shown = if lines.len() > rows { rows.saturating_sub(1) } else { lines.len() };
+    let bar = |l: String| Line::from(vec![QUOTE.dim(), l.into()]);
+    let mut out: Vec<Line> = lines[..shown].iter()
+        .map(|l| bar(clip(&l.replace('\t', "    "), width.saturating_sub(cols(QUOTE))))).collect();
+    if shown < lines.len() && rows > 0 {
+        out.push(Line::from(format!("… {} more line(s)", lines.len() - shown)).dim());
+    }
+    out
 }
 
 /// Today's picture with its line under it, in the middle of the area.
@@ -1872,6 +2024,9 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         terminal.draw(|f| app.draw(f))?;
         if event::poll(Duration::from_millis(500))? {
             match event::read()? {
+                // a line break in a paste the terminal does not mark can come as Ctrl-J
+                Event::Key(k) if app.writing && k.kind == KeyEventKind::Press && k.code == KeyCode::Char('j')
+                    && k.modifiers == KeyModifiers::CONTROL => app.key(KeyCode::Enter, false),
                 // Ctrl-D or Ctrl-L is not d or l
                 Event::Key(k) if k.kind == KeyEventKind::Press
                     && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -1881,7 +2036,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
                         event::read()?; // typed or pasted before the question was on the screen
                     }
                 }
-                Event::Paste(_) => app.paste(),
+                Event::Paste(text) => app.paste(&text),
                 Event::Mouse(m) => app.mouse(m.kind),
                 _ => {}
             }
@@ -2144,7 +2299,7 @@ mod tests {
             selected: ListState::default().with_selected(Some(0)), details: 0, details_page: 1, reader: None,
             status: String::new(), alert: false, offset: 0, seen: [None; 5], gate: Gate::load(), loaded_at: 0.0,
             fetching: None, after_action: false, again: false, ask: None, running: None, notice: None,
-            decided: HashMap::new(), confirm: None, launch: None, quit: false,
+            decided: HashMap::new(), drafts: HashMap::new(), writing: false, quit_asked: false, confirm: None, launch: None, quit: false,
         }
     }
 
@@ -2386,7 +2541,7 @@ mod tests {
     fn the_question_is_a_yellow_frame_with_the_whole_title_and_y_does_nothing_without_the_room_for_it() {
         let mut app = deciding(vec![Task { title: "日本語の長い題名".repeat(8), ..card(8, "Backlog") }]);
         let title = app.board[0].title.clone();
-        let mut draw = |app: &mut App, w, h| {
+        let draw = |app: &mut App, w, h| {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             let buf = term.draw(|f| app.draw(f)).unwrap().buffer.clone();
             let rows = screen(&buf);
@@ -2430,10 +2585,141 @@ mod tests {
 
     /// The app's action ends with this result.
     fn end(app: &mut App, id: &str, status: &str, result: Result<String, Vec<String>>) {
+        end_of(app, Action::Approve, "", id, status, result);
+    }
+
+    fn end_of(app: &mut App, action: Action, text: &str, id: &str, status: &str, result: Result<String, Vec<String>>) {
         let (tx, rx) = mpsc::channel();
         tx.send(result).unwrap();
-        app.running = Some(Running { action: Action::Approve, id: id.into(), status: status.into(), since: Instant::now(), done: rx });
+        app.running = Some(Running { action, id: id.into(), status: status.into(), since: Instant::now(), text: text.into(), done: rx });
         app.action_ended();
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        text.chars().for_each(|c| app.key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }, false));
+    }
+
+    #[test]
+    fn the_box_takes_every_key_and_the_terminals_cursor_is_where_the_next_one_goes() {
+        let mut app = deciding(vec![card(5, "In review"), card(6, "Blocked")]);
+        let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let rows = screen(term.draw(|f| app.draw(f)).unwrap().buffer);
+        let y = rows.iter().position(|r| r.starts_with("╭ Comment on #5 ──")).unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rows[y + 1].contains("e to write, then s sends the card back"), "{rows:#?}");
+        assert!(rows[y + 2].starts_with('╰') && rows[y + 3].contains(" s Send back    m Note "), "{rows:#?}");
+        assert!(!term.backend().cursor_visible());
+
+        app.key(KeyCode::Char('e'), false);
+        type_in(&mut app, "asqjy\n日本");
+        assert!(app.writing && app.ask.is_none() && !app.quit && app.reader.is_some());
+        assert_eq!(app.drafts["5"].text(), "asqjy\n日本");
+        let buf = term.draw(|f| app.draw(f)).unwrap().buffer.clone();
+        let rows = screen(&buf);
+        let y = rows.iter().position(|r| r.starts_with("╭ Comment on #5 ")).unwrap() as u16;
+        assert_eq!(buf[(0, y)].fg, Color::Cyan);
+        assert!(rows[y as usize + 1].starts_with("│ asqjy") && rows[y as usize + 2].starts_with("│ 日本"), "{rows:#?}");
+        assert!(term.backend().cursor_visible());
+        assert_eq!(term.backend().cursor_position(), (6, y + 2).into()); // the frame, a space, two wide characters
+        // in the shortest terminals the text being written stays in sight
+        for h in 2..8 {
+            let mut term = Terminal::new(TestBackend::new(80, h)).unwrap();
+            let rows = screen(term.draw(|f| app.draw(f)).unwrap().buffer);
+            assert!(rows.iter().any(|r| r.contains("日本")), "{h}: {rows:#?}");
+        }
+
+        // Esc leaves it: the keys act again, and the text is there on this card only
+        app.key(KeyCode::Esc, false);
+        assert!(!app.writing && app.reader.is_some());
+        app.key(KeyCode::Char('j'), false);
+        assert_eq!(app.drafts["5"].text(), "asqjy\n日本");
+        assert!(!screen(term.draw(|f| app.draw(f)).unwrap().buffer).iter().any(|r| r.contains("e to write")));
+        assert!(!term.backend().cursor_visible());
+        app.close();
+        app.selected.select(Some(1));
+        assert_eq!(app.unsent(), "#5");
+    }
+
+    #[test]
+    fn a_send_back_needs_a_text_and_the_question_shows_it_and_keeps_it() {
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.key(KeyCode::Char('s'), false);
+        assert!(app.ask.is_none() && app.alert && app.status.contains("needs a text"), "{}", app.status);
+        app.key(KeyCode::Char('m'), false); // a note with nothing in it: write it first
+        assert!(app.ask.is_none() && app.writing);
+        type_in(&mut app, "\none\ntwo\nthree\nfour\nfive");
+        app.key(KeyCode::Esc, false);
+        app.key(KeyCode::Char('s'), false);
+        let ask = app.ask.as_ref().unwrap();
+        assert_eq!((ask.action, ask.text.as_str()), (Action::SendBack, "\none\ntwo\nthree\nfour\nfive"));
+        let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let rows = screen(term.draw(|f| app.draw(f)).unwrap().buffer);
+        let shown = rows.join("\n");
+        assert!(shown.contains("╭ Send back? ") && shown.contains("task send-back 5"), "{shown}");
+        assert!(shown.contains("▎ one") && shown.contains("▎ three") && shown.contains("… 2 more line(s)"), "{shown}");
+        assert!(!shown.contains("▎ four") && app.ask.as_ref().unwrap().fits, "{shown}");
+        // less room: less of the text, and still the whole number and title
+        let mut term = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let shown = screen(term.draw(|f| app.draw(f)).unwrap().buffer).join("\n");
+        assert!(shown.contains("│ #5 Alpha ") && shown.contains("│ … 5 more line(s) ") && !shown.contains("▎") && app.ask.as_ref().unwrap().fits, "{shown}");
+        // a card that cannot be sent back can still get a note
+        let mut app = deciding(vec![card(8, "Backlog")]);
+        app.drafts.entry("8".into()).or_default().insert("text");
+        app.key(KeyCode::Char('s'), false);
+        assert!(app.ask.is_none() && app.status == "#8 is Backlog: nothing to send back", "{}", app.status);
+        app.key(KeyCode::Char('m'), false);
+        assert_eq!(app.ask.as_ref().unwrap().action, Action::Note);
+    }
+
+    #[test]
+    fn a_sent_text_leaves_the_box_and_a_note_leaves_the_card_where_it_is() {
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.reader.as_mut().unwrap().comments = None; // no gh in this test
+        app.drafts.entry("5".into()).or_default().insert("text");
+        end_of(&mut app, Action::Note, "text", "5", "In review", Err(vec!["error: no network".into()]));
+        assert_eq!(app.drafts["5"].text(), "text");
+        end_of(&mut app, Action::Note, "text", "5", "In review", Ok("done".into()));
+        assert!(app.reader.is_some() && app.unsent().is_empty() && app.decided.is_empty(), "still to decide");
+        // written on while the text before it was sent: nothing of it is lost, and the card stays under the keys
+        app.key(KeyCode::Char('e'), false);
+        type_in(&mut app, "text and more");
+        end_of(&mut app, Action::SendBack, "text", "5", "In review", Ok("done".into()));
+        assert!(app.reader.is_some() && app.writing && app.drafts["5"].text() == "text and more");
+        app.key(KeyCode::Esc, false);
+        end_of(&mut app, Action::SendBack, "text and more", "5", "In review", Ok("done".into()));
+        assert!(app.reader.is_none() && app.unsent().is_empty() && app.decided.contains_key("5"));
+    }
+
+    #[test]
+    fn q_with_a_text_not_sent_quits_the_second_time_in_a_row() {
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.drafts.entry("5".into()).or_default().insert("text");
+        app.drafts.entry("12".into()).or_default().insert(" \n");
+        app.key(KeyCode::Char('q'), false);
+        assert!(!app.quit && app.status.starts_with("the text on #5 is not sent"), "{}", app.status);
+        app.key(KeyCode::Char('j'), false); // another key: from the start again
+        app.key(KeyCode::Char('q'), true); // and one of a paste is no answer
+        app.key(KeyCode::Char('q'), false);
+        assert!(!app.quit);
+        app.key(KeyCode::Char('q'), false);
+        assert!(app.quit);
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.drafts.entry("5".into()).or_default().insert(" \n"); // nothing to lose
+        app.key(KeyCode::Char('q'), false);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn a_paste_is_text_in_the_box_and_nothing_elsewhere() {
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.paste("s\ry");
+        assert!(app.drafts.is_empty() && app.ask.is_none() && app.status == "paste ignored: press e to write");
+        app.key(KeyCode::Char('e'), false);
+        app.paste("s\ry\r");
+        assert_eq!(app.drafts["5"].text(), "s\ny\n");
+        app.key(KeyCode::Esc, false);
+        app.key(KeyCode::Char('s'), false);
+        app.paste("y");
+        assert!(app.ask.is_some() && app.running.is_none() && app.drafts["5"].text() == "s\ny\n");
     }
 
     #[test]
@@ -2468,8 +2754,8 @@ mod tests {
     fn q_and_a_wait_for_the_action_under_way() {
         let mut app = deciding(vec![card(8, "Backlog")]);
         let (_tx, rx) = mpsc::channel();
-        app.running = Some(Running { action: Action::Start, id: "8".into(), status: "Backlog".into(), since: Instant::now(), done: rx });
-        for key in ['q', 'a'] {
+        app.running = Some(Running { action: Action::Start, id: "8".into(), status: "Backlog".into(), since: Instant::now(), text: String::new(), done: rx });
+        for key in ['q', 'a', 's', 'm'] {
             app.status.clear();
             app.key(KeyCode::Char(key), false);
             assert_eq!(app.status, "wait: task start 8 is still running");
