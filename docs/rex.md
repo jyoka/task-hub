@@ -67,7 +67,7 @@ Rex のペインで `task new`(エージェントの `/task`、`/chief` も同�
 
 - task-rs は別に入れます([rust/README.md](../rust/README.md#install-the-binary-no-rust-needed))
 - Rex の中のエージェントには「`task-rs tui` を動かして」と頼めます。端末のないところから起動すると、エージェントの block の右に自分で開きます。
-  開かせないときは `TASK_REX=0` を付けます。`task-rs-v0.3.0` のバイナリにはまだないので、ソースからビルドします
+  開かせないときは `TASK_REX=0` を付けます。`task-rs-v0.4.0` 以降のバイナリで使えます
 - block は試作で、Rex Server 1.1(今はプレビュー版だけ)が要ります。入れ方、キー、外し方は [rex/README.md](../rex/README.md) にあります
 
 ### 実行を止める
