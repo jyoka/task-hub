@@ -114,9 +114,13 @@ of letters and digits wrap at spaces (only a word wider than a row, a long path 
 
 The Issue's Markdown is drawn for reading: headings (`#` to `####`, and a line that is all `**bold**`) in bold after
 a colored `■` instead of their `#` (`▸` or `▾` for a comment's sections, below; a `#` heading is also underlined),
-with a blank row above, lists with even indents (`•`, `1.`, `☐` and `☑` for `- [ ]` and `- [x]`), `**bold**` in
-bold, code blocks in a frame (`┌─`, `│`, `└─`), and tables with their columns lined up. `` `code` `` (paths,
-commands) is dimmed, not colored: quieter than the text around it, so that the headings are what stands out. A table
+with a blank row above, lists with even indents (`•`, `◦` from the third level, `1.`, `☐` and a green `☑` for
+`- [ ]` and `- [x]`, the text of a done one dimmed), `**bold**` in bold, `*italic*` in italic, `~~struck~~` struck
+through, quotes dimmed behind a gray bar (`▎`), code blocks in a frame (`┌─`, `│`, `└─`), and tables with their
+columns lined up. `` `code` `` (paths, commands) is magenta, as in task-gpui; in a heading it keeps the heading's
+look. A link is blue and underlined with its URL dimmed after it, so that the terminal can open the URL. HTML comments
+are not shown. The Markdown is read as task-gpui reads it (`pulldown-cmark`, `src/markdown.rs`), except that line
+breaks stay where the text has them, and a line without indent right under a list item is not part of the item. A table
 wider than the Issue has its widest columns cut (`…`); a table with too many columns wraps.
 
 The reader turns on the terminal's mouse reports so that the wheel scrolls. To select text with the mouse there, hold
