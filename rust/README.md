@@ -10,7 +10,7 @@ of task-hub and is not installed by `task update`.
 | `task-rs fetch` | Copies the open cards from GitHub to the local board, once. Reads only |
 | `task-rs list --fetch` | `fetch`, then `list`. If the fetch fails, it shows the local board |
 | `task-rs events [--only "In review,Blocked"]` | The last 20 events, like `task events` |
-| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
+| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, `a` there approves it, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
 
 `task-rs list` leaves out three things `task list` can show: when `task watch` last checked the board, usage limits
 (the `limit:` line and the cards they hold back), and the notice of a newer task-hub.
@@ -18,12 +18,13 @@ of task-hub and is not installed by `task update`.
 The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/task` also reads and writes. So:
 
 - `task-rs list` shows it at any age, and prints its age on stderr.
-- GitHub is read only when you ask: `task-rs fetch` or `list --fetch`, and in the TUI `f` or opening a card (for its
-  Issue's comments and its PR's size). All of them only read. (`sync`, the 0.1 name, still works.)
+- GitHub is read only when you ask: `task-rs fetch` or `list --fetch`, and in the TUI `f`, opening a card (for its
+  Issue's comments and its PR's size), or the end of an approval. All of them only read. (`sync`, the 0.1 name, still works.)
 - Nothing syncs to GitHub, and nothing needs to: the local board is only a copy. Change the board on GitHub or with
   `task new`, `task start` and `task done`.
 - `task list` (when its copy is old) and `task` also refresh it, and a running `task watch` refreshes it every minute.
-- `task-rs` never moves cards or changes anything on GitHub.
+- `task-rs` itself never moves cards or changes anything on GitHub. Approving a card in the TUI runs `task merge` or
+  `task start`, and that does.
 
 ## The TUI
 
@@ -35,7 +36,8 @@ The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/tas
   comments), its diff, or its agent's log, over the whole terminal.
   Only a one-line header (the view, the task, where you are) and the keys at the bottom stay.
 
-Both redraw when the local files change. The board is read only. `g` hands the terminal to Lazygit, which is not
+Both redraw when the local files change. The board is read only. The decision view can approve its card, through the
+`task` command and after you confirm (see [Approve](#approve)). `g` hands the terminal to Lazygit, which is not
 read only (see below).
 
 ### Keys on the board
@@ -131,7 +133,7 @@ Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the 
 ### The decision view
 
 Enter on an In review, Blocked, wait for merge or Backlog card opens what you need to decide on it, in the order and
-the look of task-gpui's decision view. It only reads: approve, send back or comment with `task merge`, `task start`,
+the look of task-gpui's decision view. `a` approves it (see [Approve](#approve)). Send back or comment with
 `task send-back` and `task comment`.
 
 From the top:
@@ -144,8 +146,11 @@ From the top:
 - Please review as a checklist
 - Details with the automated review, the Learning route, and the comments, oldest first (all folded)
 
+The row under the text says what `a` does on this card. It is dimmed, with the reason, when the card cannot be approved.
+
 | Key | What it does |
 |---|---|
+| a | Approve the card. It asks first, and only `y` approves |
 | n, p | The next, the previous checklist item or folded section. A cyan `▌` marks the one the keys act on |
 | x | Tick or untick the checklist item |
 | Enter, o | Open or close the folded section. On a checklist item, Enter does nothing and `o` is `task open` |
@@ -161,10 +166,36 @@ Opening the view reads GitHub twice at most, in the background: the Issue's comm
 read too. The PR's size is not kept: without GitHub, the view says so in one line and shows the rest from the copy of
 the comments.
 
+### Approve
+
+`a` on the decision view runs one `task` command, as you would type it:
+
+| Card | Command | What it does |
+|---|---|---|
+| In review or Blocked, with a PR | `task merge <id>` | The PR joins the merge queue ([docs/operations.md](../docs/operations.md)). With the queue off, `task` says how to turn it on |
+| Backlog | `task start <id>` | The card moves to Ready, and starts on this machine when a slot is free |
+
+A yellow frame shows the card's number and title and the command. Press `y` to run it, `n` or Esc to leave it. No other
+key is an answer, Enter included. In a terminal too small for the whole title, `y` does nothing: make it larger.
+
+- **While it runs**, you can go on reading. A second approval and `q` wait until it ends. After 5 minutes task-rs stops
+  it and says so: check the card, since it may have taken effect. If the terminal closes, the command goes on to its end.
+- **When it worked**, a green line says so, the board is fetched again, and the next card that needs a decision opens
+  (In review, Blocked, wait for merge; below this one, then from the top). With none left, the board comes back.
+- **When it failed**, `task`'s own `error:` and `help:` lines are shown in red, and you stay on the card.
+
+Pasted text is never a key: the terminal marks a paste (bracketed paste), and task-rs ignores it, on the board too. In a
+terminal that does not mark pastes, the letters arrive as keys. Then only the timing protects you: a `y` counts only 0.3
+seconds after the frame came up and after any other key, and an Enter right after `g` does not open Lazygit. Other
+letters still act as keys, so do not paste into task-rs there.
+
+task-rs runs the `task` on your PATH. Set `TASK_RS_TASK` to the path of another one, a clone's `bin/task` for example.
+`o` uses the same one.
+
 ### Live updates in the reader
 
-The reader reads its task again when the local files change, as the board does. It calls GitHub only for the Issue's
-comments (below) and the PR's size (above). Your place stays where it is: a reload does not move it.
+The reader reads its task again when the local files change, as the board does. By itself it calls GitHub only for the
+Issue's comments (below), the PR's size and the board after an approval (above). Your place stays where it is: a reload does not move it.
 
 - **The log** opens at its end and follows new output while you are at the bottom (the header says `following`).
   Scroll up and it stops following (`paused, End follows`): new output is added below without moving what you read.
@@ -186,7 +217,7 @@ minute, and comments would make that read heavier. task-rs reads them itself, fr
 reads (the newest 100):
 
 - when the reader shows the Issue or the decision view for the first time, and
-- when you press `f` on either.
+- when you press `f` on either, and when an approval failed.
 
 Reloads and other keys do not read them again. The read runs in the background: the reader stays usable, and the
 comments appear when it is done.
@@ -224,7 +255,7 @@ card: the board, or the reader in the same view at the same place when you press
 (Done), the board selects another card, and the reader says the task is no longer on the board.
 
 Before Lazygit opens, a box shows the task, repository, branch and worktree, and asks you to confirm. Press `g` or
-Enter to open Lazygit. Any other key cancels.
+Enter to open Lazygit. Any other key cancels, and so does an Enter within 0.3 seconds of the first `g`, as in a paste.
 
 Lazygit is not read only. It can stage, commit, reset, check out, rebase and push, including to GitHub. task-rs
 itself still changes nothing: opening and quitting Lazygit does not change the task's status, start or stop an

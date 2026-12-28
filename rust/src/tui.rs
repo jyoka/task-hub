@@ -1,22 +1,24 @@
-//! `task-rs tui`: a live, read-only view of the local board, the runs on this machine, and the events.
+//! `task-rs tui`: a live view of the local board, the runs on this machine, and the events.
 //! Two screens: the board, to choose a task, and the reader, its decision view (decision.rs), Issue, diff or log over
 //! the whole terminal. It reads only local files and redraws when they change. GitHub is read only when the user
 //! presses `f`, and for the comments of a card opened in the reader and the size of its PR.
+//! It changes nothing itself: the decision view's actions run the `task` CLI (actions.rs), after a `y`.
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
 
+use super::actions::{self, next_to_decide, Action, Answer, Ask};
 use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
 use super::markdown::{heading_line, markdown_lines, QUOTE};
 use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableMouseCapture, Event,
-                                KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+                                EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::crossterm::terminal::{enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use serde_json::Value;
@@ -25,7 +27,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
 use unicode_width::UnicodeWidthStr;
 
@@ -1134,6 +1136,21 @@ impl Reader {
     }
 }
 
+/// The action under way: one at a time.
+struct Running {
+    action: Action,
+    id: String,
+    status: String, // the card's when it was decided
+    since: Instant,
+    done: Receiver<Result<String, Vec<String>>>,
+}
+
+/// What the last action came to, in green or red.
+struct Notice {
+    lines: Vec<String>,
+    ok: bool,
+}
+
 struct App {
     board: Vec<Task>,
     age: f64,
@@ -1151,7 +1168,13 @@ struct App {
     gate: Gate, // autopilot and the Readiness gate, for the details
     loaded_at: f64,
     fetching: Option<Receiver<Result<(usize, bool), String>>>,
-    confirm: Option<(Target, String)>, // `g` asks first: the target and the card's title
+    after_action: bool, // that fetch follows an action: only its failure is said
+    again: bool,        // an action ended during a fetch, which may have missed it: fetch once more
+    ask: Option<Ask>,   // an action asks first
+    running: Option<Running>,
+    notice: Option<Notice>,
+    decided: HashMap<String, String>, // cards decided here and their status then: not offered while the copy still has it
+    confirm: Option<(Target, String, Instant)>, // `g` asks first: the target, the card's title, and since when
     launch: Option<String>,            // the task whose worktree main_loop hands the terminal to Lazygit in
     quit: bool,
 }
@@ -1161,9 +1184,10 @@ impl App {
         let mut app = App {
             board: vec![], age: 0.0, changed: false, error: String::new(), events: vec![],
             selected: ListState::default(), details: 0, details_page: 1, reader: None,
-            status: "read only: GitHub is read only when you press f".into(), alert: false,
-            offset: utc_offset(), seen: [None; 5], gate: Gate::load(), loaded_at: 0.0, fetching: None, confirm: None, launch: None,
-            quit: false,
+            status: "GitHub is read only when you press f".into(), alert: false,
+            offset: utc_offset(), seen: [None; 5], gate: Gate::load(), loaded_at: 0.0, fetching: None,
+            after_action: false, again: false, ask: None, running: None, notice: None, decided: HashMap::new(),
+            confirm: None, launch: None, quit: false,
         };
         app.reload();
         app
@@ -1186,6 +1210,8 @@ impl App {
             }
             Err(e) => self.error = e,
         }
+        let board = &self.board;
+        self.decided.retain(|id, status| board.iter().any(|t| t.id == *id && t.status == *status));
         self.gate = Gate::load();
         let text_ = fs::read_to_string(state("events.jsonl")).unwrap_or_default();
         let lines: Vec<&str> = text_.lines().collect();
@@ -1207,9 +1233,14 @@ impl App {
         }
     }
 
+    /// The card waits for a decision, as far as the local copy knows: one decided here waits for no other.
+    fn waits(&self, t: &Task) -> bool {
+        decides(&t.status) && self.decided.get(&t.id) != Some(&t.status)
+    }
+
     /// What the decision view shows of the rest of the board: how many other cards wait, and the PR of the run here.
     fn tell(&self, r: &mut Reader) {
-        r.decide.left = self.board.iter().filter(|t| decides(&t.status) && t.id != r.task.id).count();
+        r.decide.left = self.board.iter().filter(|t| self.waits(t) && t.id != r.task.id).count();
         r.decide.run_pr = self.pr_of(&r.task).unwrap_or_default();
     }
 
@@ -1233,10 +1264,17 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.action_ended();
         if let Some(rx) = &self.fetching {
             if let Ok(result) = rx.try_recv() {
-                self.status = fetched_line(&result);
+                let after = std::mem::take(&mut self.after_action);
+                if !after || result.is_err() {
+                    self.status = fetched_line(&result);
+                }
                 self.fetching = None;
+                if std::mem::take(&mut self.again) {
+                    self.fetch(true);
+                }
                 self.reload();
                 return;
             }
@@ -1277,22 +1315,142 @@ impl App {
         }
     }
 
+    /// Reads the board from GitHub in the background. `after`: an action changed it.
+    fn fetch(&mut self, after: bool) {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(fetch());
+        });
+        (self.fetching, self.after_action) = (Some(rx), after);
+    }
+
+    /// `a` on the decision view: asks whether to approve its card, or says why it cannot be.
+    fn approve(&mut self) {
+        let Some(r) = &self.reader else { return };
+        let (t, action) = (&r.task, Action::approval(&r.task.status));
+        let refusal = if let Some(run) = &self.running {
+            Some(format!("wait: {} is still running", run.action.command(&run.id)))
+        } else if r.gone {
+            Some(format!("#{} is no longer on the local board: nothing to approve", t.id))
+        } else {
+            action.refusal(&t.status, r.decide.pr().is_some()).map(|why| format!("#{} {why}", t.id))
+        };
+        if let Some(why) = refusal {
+            return self.warn(why);
+        }
+        self.ask = Some(Ask::new(action, t.id.clone(), t.title.clone(), t.status.clone(), Instant::now()));
+        self.notice = None;
+    }
+
+    /// A key while the question is up: only it gets them.
+    fn answer(&mut self, mut ask: Ask, code: KeyCode, more: bool) {
+        let command = ask.action.command(&ask.id);
+        match ask.answer(code, more, Instant::now()) {
+            Answer::Yes => return self.act(ask),
+            Answer::No => return self.status = format!("not done: {command}"),
+            Answer::TooFast => self.warn("too fast after another key: wait a moment, then press y".into()),
+            Answer::TooSmall => self.warn(format!("make the terminal larger to see what {command} is for")),
+            Answer::Nothing => {}
+        }
+        self.ask = Some(ask);
+    }
+
+    /// Runs the action that was answered with yes, on a thread: the screen goes on meanwhile.
+    fn act(&mut self, ask: Ask) {
+        let (tx, rx) = mpsc::channel();
+        let (action, id) = (ask.action, ask.id.clone());
+        thread::spawn(move || {
+            let _ = tx.send(actions::run(&actions::program(), action, &id, actions::DEADLINE));
+        });
+        self.status = String::new();
+        self.running = Some(Running { action, id: ask.id, status: ask.status, since: Instant::now(), done: rx });
+    }
+
+    /// Takes the action's end, once it is there. When it worked: the board is read again, and a reader still on its
+    /// card goes to the next one to decide, or to the board. When it failed, the reader stays, with the comments read
+    /// again: the command may have done a part.
+    fn action_ended(&mut self) {
+        let Some(run) = &self.running else { return };
+        let result = match run.done.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(vec!["error: the action stopped. Check the card".into()]),
+        };
+        let Some(run) = self.running.take() else { return };
+        let command = run.action.command(&run.id);
+        let here = self.reader.as_ref().is_some_and(|r| r.task.id == run.id);
+        match result {
+            Ok(line) => {
+                self.notice = Some(Notice { lines: vec![format!("{command}: {line}")], ok: true });
+                self.decided.insert(run.id.clone(), run.status);
+                match self.fetching {
+                    Some(_) => self.again = true,
+                    None => self.fetch(true),
+                }
+                if here {
+                    self.next_card(&run.id);
+                }
+            }
+            Err(lines) => {
+                let lines = std::iter::once(format!("{command} failed")).chain(lines).collect();
+                self.notice = Some(Notice { lines, ok: false });
+                if let Some(r) = self.reader.as_mut().filter(|r| here && r.comments.is_some()) {
+                    r.read_comments();
+                    r.fill(self.age);
+                }
+            }
+        }
+    }
+
+    /// From a decided card to the next one to decide, in the board's order, or to the board when none is left.
+    fn next_card(&mut self, id: &str) {
+        let needs: Vec<bool> = self.board.iter().map(|t| self.waits(t)).collect();
+        self.close();
+        if let Some(i) = next_to_decide(&needs, self.board.iter().position(|t| t.id == id)) {
+            self.selected.select(Some(i));
+            self.details = 0;
+            self.read(View::Decide);
+        }
+    }
+
+    /// Text pasted into the terminal (bracketed paste). Nothing takes text yet, and it is never keys.
+    fn paste(&mut self) {
+        if let Some(ask) = &mut self.ask {
+            ask.disturb(Instant::now());
+        }
+        self.warn("paste ignored: nothing here takes text".into());
+    }
+
     /// A failure in the status line, in yellow.
     fn warn(&mut self, message: String) {
         (self.status, self.alert) = (message, true);
     }
 
-    fn key(&mut self, code: KeyCode) {
+    /// `more`: another key came with this one, as in a paste the terminal does not mark.
+    fn key(&mut self, code: KeyCode, more: bool) {
         self.alert = false;
-        if let Some((t, _)) = self.confirm.take() {
+        if let Some(ask) = self.ask.take() {
+            return self.answer(ask, code, more);
+        }
+        if self.reader.is_none() || code == KeyCode::Esc {
+            self.notice = None;
+        }
+        if let Some((t, _, since)) = self.confirm.take() {
             match code {
+                KeyCode::Enter if more || since.elapsed() < actions::QUIET => {
+                    self.warn("Lazygit not opened: Enter came right after g, as in a paste".into());
+                }
                 KeyCode::Char('g') | KeyCode::Enter => self.launch = Some(t.id),
                 _ => self.status = "Lazygit not opened".into(),
             }
             return;
         }
         match code {
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => match &self.running {
+                Some(run) => self.warn(format!("wait: {} is still running", run.action.command(&run.id))),
+                None => self.quit = true,
+            },
+            KeyCode::Char('a') if self.reader.as_ref().is_some_and(|r| r.view == View::Decide) => self.approve(),
             KeyCode::Esc => match self.reader.as_mut().filter(|r| r.decided && r.view != View::Decide) {
                 Some(r) => r.switch(View::Decide, self.age),
                 None => self.close(),
@@ -1311,7 +1469,7 @@ impl App {
             }
             KeyCode::Char('o') => {
                 if let Some(id) = self.focused().map(|t| t.id.clone()) {
-                    self.status = match Command::new("task").args(["open", &id]).stdin(Stdio::null()).output() {
+                    self.status = match Command::new(actions::program()).args(["open", &id]).stdin(Stdio::null()).output() {
                         Ok(o) => String::from_utf8_lossy(&o.stdout).lines().find(|l| !l.trim().is_empty())
                             .unwrap_or("task open: no output").trim().to_string(),
                         Err(e) => format!("cannot run task open: {e}"),
@@ -1321,16 +1479,12 @@ impl App {
             KeyCode::Char('g') => match self.focused().map(|t| (t.id.clone(), t.title.clone())) {
                 None => self.warn("no card selected: Lazygit not opened".into()),
                 Some((id, title)) => match lazygit_target(&id) {
-                    Ok(t) => self.confirm = Some((t, title)),
+                    Ok(t) => self.confirm = Some((t, title, Instant::now())),
                     Err(e) => self.warn(e),
                 },
             },
             KeyCode::Char('f') if self.fetching.is_none() => {
-                let (tx, rx) = mpsc::channel();
-                thread::spawn(move || {
-                    let _ = tx.send(fetch());
-                });
-                self.fetching = Some(rx);
+                self.fetch(false);
                 self.status = "fetching from GitHub (read only)…".into();
                 // in the reader on an Issue, its comments too; on the decision view, also the PR's size
                 if let Some(r) = self.reader.as_mut().filter(|r| r.view.has_comments()) {
@@ -1369,9 +1523,9 @@ impl App {
         }
     }
 
-    /// The wheel scrolls the reader (the terminal reports it only there), not behind the Lazygit confirmation.
+    /// The wheel scrolls the reader (the terminal reports it only there), not behind a question.
     fn mouse(&mut self, kind: MouseEventKind) {
-        let Some(r) = self.reader.as_mut().filter(|_| self.confirm.is_none()) else { return };
+        let Some(r) = self.reader.as_mut().filter(|_| self.confirm.is_none() && self.ask.is_none()) else { return };
         match kind {
             MouseEventKind::ScrollDown => r.scroll(WHEEL),
             MouseEventKind::ScrollUp => r.scroll(-WHEEL),
@@ -1412,16 +1566,29 @@ impl App {
         let foot_rows = width.div_ceil((f.area().width as usize).saturating_sub(10).max(1)).clamp(1, 3) as u16;
         let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(foot_rows)])
             .areas(f.area());
+        // under the text: what the last action came to, then the decision view's actions
+        let mut bar = self.notice_rows(body.width as usize);
+        if let Some(r) = self.reader.as_ref().filter(|r| r.view == View::Decide) {
+            bar.insert(0, Line::from("─".repeat(body.width.min(TEXT_MAX) as usize)).dim());
+            bar.push(self.buttons(r));
+        }
+        let [text, bar_area] = Layout::vertical([Constraint::Min(1), Constraint::Length((bar.len() as u16).min(body.height / 2))])
+            .areas(body);
         match &mut self.reader {
-            Some(r) => r.draw(f, head, body),
-            None => self.draw_overview(f, head, body),
+            Some(r) => r.draw(f, head, text),
+            None => self.draw_overview(f, head, text),
+        }
+        let cut = bar.len().saturating_sub(bar_area.height as usize); // a short terminal keeps the last rows
+        f.render_widget(Paragraph::new(bar.split_off(cut)), bar_area);
+        if let Some(ask) = &mut self.ask {
+            draw_ask(f, body, ask);
         }
 
         let status = if self.alert { format!("  {status}").yellow() } else { format!("  {status}").dim() };
         let foot_line = Line::from(vec![format!(" {keys} ").reversed(), status]);
         f.render_widget(Paragraph::new(foot_line).wrap(Wrap { trim: false }), foot);
 
-        if let Some((t, title)) = &self.confirm {
+        if let Some((t, title, _)) = &self.confirm {
             let area = f.area();
             let (w, h) = (area.width.saturating_sub(4).min(90), area.height.saturating_sub(2).min(22));
             let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
@@ -1430,6 +1597,29 @@ impl App {
                 .title_bottom(Line::from(" g or ⏎ open Lazygit · any other key cancels ").bold());
             f.render_widget(Paragraph::new(handoff_lines(t, title)).block(block).wrap(Wrap { trim: false }), popup);
         }
+    }
+
+    /// The last action's outcome, wrapped: at most 8 rows.
+    fn notice_rows(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(n) = &self.notice else { return vec![] };
+        let style = Style::new().fg(if n.ok { Color::Green } else { Color::Red });
+        n.lines.iter().flat_map(|l| wrap_line(&Line::styled(format!(" {l}"), style), width)).take(8).collect()
+    }
+
+    /// The decision view's actions, dimmed where they do not apply, and the one under way.
+    fn buttons(&self, r: &Reader) -> Line<'static> {
+        let action = Action::approval(&r.task.status);
+        let refusal = if r.gone { Some("is no longer on the local board".into()) }
+            else { action.refusal(&r.task.status, r.decide.pr().is_some()) };
+        let label = format!(" a {} ", action.label());
+        let usable = refusal.is_none() && self.running.is_none();
+        let mut spans = vec![Span::raw(" "), if usable { label.bold().reversed() } else { label.dim() }, Span::raw("  ")];
+        spans.push(match (&self.running, refusal) {
+            (Some(run), _) => format!("running: {} ({}s)", run.action.command(&run.id), run.since.elapsed().as_secs()).yellow(),
+            (None, Some(why)) => format!("#{} {why}", r.task.id).dim(),
+            (None, None) => action.command(&r.task.id).dim(),
+        });
+        Line::from(spans)
     }
 
     /// The overview, for choosing a task: the board, the selected card's details, and the newest events.
@@ -1572,6 +1762,28 @@ impl App {
     }
 }
 
+/// The question before an action, in a yellow frame at the bottom of the area. Without the room for the card's whole
+/// number and title it asks for a larger terminal instead, and `y` does nothing (Ask::fits).
+fn draw_ask(f: &mut Frame, area: Rect, ask: &mut Ask) {
+    const KEYS: &str = " y yes · n or Esc no ";
+    let width = area.width.min(TEXT_MAX);
+    let inner = width.saturating_sub(4) as usize;
+    let mut lines = wrap_line(&Line::from(format!("#{} {}", ask.id, ask.title)).bold(), inner);
+    lines.push(Line::from(ask.action.command(&ask.id)).cyan());
+    lines.extend(wrap_line(&Line::from(ask.action.effect()).dim(), inner));
+    ask.fits = inner >= cols(KEYS) && lines.len() + 2 <= area.height as usize;
+    if !ask.fits {
+        lines = wrap_line(&Line::from("make the terminal larger").yellow(), inner);
+    }
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let frame = Rect::new(area.x, area.bottom() - height, width, height);
+    f.render_widget(Clear, frame);
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().yellow())
+        .padding(Padding::horizontal(1)).title(format!(" {}? ", ask.action.label()).bold())
+        .title_bottom(Line::from(if ask.fits { KEYS } else { " Esc no " }).bold());
+    f.render_widget(Paragraph::new(lines).block(block), frame);
+}
+
 /// Today's picture with its line under it, in the middle of the area.
 fn draw_today(f: &mut Frame, area: Rect, art: &super::art::Art) {
     let mut lines = super::art::lines(art);
@@ -1605,7 +1817,8 @@ fn lazygit(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> std::io::
     };
     let wt = tilde(&t.worktree);
     terminal.show_cursor()?;
-    execute!(std::io::stdout(), DisableMouseCapture)?; // the reader's wheel reports: Lazygit asks for its own
+    // the reader's wheel reports and the marks around a paste: Lazygit asks for its own
+    execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::try_restore()?; // the normal screen, in cooked mode: Lazygit sets up the terminal its own way
     let mode = stty(&["-g"]); // that mode, put back even if Lazygit dies in raw mode
     println!("task-rs: Lazygit in #{id}, {wt}. Quit Lazygit to return to the board.");
@@ -1645,6 +1858,8 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     let mut app = App::new();
     // the terminal reports the wheel in the reader only: on the board it keeps its own mouse selection
     let mut mouse = false;
+    // a paste comes as one event, marked by the terminal: its letters are not keys
+    execute!(std::io::stdout(), EnableBracketedPaste)?;
     while !app.quit {
         if mouse != app.reader.is_some() {
             mouse = !mouse;
@@ -1659,7 +1874,14 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
             match event::read()? {
                 // Ctrl-D or Ctrl-L is not d or l
                 Event::Key(k) if k.kind == KeyEventKind::Press
-                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => app.key(k.code),
+                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    let asked = app.ask.is_some();
+                    app.key(k.code, event::poll(Duration::ZERO)?);
+                    while !asked && app.ask.is_some() && event::poll(Duration::ZERO)? {
+                        event::read()?; // typed or pasted before the question was on the screen
+                    }
+                }
+                Event::Paste(_) => app.paste(),
                 Event::Mouse(m) => app.mouse(m.kind),
                 _ => {}
             }
@@ -1667,6 +1889,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         if let Some(id) = app.launch.take() {
             lazygit(terminal, &mut app, &id)?;
             mouse = false; // lazygit() turned the reports off
+            execute!(std::io::stdout(), EnableBracketedPaste)?;
         }
         app.tick();
     }
@@ -1681,9 +1904,9 @@ pub fn run() {
     if let Some(why) = no_terminal() {
         fail(why, "run `task-rs tui` in a terminal, or `task-rs list` for plain output", 1);
     }
-    let hook = std::panic::take_hook(); // ratatui's hook restores the screen, then this one turns the wheel reports off
+    let hook = std::panic::take_hook(); // ratatui's hook restores the screen, then this one turns the reports off
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         hook(info);
     }));
     let mut terminal = ratatui::try_init().unwrap_or_else(|e| {
@@ -1692,7 +1915,7 @@ pub fn run() {
     });
     let result = main_loop(&mut terminal);
     ratatui::restore();
-    let _ = execute!(std::io::stdout(), DisableMouseCapture); // ratatui does not turn the wheel reports off
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste); // ratatui does not turn them off
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -1914,15 +2137,21 @@ mod tests {
         }).collect()
     }
 
-    /// The rows of the details pane under its "digest of" line, for a card whose newest event has this digest.
-    fn digest_rows(digest: Value, width: u16) -> Vec<String> {
-        let mut app = App {
-            board: vec![Task { status: "Blocked".into(), ..task("goal") }], age: 0.0, changed: false, error: String::new(),
-            events: vec![serde_json::json!({"id": "5", "event": "Blocked", "time": "2026-12-27T05:30:00Z", "digest": digest})],
+    /// An app on this board, its first card selected, that has read no file.
+    fn app(board: Vec<Task>) -> App {
+        App {
+            board, age: 0.0, changed: false, error: String::new(), events: vec![],
             selected: ListState::default().with_selected(Some(0)), details: 0, details_page: 1, reader: None,
             status: String::new(), alert: false, offset: 0, seen: [None; 5], gate: Gate::load(), loaded_at: 0.0,
-            fetching: None, confirm: None, launch: None, quit: false,
-        };
+            fetching: None, after_action: false, again: false, ask: None, running: None, notice: None,
+            decided: HashMap::new(), confirm: None, launch: None, quit: false,
+        }
+    }
+
+    /// The rows of the details pane under its "digest of" line, for a card whose newest event has this digest.
+    fn digest_rows(digest: Value, width: u16) -> Vec<String> {
+        let mut app = app(vec![Task { status: "Blocked".into(), ..task("goal") }]);
+        app.events = vec![serde_json::json!({"id": "5", "event": "Blocked", "time": "2026-12-27T05:30:00Z", "digest": digest})];
         let mut term = Terminal::new(TestBackend::new(width, 40)).unwrap();
         let buf = term.draw(|f| app.draw_details(f, f.area())).unwrap().buffer.clone();
         let rows: Vec<String> = screen(&buf).iter().map(|r| r.trim_matches('│').trim_end().to_string()).collect();
@@ -2135,6 +2364,116 @@ mod tests {
         for (status, view) in [("In review", View::Decide), ("Blocked", View::Decide), ("wait for merge", View::Decide),
                                ("Backlog", View::Decide), ("Ready", View::Issue), ("In progress", View::Issue), ("Done", View::Issue)] {
             assert!(Reader::first_view(&Task { status: status.into(), ..task("") }) == view, "{status}");
+        }
+    }
+
+    fn card(id: u64, status: &str) -> Task {
+        Task { id: id.to_string(), num: id, status: status.into(), ..task("goal") }
+    }
+
+    /// The app with its reader on the decision view of its first card (no gh), and a fetch that never ends.
+    fn deciding(board: Vec<Task>) -> App {
+        let mut app = app(board);
+        let mut r = Reader::new(app.board[0].clone(), View::Decide, 0);
+        r.comments = Some(comments(&["PERSON-TEXT"]));
+        r.fill(0.0);
+        app.reader = Some(r);
+        app.fetching = Some(mpsc::channel().1);
+        app
+    }
+
+    #[test]
+    fn the_question_is_a_yellow_frame_with_the_whole_title_and_y_does_nothing_without_the_room_for_it() {
+        let mut app = deciding(vec![Task { title: "日本語の長い題名".repeat(8), ..card(8, "Backlog") }]);
+        let title = app.board[0].title.clone();
+        let mut draw = |app: &mut App, w, h| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let buf = term.draw(|f| app.draw(f)).unwrap().buffer.clone();
+            let rows = screen(&buf);
+            (buf, rows)
+        };
+        let (buf, rows) = draw(&mut app, 80, 30);
+        let y = rows.iter().position(|r| r.contains(" a Approve (Ready) ")).unwrap_or_else(|| panic!("{rows:#?}")) as u16;
+        assert!(rows[y as usize].contains("task start 8") && buf[(2, y)].modifier.contains(Modifier::REVERSED));
+        app.key(KeyCode::Char('a'), false);
+        let (buf, rows) = draw(&mut app, 80, 30);
+        let y = rows.iter().position(|r| r.starts_with("╭ Approve (Ready)? ")).unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(buf[(0, y as u16)].fg, Color::Yellow);
+        let shown: String = rows[y + 1..].iter().take_while(|r| r.starts_with('│'))
+            .map(|r| r.trim_matches(['│', ' '])).collect();
+        assert!(shown.starts_with(&format!("#8 {title}task start 8The card moves to Ready")), "{shown}");
+        assert!(rows.iter().any(|r| r.contains(" y yes · n or Esc no ")), "{rows:#?}");
+        assert!(app.ask.as_ref().unwrap().fits);
+        for (w, h) in [(80, 7), (20, 30), (3, 3), (1, 1)] {
+            draw(&mut app, w, h);
+            assert!(!app.ask.as_ref().unwrap().fits, "{w}x{h}");
+        }
+        assert!(draw(&mut app, 80, 7).1.iter().any(|r| r.contains("make the terminal larger")));
+        app.key(KeyCode::Char('n'), false); // in the quiet time, so not an answer either
+        assert!(app.ask.is_some() && app.running.is_none());
+    }
+
+    #[test]
+    fn a_button_that_does_not_apply_is_dim_and_says_why() {
+        for (status, why) in [("wait for merge", "#5 is wait for merge: approved already"), ("In review", "#5 has no PR to merge")] {
+            let mut app = deciding(vec![card(5, status)]);
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            let buf = term.draw(|f| app.draw(f)).unwrap().buffer.clone();
+            let rows = screen(&buf);
+            let y = rows.iter().position(|r| r.contains(" a Approve ")).unwrap() as u16;
+            assert!(rows[y as usize].contains(why), "{rows:#?}");
+            assert!(buf[(4, y)].modifier.contains(Modifier::DIM) && !buf[(4, y)].modifier.contains(Modifier::REVERSED));
+            app.key(KeyCode::Char('a'), false);
+            assert!(app.ask.is_none() && app.status == why, "{}", app.status);
+        }
+    }
+
+    /// The app's action ends with this result.
+    fn end(app: &mut App, id: &str, status: &str, result: Result<String, Vec<String>>) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        app.running = Some(Running { action: Action::Approve, id: id.into(), status: status.into(), since: Instant::now(), done: rx });
+        app.action_ended();
+    }
+
+    #[test]
+    fn a_decided_card_is_not_offered_again_while_the_copy_is_old() {
+        let mut app = deciding(vec![card(5, "In review"), card(6, "Ready"), card(7, "Blocked")]);
+        let needs = |app: &App| app.board.iter().map(|t| app.waits(t)).collect::<Vec<_>>();
+        assert_eq!(needs(&app), [true, false, true]);
+        app.decided.insert("5".into(), "In review".into());
+        assert_eq!(needs(&app), [false, false, true]);
+        app.board[0].status = "Blocked".into(); // it came back: to decide again
+        assert_eq!(needs(&app), [true, false, true]);
+    }
+
+    #[test]
+    fn an_action_that_worked_leaves_the_last_card_for_the_board_and_a_failed_one_stays() {
+        let mut app = deciding(vec![card(5, "In review"), card(6, "Ready")]);
+        app.reader.as_mut().unwrap().comments = None; // no gh in this test
+        end(&mut app, "5", "In review", Err(vec!["error: the queue is off".into(), "help: turn it on".into()]));
+        assert!(app.reader.is_some() && app.decided.is_empty() && !app.again);
+        let rows: Vec<String> = app.notice_rows(80).iter().map(|l| l.to_string()).collect();
+        assert_eq!(rows, [" task merge 5 failed", " error: the queue is off", " help: turn it on"]);
+        assert_eq!(app.notice_rows(80)[1].style.fg, Some(Color::Red));
+        // another card is read meanwhile: it stays
+        end(&mut app, "6", "In review", Ok("done".into()));
+        assert!(app.reader.is_some());
+        end(&mut app, "5", "In review", Ok("done".into()));
+        assert!(app.reader.is_none() && app.again, "the fetch under way may have missed it");
+        assert_eq!(app.notice_rows(80)[0].style.fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn q_and_a_wait_for_the_action_under_way() {
+        let mut app = deciding(vec![card(8, "Backlog")]);
+        let (_tx, rx) = mpsc::channel();
+        app.running = Some(Running { action: Action::Start, id: "8".into(), status: "Backlog".into(), since: Instant::now(), done: rx });
+        for key in ['q', 'a'] {
+            app.status.clear();
+            app.key(KeyCode::Char(key), false);
+            assert_eq!(app.status, "wait: task start 8 is still running");
+            assert!(!app.quit && app.ask.is_none());
         }
     }
 }

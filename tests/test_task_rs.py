@@ -6,10 +6,11 @@ local board, runs/<id>.json, logs and real git worktrees. `lazygit` on PATH is a
 (working directory, arguments, whether its stdin and stdout are a terminal, the terminal's mode), talks to the
 person through the terminal, and can change the board or exit with a code meanwhile. `gh` (TASK_GH) notes any call:
 the reader may ask it for an Issue's comments and a PR's size only, and the fake of IssueCommentsTest and
-DecisionViewTest answers that.
+DecisionViewTest answers that. `task` (TASK_RS_TASK) is missing, or the fake of ActionsTest, which notes how it ran.
 Skipped without cargo, and on Windows (no PTY).
 """
 import calendar
+import codecs
 import hashlib
 import json
 import os
@@ -252,7 +253,8 @@ class TuiCase(unittest.TestCase):
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
         """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
         env = {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
-               "TASK_GH": str(self.tmp / "gh"), "LANG": "en_US.UTF-8", "TMPDIR": str(self.tmp)}
+               "TASK_GH": str(self.tmp / "gh"), "TASK_RS_TASK": str(self.tmp / "task"), "LANG": "en_US.UTF-8",
+               "TMPDIR": str(self.tmp)}
         argv = [str(self.binary), "tui"]
         if then_stty:
             argv = ["/bin/sh", "-c", f'"$0" tui; echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
@@ -265,6 +267,7 @@ class TuiCase(unittest.TestCase):
             finally:
                 os._exit(127)
         self.pid, self.fd, self.screen = pid, fd, Screen(rows, cols)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.wait_screen("needs you")
 
     def read(self, seconds):
@@ -279,7 +282,7 @@ class TuiCase(unittest.TestCase):
                 break
             if not chunk:
                 break
-            text = chunk.decode("utf-8", "replace")
+            text = self.decoder.decode(chunk)  # a character cut by the read waits for its other bytes
             self.out += text
             self.screen.feed(text)
             return True
@@ -1233,9 +1236,8 @@ class IssueCommentsTest(CommentsCase):
         self.assertEqual(self.quit(), 0)
 
 
-class DecisionViewTest(CommentsCase):
-    """Enter on a card to decide opens the decision view, read only: the report's parts in the order to decide from,
-    the PR's size, and the Please review checklist, whose ticks are kept in state/task-rs/checks.json."""
+class DecisionViewCase(CommentsCase):
+    """A board with a card in each of four statuses, a report, and its PR's size."""
 
     PR = "https://github.com/someone/app/pull/41"
     BODY = ("<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- SUMMARY-TEXT\n\n### How to check it yourself\n\n"
@@ -1267,6 +1269,11 @@ class DecisionViewTest(CommentsCase):
         self.assertEqual(self.quit(), 0)
         os.close(self.fd)
         self.fd = None
+
+
+class DecisionViewTest(DecisionViewCase):
+    """Enter on a card to decide opens the decision view: the report's parts in the order to decide from, the PR's
+    size, and the Please review checklist, whose ticks are kept in state/task-rs/checks.json."""
 
     def test_enter_shows_the_report_and_the_prs_size_and_the_ticks_are_kept_until_a_newer_report(self):
         runs = snapshot(self.state / "runs")
@@ -1379,6 +1386,237 @@ class DecisionViewTest(CommentsCase):
         self.assertIn("no PR", self.body())
         self.assertFalse([c for c in self.calls() if c.startswith("pr ")])  # no PR, nothing to ask
         self.assertEqual(self.quit(), 0)
+
+
+FAKE_TASK = r"""#!/bin/sh
+# a fake task: notes its arguments and its process group, waits while $T/wait is there, prints $T/out, exits with $T/code
+echo "$*" >> "$T/calls"
+echo "$$ $(ps -o pgid= -p $$)" > "$T/group"
+if [ -t 0 ]; then echo "stdin is the terminal" >> "$T/calls"; fi
+while [ -f "$T/wait" ]; do sleep 0.1; done
+if [ -f "$T/board" ]; then cp "$T/board" "$T/../home/.local/state/task-hub/board-cache.json"; fi
+if [ -f "$T/out" ]; then cat "$T/out"; else echo "ok: $*"; fi || echo "could not print" >> "$T/calls"
+echo "$*" >> "$T/ended"
+if [ -f "$T/code" ]; then exit "$(cat "$T/code")"; fi
+"""
+PASTE = "\x1b[200~{}\x1b[201~"  # a bracketed paste, as a terminal sends it
+
+
+class ActionsTest(DecisionViewCase):
+    """`a` on the decision view approves its card through the `task` CLI, once, and only after a `y` that a person
+    typed. Pasted text is never a key."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / "taskdir"
+        self.t.mkdir()
+        fake = self.tmp / "task"  # TASK_RS_TASK
+        fake.write_text(FAKE_TASK.replace("$T", str(self.t)))
+        fake.chmod(0o755)
+
+    def ran(self, file="calls"):
+        path = self.t / file
+        return path.read_text().splitlines() if path.exists() else []
+
+    def wait_ran(self, count, file="calls", timeout=15):
+        end = time.time() + timeout
+        while len(self.ran(file)) < count:
+            if time.time() > end:
+                self.fail(f"task ran {self.ran(file)}, not {count} time(s); the screen:\n{self.screen.text()}")
+            if self.fd is None:
+                time.sleep(0.1)
+            else:
+                self.read(0.1)
+        return self.ran(file)
+
+    def open_first(self):
+        self.start()
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+
+    def ask(self, command):
+        """`a`, the question for this command, and the quiet time after it."""
+        self.press("a")
+        self.wait_screen("y yes · n or Esc no")
+        self.assertIn(command, self.screen.text())
+        self.settle(0.5)
+
+    def test_nothing_runs_before_y_and_then_task_merge_runs_once_and_the_next_card_opens(self):
+        self.open_first()
+        self.wait_screen(" a Approve   task merge 5")
+        self.ask("task merge 5")
+        self.assertIn("#5 Alpha", self.body())
+        for key in ("\r", "Y", "a", "q", " "):  # none of them is a yes
+            self.press(key)
+            self.settle(0.5)
+            self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.press("n")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertNotIn("y yes", self.screen.text())
+        self.ask("task merge 5")
+        self.press("\x1b")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertEqual(self.ran(), [])
+
+        (self.t / "out").write_text("merge:\n  id: 5\n  status: wait for merge\n  position: 1\n")
+        reads = sum("projectV2" in c for c in self.calls())
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)  # the next card that needs a decision, though the copy is old
+        self.wait_screen("task merge 5: done · status: wait for merge · position: 1")
+        self.assertIn("Decide", self.header())
+        self.assertIn("no other card to decide", self.body())  # #5 is decided
+        self.wait_screen("fetch failed", self.status)  # the fake gh has no board; it was asked for it, to read only
+        self.assertGreater(sum("projectV2" in c for c in self.calls()), reads)
+        self.assertEqual(self.ran(), ["merge 5"])
+        pid, group = self.ran("group")[0].split()
+        self.assertEqual(pid, group)
+
+        # the last one: back to the board, which says what happened
+        self.wait_screen("a Approve   task merge 6")
+        self.ask("task merge 6")
+        self.press("y")
+        self.wait_screen(" Board ")
+        self.wait_screen("task merge 6: done")
+        self.settle(1)
+        self.assertEqual(self.ran(), ["merge 5", "merge 6"])
+        self.assertNotIn("mutation", "\n".join(self.calls()))
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_backlog_card_is_started_and_one_that_waits_for_its_merge_is_left_alone(self):
+        self.write_board(item(8, "Delta", "Backlog"), item(9, "Echo", "wait for merge"))
+        self.start()  # wait for merge is above Backlog
+        self.press("\r")
+        self.wait_screen("#9 is wait for merge: approved already")
+        self.press("a")
+        self.wait_screen("#9 is wait for merge: approved already", self.status)
+        self.settle(0.5)
+        self.press("y")
+        self.settle(0.5)
+        self.assertNotIn("y yes", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("j\r")
+        self.wait_screen("a Approve (Ready)   task start 8")
+        self.ask("task start 8")
+        self.assertIn("#8 Delta", self.body())
+        # as task start does, the fake writes the board: the card has moved
+        (self.t / "board").write_text(json.dumps(self.board(item(8, "Delta", "Ready"), item(9, "Echo", "wait for merge"))))
+        self.press("y")
+        self.wait_screen("task start 8: done")
+        self.wait_screen("#9 Echo", self.header)
+        self.assertEqual(self.ran(), ["start 8"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_paste_never_approves_and_never_opens_lazygit(self):
+        self.run_file(5, self.worktree(5))
+        self.install_fake()
+        self.start()
+        self.assertIn("\x1b[?2004h", self.out)
+        # on the board: marked by the terminal, then not marked
+        for text in ("g\r", "gg", "\rag\ry\r"):
+            self.press(PASTE.format(text))
+            self.wait_screen("paste ignored", self.status)
+            self.assertNotIn("Open Lazygit?", self.screen.text())
+            self.press("k")
+        self.press("g\r")
+        self.wait_screen("Lazygit not opened: Enter came right after g", self.status)
+        self.assertIn(" Board ", self.screen.text())
+        # on the decision view, where a asks
+        self.press("\r")
+        self.wait_screen("a Approve   task merge 5")
+        self.press(PASTE.format("a\ry\rg\r"))
+        self.wait_screen("paste ignored", self.status)
+        self.assertNotIn("y yes", self.screen.text())
+        self.press("a\ry\r")  # not marked: the question is up, and the rest is no answer
+        self.wait_screen("y yes · n or Esc no")
+        self.press("y")  # within the quiet time of what came before it
+        self.press("y\r")
+        self.settle(1)
+        self.assertIn("y yes · n or Esc no", self.screen.text())
+        for text in ("y", "y\r", "yes\ry"):  # while it asks, long after it came up
+            self.press(PASTE.format(text))
+            self.settle(0.5)
+            self.press(text + "\r")
+            self.settle(0.5)
+            self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.assertFalse(self.fake_ran())
+        self.press("n")
+        self.wait_screen("not done", self.status)
+        # Lazygit still opens for a person, without task-rs's paste marks, and they are back after it
+        self.press("g")
+        self.wait_screen("Open Lazygit?")
+        self.settle(0.5)
+        self.press("\r")
+        self.assertIn("\x1b[?2004l", self.expect("FAKE-LAZYGIT ready"))
+        self.press("\r")
+        self.assertIn("\x1b[?2004h", self.expect("back from Lazygit in #5"))
+        self.press("q")
+        self.assertEqual(self.wait_exit(), 0)
+        self.assertIn("\x1b[?2004l", self.out[self.mark:])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_failure_shows_tasks_error_and_help_and_stays_on_the_card(self):
+        (self.t / "out").write_text("error: the merge queue is off\nhelp: set  [merge]  queue = on\n")
+        (self.t / "code").write_text("1")
+        self.open_first()
+        comments = sum("comments(last: 100)" in c for c in self.calls())
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("task merge 5 failed")
+        self.wait_screen("error: the merge queue is off")
+        self.wait_screen("help: set  [merge]  queue = on")
+        self.assertIn("#5 Alpha", self.header())
+        self.settle(1)
+        self.assertEqual(sum("comments(last: 100)" in c for c in self.calls()), comments + 1)  # it may have written one
+        self.assertFalse([c for c in self.calls() if "projectV2" in c])
+        self.assertEqual(self.ran(), ["merge 5"])
+        # and it can be tried again
+        (self.t / "code").unlink()
+        (self.t / "out").unlink()
+        self.ask("task merge 5")
+        self.assertNotIn("the merge queue is off", self.screen.text())
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)
+        self.assertEqual(self.ran(), ["merge 5", "merge 5"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_without_task_it_says_how_to_find_it(self):
+        (self.tmp / "task").unlink()
+        self.open_first()
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("error: cannot run")
+        self.wait_screen("help: put `task` on PATH, or set TASK_RS_TASK to its path")
+        self.assertEqual(self.quit(), 0)
+
+    def test_q_waits_for_a_running_action_and_a_closed_terminal_does_not_stop_it(self):
+        (self.t / "wait").write_text("")
+        self.open_first()
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_ran(1)
+        self.wait_screen("running: task merge 5")
+        for key in ("q", "a"):
+            self.press(key)
+            self.wait_screen("wait: task merge 5 is still running", self.status)
+            self.assertNotIn("y yes", self.screen.text())
+        self.press("d")  # the other keys go on
+        self.wait_screen(" Diff ", self.header)
+        # the terminal closes: task-rs ends, and task goes on to its end
+        os.close(self.fd)
+        self.fd = None
+        end = time.time() + 15
+        while os.waitpid(self.pid, os.WNOHANG)[0] == 0:
+            self.assertLess(time.time(), end, "task-rs outlived its terminal")
+            time.sleep(0.1)
+        self.pid = None
+        self.assertEqual(self.ran("ended"), [])
+        (self.t / "wait").unlink()
+        self.assertEqual(self.wait_ran(1, "ended"), ["merge 5"])
+        self.assertEqual(self.ran(), ["merge 5"])  # once, and it could still print
 
 
 class HerdrPaneTest(TuiCase):
