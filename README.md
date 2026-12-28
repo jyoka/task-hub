@@ -205,6 +205,7 @@ In Kiro or Claude Code, just say it in the chat ("make this a task", "start #12"
 | `task review <id> --no-write --ref <commit>` | Tries the automated review on a card's code at a commit and prints the verdict, to compare `[runner] review_mode` and cheaper reviews on past cards. Writes nothing |
 | `task show <id> [--full \| --digest \| --json]` | Shows the Issue and the latest report (`--json` for programs such as the Kiro extension) |
 | `task log <id> [--full]` | Shows the output of the run on this machine |
+| `task stop <id>` | Stops the run on this machine, as Ctrl-C in its tab does: what it did so far is pushed and the card goes Blocked. Does nothing when the task is not running. Not on Windows |
 | `task open <id>` | Opens the worktree in your IDE (`[ide] open`) |
 | `task events [--follow \| --next]` | Shows recent events (column moves, triage, long runs) |
 | `task stats [--flaky-days N]` | Sums up the runs (reviews, send-backs, Blocked reasons, tokens, cost), and the tests that failed when the merge queue ran CI again ([flaky tests](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |

@@ -93,7 +93,8 @@ you need (a `digest: none` line, or an In review with neither `review:` nor `rep
   finish by itself (Blocked, closed as not planned) needs the user: say which.
 - **slow**: a run is taking much longer than usual for its agent (its `reason` says how long it has run and how
   long it usually takes). One line: the task, both times, and that if they want to stop it, Ctrl-C in that task's
-  herdr tab (its work so far is pushed and the card goes Blocked). Do not stop it yourself.
+  herdr tab, or `task stop <id>` anywhere on this machine (not on Windows): its work so far is pushed and the card
+  goes Blocked. Do not stop it yourself.
 - **conflict**: an In review PR now conflicts with its base (only with `[merge] queue = on`). One line: the task
   and its PR, and that `task merge <id>` queues it, after which task-hub resolves the conflict and merges it once
   its checks pass. Do not queue it yourself: queuing approves the merge, and only the user decides that.
@@ -200,7 +201,7 @@ Whether work goes in stays the user's decision, so carry out only what they expl
 ## Never
 
 - Approve pull requests.
-- Stop, kill, or send Ctrl-C to a run, even a `slow` one. Stopping stays with the user.
+- Stop (`task stop`), kill, or send Ctrl-C to a run, even a `slow` one. Stopping stays with the user.
 - Merge or close pull requests, or run `task done`, on your own judgment, including after a "yes" to something you
   suggested. Do these only when the user asks for them by name (above).
 - Start or register anything the user did not approve in this conversation.

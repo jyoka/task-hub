@@ -237,7 +237,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "review_attempt",
             "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session", "session_role", "budget",
             "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits", "resume_why", "comments_since",
-            "undelivered", "drafts", "withheld", "display"]
+            "undelivered", "drafts", "withheld", "display", "stopping"]
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
@@ -264,9 +264,12 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # aside when this run started; drafts: those with a report of this run, set aside before its agent goes on and writes
 # it again. The run's comments name them (undelivered_line)
 # withheld: whose comments launch did not give this run (human_comments), {login: [links]}; the reports name them
+# stopping: "yes" once a Ctrl-C (or `task stop`) stopped the run's agent or [setup], while the run still pushes what it
+# did, so a second `task stop` does not cut that short. Empty again when another agent of the run (a replanner) or a
+# conflict fix starts
 RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "review_attempt", "interrupted", "resumes", "resumed",
              "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until", "limit_agent",
-             "limit_waits", "resume_why", "undelivered", "drafts", "withheld")
+             "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping")
 MAX_RESUMES = 1  # a run that stops unexpectedly is resumed this often, then Blocked (decision 7); no setting
 RESUME_STAGES = ("preparing", "setup", "agent", "review", "retry", "finishing")  # the stages a run can go on from
 LIMITS = STATE / "limits"  # <agent>.json: until when that agent's usage limit holds back its runs (note_limit)
@@ -1818,6 +1821,11 @@ def emit(t, event, **extra):
     notify(e)
 
 
+def slow_advice(tid):
+    """What a person can do about a run that takes long; Windows has no `task stop`."""
+    return f"`task log {tid}` shows what it is doing" if WINDOWS else f"stop it with `task stop {tid}`, if you want"
+
+
 def notification(e):
     """An event's notification (title, body), built from the event and its digest: no LLM, no GitHub."""
     if e["event"] == "update":  # task-hub's own new release, not a task's event
@@ -1826,7 +1834,7 @@ def notification(e):
     body = [f"{k}: {v}" for k in DIGEST_KEYS if k != "pr" for v in (d.get(k) if isinstance(d.get(k), list) else [d.get(k)])
             if v]
     if e["event"] == "slow":  # the notification may be all the human sees of it
-        body.append("stop it with Ctrl-C in its tab, if you want; task-hub never does")
+        body.append(f"{slow_advice(e['id'])}; task-hub never stops it")
     return f"#{e['id']} {e['event']}: {e.get('title', '')}", "\n".join(body + ([d["pr"]] if d.get("pr") else []))
 
 
@@ -2962,12 +2970,26 @@ def run_setup(t, wt, say):
     say(f"== setup: {cmd}")
     before = set(git_shared(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n"))
     changed_before = set(git_shared(wt, "diff", "--name-only", "HEAD").stdout.split("\n"))
-    # with [sandbox] on, as the agent's user: it runs on files an earlier run's agent may have rewritten
-    proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    for line in proc.stdout:
-        say(line.rstrip("\n"))
-    code = proc.wait()
+    proc = None
+    t["agent_running"] = True  # never saved: a SIGHUP or SIGTERM now raises Interrupted, so the command is stopped
+    try:
+        # with [sandbox] on, as the agent's user: it runs on files an earlier run's agent may have rewritten
+        proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                **AGENT_GROUP)
+        for line in proc.stdout:
+            say(line.rstrip("\n"))
+        code = proc.wait()
+    except (KeyboardInterrupt, Interrupted) as e:  # `task stop` signals only this process: stop the whole group here
+        if isinstance(e, KeyboardInterrupt):  # as in agent_process, before the wait for it to end
+            t["stopping"] = "yes"
+            with contextlib.suppress(OSError):
+                save_run(t)
+        if proc:
+            stop_agent(proc)
+        raise  # cmd_run ends the run
+    finally:
+        t["agent_running"] = False
     if code != 0:
         return f"setup failed (exit {code}), see `task log {t['id']}`"
     new = sorted(set(git_shared(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n")) - before)
@@ -4063,6 +4085,7 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
         # it showed
         t["agent_stopped"], t["agent_silenced"], t["agent_steps"], t["agent_group"] = False, False, 0, 0
         t["agent_limit"] = None  # never saved either: the usage limit it said it hit (usage_limit)
+        t["stopping"] = ""  # this one can be stopped again
     tail = collections.deque(maxlen=LIMIT_TAIL)  # its last lines of text, never its tool steps
     try:
         if t is not None:
@@ -4122,7 +4145,11 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
         if t is not None:  # claude -p may end an error result with exit 0: its result line says so
             t["agent_limit"] = usage_limit(tail, code != 0 or any(s.startswith("== claude ended with") for s in tail))
         return code
-    except (KeyboardInterrupt, Interrupted) as e:  # Ctrl-C in the pane stops the agent; still push what it did
+    except (KeyboardInterrupt, Interrupted) as e:  # Ctrl-C in the pane, or `task stop`; still push what it did
+        if t is not None and isinstance(e, KeyboardInterrupt):  # before the wait for the agent to end
+            t["stopping"] = "yes"
+            with contextlib.suppress(OSError):  # a full disk must not leave the agent running
+                save_run(t)
         code = stop_agent(proc) if proc else 130
         if t is not None:
             t["agent_stopped"] = True
@@ -5693,6 +5720,8 @@ INTERRUPTS = [s for s in (getattr(signal, "SIGHUP", None), signal.SIGTERM) if s]
 
 def cmd_run(a):
     t = {"id": a["id"], **load_run(a["id"])}
+    # started from a shell without job control (`task watch &` in a script), it would ignore SIGINT: `task stop` sends it
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     t["pid"] = str(os.getpid())
     save_run(t)
     log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
@@ -7225,7 +7254,8 @@ def launch_fix(t, base, head):
     wt = merge_worktree(t, head)
     LOGS.mkdir(parents=True, exist_ok=True)
     # `started` stays the last run's: a re-run's prompt gets the comments since then, the review of the PR included
-    t.update(worktree=str(wt), branch=head, log=str(LOGS / f"{t['id']}.log"), pid="", stage="conflict-fix")
+    t.update(worktree=str(wt), branch=head, log=str(LOGS / f"{t['id']}.log"), pid="", stage="conflict-fix",
+             stopping="")  # "yes" from a run stopped earlier: `task stop` would take the fix as stopping already
     save_run(t)  # before it starts: the run reads it
     t["pid"] = str(start_logged([sys.executable, str(BIN), "_fix", t["id"], base],
                                    wt if sandbox_mode() == "off" else DATA, t["log"]).pid)
@@ -7244,6 +7274,8 @@ def cmd_fix(a):
     """One conflict fix (launch_fix): merge the base into the PR's own branch, let the agent resolve the conflicts,
     make the merge commit (two parents) and push it. One that cannot be finished is undone, and the card is Blocked."""
     t = {"id": a["id"], **load_run(a["id"])}
+    # started from a shell without job control (`task watch &` in a script), it would ignore SIGINT: `task stop` sends it
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     t["pid"] = str(os.getpid())
     save_run(t)
     log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
@@ -7264,6 +7296,9 @@ def cmd_fix(a):
     except RuntimeError as e:
         # the agent may have written its report before the merge commit failed (a hook of the repo)
         reason, report, conflicted, keep = f"the conflict fix failed: {e}", agent_file(wt / REPORT_FILE) or "", [], False
+    except KeyboardInterrupt:  # `task stop` outside the agent (git, a hook, the push): undone like any other
+        reason, report, conflicted, keep = "the conflict fix was stopped with Ctrl-C", agent_file(wt / REPORT_FILE) or "", [], False
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a stop from here on must not cut short the undoing and the report
     if reason and not keep:  # nothing of it reaches the PR
         say(f"== {reason}")
         git_shared(wt, "merge", "--abort")
@@ -7432,7 +7467,7 @@ def sync(started_here=False):
             elif before == IN_PROGRESS:  # alive: tell once if it runs much longer than usual
                 slow = check_slow(t)
                 if slow:
-                    lines.append(f"slow: task {t['id']} {slow} (stop it with Ctrl-C in its tab)")
+                    lines.append(f"slow: task {t['id']} {slow} ({slow_advice(t['id'])})")
             elif StatusLifecycle.needs_merge_watch(t):
                 merged, pull = pr_merged(t)
                 if merged:
@@ -9177,6 +9212,39 @@ def cmd_log(a):
         *([f"help: Run `task log {t['id']} --full` for all lines"] if len(lines) > len(shown) else []))
 
 
+def cmd_stop(a):
+    """Stop the task's run (or its conflict fix) on this machine as Ctrl-C in its pane does: SIGINT to `_run` alone,
+    which stops its agent itself. Reads and writes nothing on GitHub: the run moves its card."""
+    t = {"id": a["id"], **load_run(a["id"])}
+    tid = t["id"]
+    # no stage: the run is over and its process only ends (a record with no pid yet is of a run on its way)
+    if not t.get("stage") or not alive(t):
+        out(f"task: #{tid} is not running on this machine (no-op)")
+        return
+    # it has a console of its own there (DETACHED), out of reach of a Ctrl-C from here; killed, it would push nothing
+    # and be resumed
+    if WINDOWS:
+        fail(f"`task stop` does not work on Windows; the run of task {tid} goes on",
+             f"`task log {tid}` shows what it is doing")
+    if t.get("stopping"):
+        out(f"task: #{tid} is already stopping (no-op)")
+        return
+    if not t.get("pid"):
+        fail(f"task {tid} is only starting: it has no process to stop yet", f"run `task stop {tid}` again in a few seconds")
+    try:
+        os.kill(int(t["pid"]), signal.SIGINT)
+    except ProcessLookupError:  # it ended since alive()
+        out(f"task: #{tid} is not running on this machine (no-op)")
+        return
+    if t["stage"] == "conflict-fix":
+        then = "its merge is undone, nothing is pushed, and the card goes Blocked"
+    elif t.get("agent_pid"):
+        then = "what it did so far is pushed, and the card goes Blocked"
+    else:  # cmd_run ends at once there (stopped)
+        then = "no agent is running, so nothing more is pushed; the next check of the board makes the card Blocked"
+    out(f"stopping: task {tid} (pid {t['pid']}, {t['stage']})", f"  as with Ctrl-C: {then}")
+
+
 def cmd_open(a):
     """Open this task's worktree in the IDE named by [ide] open, or, if none is set, print its path."""
     t = {"id": a["id"], **load_run(a["id"])}
@@ -9917,6 +9985,9 @@ COMMANDS = {
              "task show <id> [--full | --digest | --json]  # the Issue and its latest report; --digest: only what to "
              "decide from; --json: the card, the Issue's body, its latest report and its comments as one JSON object"),
     "log": (cmd_log, ["id"], {"full": False}, "task log <id> [--full]  # the run's output on this machine"),
+    "stop": (cmd_stop, ["id"], {},
+             "task stop <id>  # stop the task's run on this machine, as Ctrl-C in its tab: what it did so far is pushed "
+             "and the card goes Blocked (not on Windows)"),
     "open": (cmd_open, ["id"], {},
              "task open <id>  # open the task's worktree in your IDE ([ide] open), or print its path"),
     "new": (cmd_new, [], {"title": True, "repo": True, "base": True, "agent": True, "goal": True, "goal-file": True,

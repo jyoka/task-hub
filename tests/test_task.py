@@ -549,6 +549,9 @@ if "You resolve the merge conflicts of one task-hub PR" in prompt:  # the merge 
         report = "## Blocked\n\nBoth sides rewrite the greeting; which one wins?\n\n" + report
         if "STRAYS" in prompt:
             report = report.replace("\n\n## Report", "\nThe tests cover neither.\n\n## 1. Both sides\n\nmemo one\n\n## Report")
+    if kind == "hang":  # until it is stopped
+        print("fixing", flush=True)
+        import time; time.sleep(60)
     if kind == "commit":  # breaks the rule: makes the merge commit itself
         subprocess.run(["git", "commit", "-qam", "my own merge"], check=True)
     Path(".task-report.md").write_text(report)
@@ -6549,7 +6552,7 @@ wait
         self.task("start", tid)
         self.wait_for(lambda: "waiting" in self.task("log", tid))
         time.sleep(1.5)
-        self.assertIn(f"slow: task {tid} running 0 min", self.task())
+        self.assertRegex(self.task(), rf"slow: task {tid} running 0 min.* \(stop it with `task stop {tid}`, if you want\)")
         self.assertEqual(len(self.slow_events()), 1)
         line = self.task("events", "--only", "slow").strip()
         self.assertEqual(line, f"event: #{tid} slow | Add hello | jyoka/app | reason running 0 min, "
@@ -6557,7 +6560,7 @@ wait
         self.wait_for(lambda: self.notifications())  # shown by default: the human learns of it without /chief
         self.assertEqual(self.notifications()[-1][-2:], [f"#{tid} slow: Add hello", "reason: running 0 min, no usual "
                                                          "time for fake yet (under 3 finished runs, so 30 min)\n"
-                                                         "stop it with Ctrl-C in its tab, if you want; task-hub never does"])
+                                                         f"stop it with `task stop {tid}`, if you want; task-hub never stops it"])
         self.assertIn("slow: 1 run(s) got a `slow` event", self.task("stats"))  # before any run has finished
         self.assertNotIn("slow:", self.task())  # the next check: already told
         self.assertEqual(len(self.slow_events()), 1)
@@ -7543,6 +7546,120 @@ wait
         self.assertEqual(self.wait(tid), "Blocked")
         self.assertTrue(self.pr(tid)["isDraft"])
         self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+
+    def test_stop_ends_a_run_as_ctrl_c_does_and_a_second_stop_leaves_the_push_alone(self):
+        tid = self.new("slow")
+        self.task("start", tid)
+        self.wait_for(lambda: "waiting" in self.task("log", tid) and self.run_state(tid).get("agent_pid"))
+        pid = self.run_state(tid)["pid"]
+        said = self.task("stop", tid)
+        self.assertEqual(said.splitlines()[0], f"stopping: task {tid} (pid {pid}, agent)")
+        self.assertIn("pushed", said)
+        again = self.task("stop", tid)  # at once, while the first is being acted on: it must not cut the push short
+        self.assertRegex(again, rf"^task: #{tid} (is already stopping|is not running on this machine) \(no-op\)\n$")
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertTrue(self.pr(tid)["isDraft"])
+        self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+        self.assertIn("== stopped with Ctrl-C", self.task("log", tid, "--full"))
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertEqual(len(self.agent_calls()), 1)  # never resumed
+
+    def test_stop_outside_the_agent_blocks_the_card_at_the_next_check(self):
+        self.write_config(extra="\n[setup]\njyoka/app = echo setting up && sleep 3\n")
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.wait_for(lambda: "setting up" in self.task("log", tid))
+        said = self.task("stop", tid)
+        self.assertIn(", setup)", said)
+        self.assertIn("next check of the board", said)
+        self.assertIn("nothing more is pushed", said)
+        self.wait_ended(tid)
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertIn("not resumed: it was stopped with Ctrl-C", self.comments(tid)[-1])
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_a_run_stopped_during_setup_leaves_nothing_of_the_setup_command_running(self):
+        """Ctrl-C in a tab reaches the whole foreground group; a signal to `_run` alone must do as much. SIGHUP (a
+        closed tab) and SIGTERM too, now that the command is in a group of its own."""
+        went_on = self.root / "setup-went-on"
+        inner = f"(sleep 5; touch {went_on}.child) & echo setting up; sleep 5; touch {went_on}"
+        self.write_config(extra=f"\n[setup]\njyoka/app = sh -c '{inner}'; echo after\n")
+        for how in ("stop", signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(how):
+                tid = self.new("ok")
+                self.task("start", tid)
+                self.wait_for(lambda: "\nsetting up\n" in self.task("log", tid))
+                began, run = time.monotonic(), int(self.run_state(tid)["pid"])
+                if how == "stop":
+                    self.task("stop", tid)
+                else:
+                    os.kill(run, how)
+                self.wait_for(lambda: process_gone(run))
+                self.assertLess(time.monotonic() - began, 4, "too late to tell whether the command was stopped")
+                self.assertEqual(self.run_state(tid)["interrupted"], "SIGINT" if how == "stop" else how.name)
+                time.sleep(6)
+                self.assertEqual([f.name for f in self.root.glob("setup-went-on*")], [])
+                self.task("done", tid)  # else the next check resumes the one a SIGHUP or SIGTERM ended
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_stop_reaches_a_run_whose_starter_ignored_sigint(self):
+        """A shell without job control starts `task watch &` with SIGINT ignored, and what it starts inherits that."""
+        tid = self.new("slow")
+        subprocess.run(["sh", "-c", '"$0" start "$1" & wait', str(BIN), tid], env=self.env, check=True,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        self.wait_for(lambda: "waiting" in self.task("log", tid) and self.run_state(tid).get("agent_pid"))
+        self.task("stop", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+
+    def test_stop_of_a_task_that_is_not_running_changes_nothing(self):
+        never, ended, reused = self.new(), self.new("stuck"), self.new()
+        self.task("start", ended)
+        self.assertEqual(self.wait(ended), "Blocked")
+        self.wait_ended(ended)
+        other = subprocess.Popen(["python3", "-c", "import time; time.sleep(60)", "_run", "99"])
+        self.addCleanup(other.wait, 10)
+        self.addCleanup(other.kill)
+        self.run_file(reused).write_text(json.dumps({"pid": str(other.pid), "started": "2026-01-01T00:00:00Z"}))
+        runs = self.run_file(ended).parent
+        files = lambda: {f.name: f.read_bytes() for f in runs.iterdir() if f.is_file()}
+        before = files(), self.gh()["items"], self.gh()["issues"], self.events_file().read_text()
+        for tid in (never, ended, reused, "999"):
+            with self.subTest(tid):
+                self.assertEqual(self.task("stop", tid), f"task: #{tid} is not running on this machine (no-op)\n")
+        self.assertEqual((files(), self.gh()["items"], self.gh()["issues"], self.events_file().read_text()), before)
+        self.assertIsNone(other.poll())  # the pid is another task's run now
+
+    def test_stop_of_a_run_that_is_only_starting_says_to_try_again(self):
+        tid = self.new()
+        self.run_file(tid).parent.mkdir(parents=True, exist_ok=True)
+        self.run_file(tid).write_text(json.dumps({"pid": "", "stage": "preparing", "started": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+        self.assertIn(f"task {tid} is only starting", self.task("stop", tid, code=1))
+
+    def test_stop_on_windows_sends_nothing_and_says_so(self):
+        """docs/windows.md: a background run there has no console a Ctrl-C could reach, and ending its process would
+        lose the push and be resumed. With nothing running it is the same no-op as elsewhere."""
+        task = self.hub_module()
+        sent, record = [], {"pid": "4242", "started": "2026-01-01T00:00:00Z", "stage": "agent"}
+        for command, code, said in (("python task _run 7", 1, "error: `task stop` does not work on Windows"),
+                                    ("", 0, "task: #7 is not running on this machine (no-op)")):
+            with self.subTest(command), unittest.mock.patch.object(task, "WINDOWS", True), \
+                    unittest.mock.patch.object(task, "load_run", lambda tid: dict(record)), \
+                    unittest.mock.patch.object(task, "windows_command_line", lambda pid: command), \
+                    unittest.mock.patch.object(task.os, "kill", lambda *a: sent.append(a)), \
+                    contextlib.redirect_stdout(io.StringIO()) as shown:
+                try:
+                    task.cmd_stop({"id": "7"})
+                    ended = 0
+                except SystemExit as e:
+                    ended = e.code
+                self.assertEqual(ended, code)
+                self.assertIn(said, shown.getvalue())
+        self.assertEqual(sent, [])
 
     def test_ctrl_c_stops_what_the_agent_started_too(self):
         tid = self.new("slowtree")
@@ -9450,6 +9567,47 @@ wait
         self.assertTrue(any(c.startswith("<!-- task-hub agent -->") for c in self.comments(first)))
         self.assertIn(f"Resolved the conflicts of task/{first} with origin/main", self.comments(first)[-1])
 
+    def test_stop_ends_a_conflict_fix_and_nothing_of_it_is_pushed(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second FIX=hang")
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged
+        self.task()  # second conflicts: the fix starts
+        self.wait_for(lambda: "fixing" in self.task("log", second))
+        pushed = self.on_origin(f"task/{second}", "rev-parse")
+        said = self.task("stop", second)
+        self.assertIn(", conflict-fix)", said)
+        self.assertIn("nothing is pushed", said)
+        self.fix_ended(second)
+        self.assertEqual(self.status(second), "Blocked")
+        self.assertEqual(self.on_origin(f"task/{second}", "rev-parse"), pushed)
+        self.assertEqual(subprocess.run(["git", "-C", self.run_state(second)["worktree"], "status", "--porcelain"],
+                                        capture_output=True, text=True).stdout, "", "the merge was undone")
+
+    def test_stop_ends_the_conflict_fix_of_a_card_whose_run_was_stopped_before(self):
+        self.queue_on()
+        first, = self.in_review("first")
+        second = self.new("slow FIX=hang", "Task second")
+        self.task("start", second)
+        self.wait_for(lambda: "waiting" in self.task("log", second) and self.run_state(second).get("agent_pid"))
+        self.task("stop", second)
+        self.assertEqual(self.wait(second), "Blocked")
+        self.wait_ended(second)
+        db = self.gh()
+        db["prs"][f"jyoka/app task/{second}"]["isDraft"] = False  # the human takes the partial work as it is
+        self.save_db(db)
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged
+        self.task()  # second conflicts: the fix starts
+        self.wait_for(lambda: "fixing" in self.task("log", second))
+        pushed = self.on_origin(f"task/{second}", "rev-parse")
+        self.assertIn(f"stopping: task {second} ", self.task("stop", second))
+        self.fix_ended(second)
+        self.assertEqual(self.status(second), "Blocked")
+        self.assertEqual(self.on_origin(f"task/{second}", "rev-parse"), pushed)
+
     def test_a_conflict_the_agent_cannot_resolve_blocks_the_card_and_nothing_merges(self):
         self.queue_on()
         first, second = self.in_review("first", "second FIX=giveup")
@@ -9997,6 +10155,27 @@ wait
         self.assertNotIn("checking...", reason)
         for kept in ("Kept both greetings in hello.txt.", "- the order of the lines"):  # the fixer's report
             self.assertIn(kept, self.comments(second)[-1])
+
+    def test_stop_of_a_conflict_fix_in_its_commit_hook_undoes_the_merge_too(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second")
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged: the second conflicts
+        hook = self.root / ".local/share/task-hub/repos/jyoka/app/.git/hooks/pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {self.root}/in-hook\nsleep 5\n")
+        hook.chmod(0o755)
+        pushed = self.on_origin(f"task/{second}", "rev-parse")
+        self.task()
+        self.wait_for(lambda: (self.root / "in-hook").exists())
+        self.task("stop", second)
+        self.fix_ended(second)
+        self.assertEqual(self.status(second), "Blocked")
+        self.assertIn("the conflict fix was stopped with Ctrl-C", self.blocked_reason(second))
+        self.assertEqual(self.on_origin(f"task/{second}", "rev-parse"), pushed)
+        wt = self.run_state(second)["worktree"]
+        self.assertEqual(subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True,
+                                        text=True).stdout, "", "the merge was undone")
 
     def test_a_reason_from_git_drops_sideband_padding_and_keeps_the_hook_message(self):
         loader = importlib.machinery.SourceFileLoader("task_bin", str(TASK_HUB))
