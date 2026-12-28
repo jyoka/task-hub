@@ -9391,7 +9391,7 @@ wait
         """Count GitHub calls from here, without save_db: that stands for a change on GitHub and drops the cache."""
         with self.db_lock():
             db = json.loads(self.db.read_text())
-            db["graphql_calls"] = 0
+            db["graphql_calls"], db["gh_calls"] = 0, []
             self.db.write_text(json.dumps(db))
 
     def load_bin(self):
@@ -9446,6 +9446,62 @@ wait
         self.assertIn(f'"{tid}",Add hello,In progress', self.task("list"))
         self.task("done", cancelled)
         self.assertNotIn("cancelled", self.task("list"))
+
+    def show_json_from_a_full_read(self, tid):
+        """What `task show <id> --json` prints when every card is read from GitHub, Done ones too."""
+        task, printed = self.load_bin(), io.StringIO()
+        with unittest.mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(printed):
+            card = next(t for t in task.tasks(include_done=True) if t["id"] == tid)
+            task.show_json(card, task.issue(card))
+        return printed.getvalue()
+
+    def test_show_of_an_open_card_asks_github_for_its_issue_only_while_the_cache_is_fresh(self):
+        blocker = self.new(title="first")
+        tid = self.new("ok", "after first", "jyoka/app", "--blocked-by", f"#{blocker}")
+        self.task("comment", tid, "Use a capital H.")
+        full = self.show_json_from_a_full_read(tid)
+        self.task("list")  # the cache, as `task watch` or another pane leaves it
+        self.zero_calls()
+        shown = self.task("show", tid, "--json")
+        self.assertEqual(self.gh()["gh_calls"], ["issue view"])  # neither the Project nor the cards
+        self.assertEqual(shown, full)
+        self.assertEqual(json.loads(shown)["task"]["waits_for"], f"#{blocker} (Backlog)")
+        for flags in ([], ["--full"], ["--digest"]):
+            with self.subTest(flags=flags):
+                self.zero_calls()
+                self.task("show", tid, *flags)
+                self.assertEqual(self.gh()["gh_calls"], ["issue view"])
+
+    def test_show_reads_github_for_a_done_card_and_after_a_board_change(self):
+        done = self.new(title="finished")
+        tid = re.search(r"id: (\d+)", self.task("new", "--title", "open", "--repo", "jyoka/app", "--goal",
+                                                f"Say hello. MODE:ok\n\n## Blocked by\n\n- #{done}\n"))[1]
+        self.task("done", done)
+        self.task("list")
+        # a Done card named only in the body holds nothing back (sync), and is not shown as if it did
+        self.assertEqual(json.loads(self.task("show", tid, "--json"))["task"]["waits_for"], "")
+        self.zero_calls()
+        self.assertEqual(json.loads(self.task("show", done, "--json"))["task"]["status"], "Done")
+        calls = self.gh()["gh_calls"]  # not among the open cards of the cache: every card, as before
+        self.assertEqual([calls.count(c) for c in ("item-list", "issue view")], [1, 1], calls)
+        self.assertIn("not found on the board", self.task("show", "999", code=1))
+        cache, stale = self.state("board-cache.json"), self.state("board-cache.stale")
+        cases = {"a board change after the read": lambda: stale.write_text(str(time.time())),
+                 "older than 90 seconds": lambda: cache.write_text(json.dumps(
+                     {**json.loads(cache.read_text()), "fetched_at": time.time() - 91}))}
+        status = lambda: json.loads(self.task("show", tid, "--json"))["task"]["status"]
+        for name, outdate in cases.items():
+            with self.subTest(name):
+                self.move(tid, "Backlog")
+                self.task("list")
+                saved = cache.read_text()
+                self.move(tid, "In review")
+                cache.write_text(saved)  # moved on GitHub, which this machine's cache does not know
+                self.assertEqual(status(), "Backlog")  # still the cache's
+                outdate()
+                self.zero_calls()
+                self.assertEqual(status(), "In review")
+                self.assertIn("item-list", self.gh()["gh_calls"])
 
     def test_a_board_read_begun_before_a_change_is_never_used(self):
         tid = self.new(title="moved while read")

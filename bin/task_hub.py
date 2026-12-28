@@ -285,7 +285,8 @@ LIMIT_TEXT = re.compile(r"(?i)\blimit\b.{0,60}?\breset(?:s|s at| at)?\s+(?:(?P<m
 LIMIT_EPOCH = re.compile(r"(?i)\busage limit reached\|(\d{10})\b")  # older Claude Code: the reset as UNIX time
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 GH = os.environ.get("TASK_GH", "gh")
-# the last open cards read from GitHub (raw items), so `task list` in every pane shares one read (docs/operations.md).
+# the last open cards read from GitHub (raw items), so `task list` in every pane shares one read (docs/operations.md)
+# and `task show` of an open card needs none.
 # A board change task-hub makes stamps BOARD_STALE; a cache read before that stamp is never used
 BOARD_CACHE = STATE / "board-cache.json"
 BOARD_STALE = STATE / "board-cache.stale"
@@ -1658,7 +1659,8 @@ def tasks(include_done=False, max_age=0):
     Projects are GraphQL-only and GitHub limits GraphQL to 5000 points per hour. `gh project item-list`
     costs 101 points a call (it asks for 100 field values of every card), which a watch asking every
     minute exceeds; ITEMS_QUERY asks for just our fields and costs 1 point per 100 cards.
-    max_age: open cards from BOARD_CACHE when it is fresher, for read-only `task list` only; never before a change.
+    max_age: open cards from BOARD_CACHE when it is fresher, for read-only `task list` and `task show` only; never
+    before a change.
     What this machine knows (runs, stages, waits_for) is worked out again each time.
     Each card's "fetched" is when its board snapshot was read from GitHub (UNIX time).
     """
@@ -1779,11 +1781,14 @@ def canonical(status):
     return StatusLifecycle.canonical(status)
 
 
-def get(tid):
+def get(tid, max_age=0):
+    """The card as GitHub has it now, a Done one too. max_age: an open card from BOARD_CACHE will do when it is fresher
+    (tasks), for read-only `task show` only; never before a change."""
     if str(tid).isdigit():
-        for t in tasks(include_done=True):
-            if int(t["id"]) == int(tid):
-                return t
+        for read in ([{"max_age": max_age}] if max_age else []) + [{"include_done": True}]:
+            for t in tasks(**read):
+                if int(t["id"]) == int(tid):
+                    return t
     fail(f"task {tid} not found on the board", "run `task` to see the board")
 
 
@@ -2015,7 +2020,7 @@ def run_lines(t, report):
 
 def issue(t):
     """Body, labels, and task-hub comments of the task's Issue."""
-    data = gh_json("issue", "view", t["id"], "--repo", board()["issues"], "--json", "body,state,comments,labels")
+    data = gh_json("issue", "view", t["id"], "--repo", board_config()[2], "--json", "body,state,comments,labels")
     # the next prompt carries the report and the replan: one that anyone else wrote, with task-hub's marker on it, is
     # none. Someone of [comments] from may run task-hub on this board too
     heard = comments_from(t.get("repo"))
@@ -9199,7 +9204,7 @@ def update_by_installer(current):
 def cmd_show(a):
     if sum(bool(a[k]) for k in ("full", "digest", "json")) > 1:
         fail("--full, --digest and --json do not go together", "usage: task show <id> [--full | --digest | --json]", 2)
-    t = get(a["id"])
+    t = get(a["id"], max_age=LIST_MAX_AGE)  # read only: an open card needs no more of GitHub than its Issue
     i = issue(t)
     if a["digest"]:
         return show_digest(t, i)
