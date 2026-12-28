@@ -4,7 +4,7 @@ The board is a GitHub Project. Each task is an Issue in a (private) issues repo;
 Status column says where it is, and its Target repo / Agent / Base branch fields say where, by whom, and
 from which branch it is worked on.
 Move a card to Ready (or run `task start`) and task-hub runs it on this machine: a git worktree on
-branch `task/<number>`, a herdr workspace (or a background process without herdr), and the agent
+branch `task/<number>`, a herdr workspace (or a background process, its log in a Rex tab), and the agent
 CLI of your choice (claude, codex, pi, kiro, ...). The agent only edits files and writes
 `.task-report.md`; task-hub commits, pushes, opens the PR, comments the report on the Issue, and
 moves the card. At most [runner] parallel tasks (5 by default) are In progress at once.
@@ -155,6 +155,7 @@ BALANCE_SECONDS = int(os.environ.get("TASK_BALANCE_SECONDS") or 60)  # tests: a 
 # the longest one call of gh, or of git to GitHub, may take before it is stopped and reported as an error: a
 # connection lost while the machine slept leaves them waiting for good (tests: a few seconds)
 NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
+REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
 CLAUDE_P = ("env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=1800000"
             " claude -p --dangerously-skip-permissions --output-format stream-json --verbose")
@@ -208,7 +209,7 @@ READINESS = STATE / "readiness.json"  # the last readiness verdict read of each 
 # one line per status change task-hub makes, and per Done GitHub makes on a card this machine ran,
 # for whatever watches (see docs/operations.md)
 EVENTS = STATE / "events.jsonl"
-ASKED = STATE / "asked"  # the herdr workspace each task was asked for in, so its tab opens there
+ASKED = STATE / "asked"  # the herdr workspace or Rex session each task was asked for in, so its tab opens there
 LIB = BIN.parent.parent  # the clone `task` runs from (~/.local/lib/task-hub, docs/setup.md)
 # the newest v* tag seen on origin, when origin was asked, and which one was notified; also when the default reviewer
 # was noted (review_default_notice)
@@ -2382,23 +2383,25 @@ def task_workspace(t):
 
 
 class Display:
-    """Where you watch the runs: the program a run's tab is opened in. herdr is one; another is another class with the
-    same methods, in DISPLAYS. The run flow (start_run, run_task, cleanup, sync) only calls these and names none.
-    (docs/architecture/designs/rex-migration.md)"""
+    """Where you watch the runs: the program a run's tab is opened in. herdr and Rex are two; another is another class
+    with the same methods, in DISPLAYS. The run flow (start_run, run_task, cleanup, sync) only calls these and names
+    none. (docs/architecture/designs/rex-migration.md)"""
 
     name = ""  # in runs/<id>.json and asked/<id>.json as `display`
+    scrub = ()  # what it sets in its panes that no run or agent gets, in this display or another (run_env)
 
     def here(self):
         """The asked/<id>.json record of the place this process runs in, or None when that is not in this display."""
         raise NotImplementedError
 
-    def available(self, asked):
-        """Whether a tab can be opened now. asked: the task's record (read_asked), {} when there is none."""
+    def available(self, t, asked):
+        """Whether t's tab can be opened now. asked: the task's record (read_asked), {} when there is none."""
         raise NotImplementedError
 
     def open(self, t, asked, cwd, cmd):
         """Open a place for the task's run and put its ids in t["tab"] and t["workspace"]. Returns what starts cmd in
-        it (start_run calls it once the run record is saved), or None when the run goes in the background."""
+        it (start_run calls it once the run record is saved), or None when the run goes in the background. With no
+        ids in t, nothing was opened."""
         raise NotImplementedError
 
     def close(self, t, asked):
@@ -2422,7 +2425,7 @@ class HerdrDisplay(Display):
         info = herdr_json("workspace", "get", ws) if ws and herdr_available() else None
         return {"workspace": ws, "label": info["workspace"]["label"]} if info else None
 
-    def available(self, asked):
+    def available(self, t, asked):
         return herdr_available()
 
     def open(self, t, asked, cwd, cmd):
@@ -2445,7 +2448,7 @@ class HerdrDisplay(Display):
         # the pane's shell starts with the herdr server's environment, not ours: a small launcher
         # carries over what the run depends on (config/data under HOME, agents on PATH, settings, [runner] pass_env)
         names = ("HOME", "PATH", *pass_env())
-        keep = {k: v for k, v in os.environ.items()
+        keep = {k: v for k, v in run_env().items()
                 if k in names or k.startswith(("TASK_", "GIT_AUTHOR_", "GIT_COMMITTER_"))}
         launcher = DATA / "run" / f"{t['id']}.sh"
         launcher.parent.mkdir(parents=True, exist_ok=True)
@@ -2453,6 +2456,8 @@ class HerdrDisplay(Display):
         launcher.chmod(0o600)  # it may hold API keys
         # it may hold API keys: gone once read. Already gone: task-hub gave up on this start, so it must not run
         launcher.write_text("#!/bin/sh\nrm " + shlex.quote(str(launcher)) + " || exit 1\n"
+                            # the herdr server may have been started in another display's pane
+                            f"unset {' '.join(scrubbed())}\n"
                             "exec " + shlex.join(["env", *(f"{k}={v}" for k, v in keep.items()), *cmd]) + "\n")
         herdr("pane", "run", pane, shlex.join(["sh", str(launcher)]))
         # the run has begun once the launcher removed itself: a file, not the pane's screen, where a redraw or a
@@ -2486,7 +2491,111 @@ class HerdrDisplay(Display):
                 herdr("workspace", "close", t["workspace"])
 
 
-DISPLAYS = (HerdrDisplay(),)  # in the order they are asked `here`
+class RexDisplay(Display):
+    """The run goes in the background, and the tab only follows its log: closing the tab, or restarting the Rex
+    server, leaves the run going. Whatever fails here costs the tab, never the run."""
+
+    name = "rex"
+    scrub = ("REX_BLOCK", "REX_SESSION", "OSC7577_TOKEN")  # with these an agent could act as the pane's own program
+
+    def on(self):
+        return os.environ.get("TASK_REX") != "0" and not WINDOWS  # Windows has no tail
+
+    def rex(self, program, server, *args):
+        """Rex's answer as (JSON or None, why there is none). Every call goes through here: it never starts a server
+        that is not running (launchd's watch would, right after login), and one that hangs does not hold up the watch.
+        server: always named but for `whoami`. Rex goes to its default server when REX_SERVER does not answer."""
+        try:
+            r = run(program, "--autostart=false", "--timeout", "5s", *(["-S", server] if server else []), *args,
+                    timeout=REX_SECONDS)
+        except (RuntimeError, OSError) as e:  # too slow, or no such program
+            return None, " ".join(str(e).split())[-200:]
+        if r.returncode != 0:
+            return None, " ".join(r.stderr.split()).removeprefix("Error: ")[:200] or f"it exited {r.returncode}"
+        try:
+            return json.loads(r.stdout), ""
+        except ValueError:
+            return None, "its answer was not JSON"
+
+    def session(self, asked):
+        """The recorded session as Rex has it now, or None and why."""
+        found, why = self.rex(asked["bin"], asked["server"], "ls", "--json")
+        try:
+            return next(s for s in found["sessions"] if s["session_id"] == asked["workspace"]), ""
+        except (TypeError, KeyError, StopIteration):
+            return None, why or f"its session \"{asked['label']}\" is gone"
+
+    def here(self):
+        """REX_BIN_DIR, not PATH: Rex is not on it, and the watch that opens the tab has neither."""
+        folder = os.environ.get("REX_BIN_DIR")
+        program = shutil.which("rex", path=folder) if folder and os.environ.get("REX_BLOCK") and self.on() else None
+        if not program:
+            return None
+        me, _ = self.rex(program, "", "whoami", "--json")
+        if not isinstance(me, dict) or not (me.get("session_id") and me.get("endpoint")):
+            return None
+        asked = {"display": self.name, "workspace": me["session_id"], "label": "", "bin": program,
+                 "server": me["endpoint"]}
+        session, _ = self.session(asked)  # whoami has no name of the session
+        return {**asked, "label": session.get("label") or ""} if session else None
+
+    def known(self, asked):
+        """Whether asked is a whole record of here(): the file may be of another display, or edited."""
+        return asked.get("display") == self.name and all(isinstance(asked.get(k), str) for k in ("bin", "server"))
+
+    def available(self, t, asked):
+        if not self.on():
+            return False
+        if not self.known(asked):
+            why = "the record of its session is broken"
+        elif not shutil.which("tail"):
+            why = "there is no `tail` to follow the log with"
+        else:
+            session, why = self.session(asked)
+            if session:
+                return True
+        self.warn(t, why)
+        return False
+
+    def warn(self, t, why):
+        print(f"warning: task {t['id']}: no tab in Rex, so it runs in the background only (`task log {t['id']}`): {why}",
+              file=sys.stderr, flush=True)
+
+    def open(self, t, asked, cwd, cmd):
+        """-F waits for the log, which the run has not begun, and goes on when it is made anew."""
+        made, why = self.rex(asked["bin"], asked["server"], "window", "new", "-s", asked["workspace"],
+                             f"#{t['id']} {t['title']}"[:40], "--focus=false", "--shell=none", "-c", cwd, "--json", "--",
+                             "tail", "-n", "200", "-F", t["log"])
+        try:
+            t["tab"], t["workspace"] = made["block_ids"][0], asked["workspace"]
+        except (TypeError, KeyError, IndexError):
+            self.warn(t, why or "its answer named no tab")
+
+    def close(self, t, asked):
+        """Only the block `open` made, and only while its window still carries this task's label."""
+        if not (self.on() and self.known(asked) and t.get("tab")):
+            return
+        found, _ = self.rex(asked["bin"], asked["server"], "session", "inspect", t["workspace"], "--json")
+        with contextlib.suppress(TypeError, KeyError, AttributeError):  # no answer, or of another shape: the tab stays
+            for window in found["windows"]:
+                if window["label"].startswith(f"#{t['id']} ") and any(
+                        b["block_id"] == t["tab"] for layer in window["layers"] for b in layer["blocks"]):
+                    self.rex(asked["bin"], asked["server"], "block", "close", t["tab"])
+
+    def where(self, t):
+        return f"rex tab \"#{t['id']}\" ({home(t['log'])})"
+
+
+DISPLAYS = (HerdrDisplay(), RexDisplay())  # in the order they are asked `here`: you look at herdr when it runs in Rex
+
+
+def scrubbed():
+    return [name for d in DISPLAYS for name in d.scrub]
+
+
+def run_env(**more):
+    """The environment for a run or an agent: this one without what marks a display's pane (Display.scrub)."""
+    return {**{k: v for k, v in os.environ.items() if k not in scrubbed()}, **more}
 
 
 def display_named(name):
@@ -2500,7 +2609,7 @@ def display_for(t):
     None when it cannot be used now: the run then goes in the background."""
     asked = read_asked(t)
     display = display_named(asked.get("display"))
-    return display if display and display.available(asked) else None
+    return display if display and display.available(t, asked) else None
 
 
 def close_display(t):
@@ -2938,7 +3047,7 @@ def ensure_worktree(t):
 
 
 def launch(t):
-    """Start `task _run <number>` in a herdr workspace, or as a background process."""
+    """Start `task _run <number>` in the task's display, or as a background process (start_run)."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", t.get("repo") or ""):
         raise RuntimeError('the card has no valid "Target repo" (owner/name)')
     t["branch"] = t.get("branch") or f"task/{t['id']}"
@@ -3013,10 +3122,10 @@ def start_run(t, status=""):
     here = wt if sandbox_mode() == "off" else DATA
     close_display(load_run(t["id"]))  # a re-run replaces this task's old tab or workspace, never anyone else's
     t["display"], t["workspace"], t["tab"] = "", "", ""
-    display, begin = display_for(t), None
+    display, begin = display_for(t), None  # begin stays None in a display that only shows the log
     if display:
         begin = display.open(t, read_asked(t), here, cmd)
-        t["display"] = display.name
+        t["display"] = display.name if t["workspace"] else ""
     save_run(t)  # saved before the run starts: the run reads it, then records its pid
     if status:
         set_status(t, status)
@@ -3030,7 +3139,7 @@ def start_logged(cmd, cwd, log_path):
     """Start a run in the background, its output appended to its log, outliving the command that starts it."""
     with open(log_path, "ab") as log:
         start = lambda flags: subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
-                                               stderr=subprocess.STDOUT, env={**os.environ, "TASK_RUN_LOGGED": "1"},
+                                               stderr=subprocess.STDOUT, env=run_env(TASK_RUN_LOGGED="1"),
                                                **flags)
         try:  # Windows: out of the watch's Task Scheduler job, so stopping the watch leaves the run going
             return start({"creationflags": DETACHED["creationflags"] | subprocess.CREATE_BREAKAWAY_FROM_JOB}
@@ -3962,7 +4071,7 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
         env.update(command_groups_env(t))
         argv = as_agent(argv, wt, [*pass_env(), *env])
         proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace", env={**os.environ, **env},
+                                stderr=subprocess.STDOUT, text=True, errors="replace", env=run_env(**env),
                                 **AGENT_GROUP)
         if t is not None:
             t["agent_pid"], t["agent_started"] = str(proc.pid), now()
@@ -5754,7 +5863,7 @@ def run_task(t, say):
         closing = dict(t)
         t["display"] = t["tab"] = t["workspace"] = ""
         save_run(t)  # forget the ids first: they may be given to someone else's tab later
-        close_display(closing)  # this process ends with its tab
+        close_display(closing)  # this process may end with its tab
         return
     say(f"== task {t['id']} is now {status}. This pane stays open; `task done {t['id']}` closes it.")
 

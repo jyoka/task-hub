@@ -4,7 +4,8 @@
 - Project repos are local bare repos (TASK_CLONE_URL), so clone/worktree/push are real git.
 - The agent is a fake CLI whose behaviour is chosen by a MODE word in the task's goal.
 - herdr is disabled (TASK_HERDR=0): runs use the background-process path, except in tests that call
-  use_herdr(), which put a fake herdr (workspaces, tabs, panes in one JSON file) on PATH.
+  use_herdr(), which put a fake herdr (workspaces, tabs, panes in one JSON file) on PATH, and use_rex(), which puts
+  a fake Rex (sessions, windows, blocks in one JSON file) outside PATH, as Rex itself is.
 - What herdr and Rex set in their panes (OUTSIDE_DISPLAY) is taken out of the environment, and TASK_REX=0 is set:
   the owner runs these tests inside Rex, and they must not open a tab there.
 """
@@ -534,6 +535,7 @@ with open(os.environ["TASK_TEST_AGENT_CALLS"], "a") as f:
     launcher = Path.home() / ".local/share/task-hub/run" / (re.search(r"Task (\d+):", prompt)[1] + ".sh")
     f.write(repr({"argv0": sys.argv[1:-1], "cwd": os.getcwd(), "prompt": prompt, "stage": run_stage(prompt),
                   "key": os.environ.get("FAKE_AGENT_KEY"), "other": os.environ.get("OTHER_SECRET"),
+                  "pane": [k for k in ("REX_BLOCK", "REX_SESSION", "OSC7577_TOKEN") if k in os.environ],
                   "launcher_left": launcher.exists()}) + "\n")
 if "You resolve the merge conflicts of one task-hub PR" in prompt:  # the merge queue's conflict fix; FIX=<kind> in the goal
     kind = (re.findall(r"FIX=(\w+)", prompt) or ["both"])[-1]
@@ -1039,7 +1041,8 @@ elif cmd == ["pane", "run"]:
         sys.exit(0)
     # like a real pane, the shell has the herdr server's environment, not the caller's: only what the launcher passes
     subprocess.Popen(["sh", "-c", a[3]], cwd=pane["cwd"], stdin=subprocess.DEVNULL, stdout=open(out_file(a[2]), "ab"),
-                     stderr=subprocess.STDOUT, start_new_session=True, env={"PATH": os.environ["PATH"]})
+                     stderr=subprocess.STDOUT, start_new_session=True,
+                     env={"PATH": os.environ["PATH"], **json.loads(os.environ.get("TASK_TEST_HERDR_PANE_ENV", "{}"))})
 elif cmd == ["pane", "wait-output"]:
     if os.environ.get("TASK_TEST_HERDR_WAIT") == "miss":  # the text scrolled out of the snapshot, or a redraw hid it
         fail("timed out waiting for output match")
@@ -1057,6 +1060,84 @@ elif cmd == ["notification", "show"]:
         f.write(json.dumps(a) + "\n")
 else:
     fail(f"fake herdr: unsupported {a}")
+'''
+
+FAKE_REX = r'''#!/usr/bin/env python3
+# The answers' shape is Rex Server 1.1.0-preview.4's; tests/test_rex.py runs the same flow on the real one
+import fcntl, json, os, sys
+path = os.environ["TASK_TEST_REX_DB"]
+argv = sys.argv[1:]
+a, command = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv[:], [])
+flags, server = [], None
+while a and a[0].startswith("-"):  # the global options, before the command
+    flags.append(a.pop(0))
+    if flags[-1] in ("-S", "--timeout"):
+        flags.append(a.pop(0))
+        server = flags[-1] if flags[-2] == "-S" else server
+def opt(name):
+    return a[a.index(name) + 1] if name in a else None
+def done(code, out=None, err=""):
+    if out is not None:
+        print(out if isinstance(out, str) else json.dumps(out))
+    if err:
+        print("Error: " + err, file=sys.stderr)
+    sys.exit(code)
+with open(path + ".lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    db = json.load(open(path))
+    def save():
+        with open(path + ".tmp", "w") as f:
+            json.dump(db, f)
+        os.replace(path + ".tmp", path)
+    db["calls"].append({"argv": argv, "cwd": os.getcwd()})
+    save()
+    here = os.environ.get("REX_BLOCK") if not server else None  # like Rex, -S leaves the pane's own block out
+    server = server or os.environ.get("REX_SERVER")
+    fail = os.environ.get("TASK_TEST_REX_FAIL", "")
+    if fail == "hang" and a[:2] == ["window", "new"]:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        import time
+        time.sleep(60)
+    if os.environ.get("TASK_TEST_REX_DOWN") or server != db["server"]:
+        done(4, err=f"no Rex server is running at {server}, and autostart is disabled")
+    def holding(block):
+        return next(((s, w) for s in db["sessions"] for w in s["windows"] if block in w["blocks"]), (None, None))
+    def session(target):
+        return next((s for s in db["sessions"] if target in (s["session_id"], s["label"])), None) or \
+            done(3, err=f'session target "{target}" not found')
+    if a[:1] == ["whoami"]:
+        s, w = holding(here)
+        done(0, {"endpoint": db["server"], **({"session_id": s["session_id"], "window_id": w["window_id"],
+                                               "block_id": here} if s else {})})
+    elif a[:1] == ["ls"]:
+        done(0, {"sessions": [{"session_id": s["session_id"], "label": s["label"]} for s in db["sessions"]]})
+    elif a[:2] == ["window", "new"]:
+        s = session(opt("-s"))
+        if fail == "window":
+            done(1, err="could not start the terminal")
+        if fail == "json":
+            done(0, "not JSON")
+        db["n"] += 1
+        w = {"window_id": f"window:{db['n']}", "label": a[4], "blocks": [f"block:{db['n']}"]}
+        s["windows"].append(w)
+        db["opened"].append({**w, "session": s["session_id"], "options": a[5:], "command": command})
+        save()
+        done(0, {"window_id": w["window_id"], "block_ids": w["blocks"], "revision": db["n"]})
+    elif a[:2] == ["session", "inspect"]:
+        s = session(a[2])
+        done(0, {"session_id": s["session_id"], "label": s["label"], "windows": [
+            {"window_id": w["window_id"], "label": w["label"], "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]}
+            for w in s["windows"]]})
+    elif a[:2] == ["block", "close"]:
+        s, w = holding(a[2])
+        if not w:
+            done(3, err=f'block target "{a[2]}" not found')
+        w["blocks"].remove(a[2])
+        s["windows"] = [x for x in s["windows"] if x["blocks"]]
+        db["closed"].append(a[2])
+        save()
+        done(0)
+    done(2, err=f"fake rex: unsupported {argv}")
 '''
 
 FAKE_OSASCRIPT = r'''#!/usr/bin/env python3
@@ -4341,7 +4422,262 @@ wait
         task = self.hub_module()
         for flow in (task.start_run, task.run_task, task.cleanup, task.sync):
             with self.subTest(flow.__name__):
-                self.assertNotRegex(inspect.getsource(flow), "(?i)herdr")
+                self.assertNotRegex(inspect.getsource(flow), r"(?i)herdr|\brex")
+
+    # --- Rex: the run goes in the background, and a tab follows its log ---
+
+    REX_SESSION = "session:1"
+
+    def use_rex(self, down=False):
+        """A fake Rex server with the sessions "Onboarding" (yours) and "work", where the agent that asks sits. Its CLI
+        is not on PATH: only what a Rex pane sets (in_rex) leads to it."""
+        window = lambda n: [{"window_id": f"window:{n}", "label": "zsh", "blocks": [f"block:{n}"]}]
+        (self.root / "rex.json").write_text(json.dumps({
+            "n": 100, "server": "unix:///tmp/fake-rex.sock", "calls": [], "opened": [], "closed": [],
+            "sessions": [{"session_id": "session:0", "label": "Onboarding", "windows": window(0)},
+                         {"session_id": self.REX_SESSION, "label": "work", "windows": window(1)}]}))
+        rex = self.root / "Rex Server.app/rex"
+        rex.parent.mkdir()
+        rex.write_text(FAKE_REX)
+        rex.chmod(0o755)
+        self.env.pop("TASK_REX", None)
+        self.env.update(TASK_TEST_REX_DB=str(self.root / "rex.json"))
+
+    def rex_db(self):
+        return json.loads((self.root / "rex.json").read_text())
+
+    def rex_windows(self, session=REX_SESSION):
+        return [w["label"] for s in self.rex_db()["sessions"] if s["session_id"] == session for w in s["windows"]]
+
+    @contextlib.contextmanager
+    def in_rex(self, **env):
+        """Commands run by an agent (or you) in a pane of the session "work"."""
+        pane = {"REX_BLOCK": "block:1", "REX_SESSION": self.REX_SESSION, "REX_SERVER": "unix:///tmp/fake-rex.sock",
+                "REX_BIN_DIR": str(self.root / "Rex Server.app"), "OSC7577_TOKEN": "secret-token", **env}
+        self.env.update(pane)
+        try:
+            yield
+        finally:
+            for k in pane:
+                self.env.pop(k)
+
+    def new_in_rex(self, mode="ok"):
+        with self.in_rex():
+            return self.new(mode)
+
+    def asked(self, tid):
+        f = self.root / ".local/state/task-hub/asked" / f"{tid}.json"
+        return json.loads(f.read_text()) if f.exists() else None
+
+    def rex_warnings(self):
+        return [line for text in self.stderr for line in text.splitlines() if "Rex" in line]
+
+    def test_a_task_asked_for_in_rex_notes_its_session(self):
+        self.use_rex()
+        tid = self.new_in_rex()
+        self.assertEqual(self.asked(tid), {
+            "display": "rex", "workspace": self.REX_SESSION, "label": "work", "server": "unix:///tmp/fake-rex.sock",
+            "bin": str(self.root / "Rex Server.app/rex")})
+
+    def test_a_task_asked_for_in_rex_shows_its_log_there_and_closes_at_in_review(self):
+        self.use_rex()
+        tid = self.new_in_rex()
+        self.task("start", tid)  # from launchd, say: nothing of Rex in the environment or on PATH
+        opened = self.rex_db()["opened"][0]
+        self.assertEqual((opened["session"], opened["label"]), (self.REX_SESSION, f"#{tid} Add hello"))
+        log = str(self.root / f".local/state/task-hub/logs/{tid}.log")
+        self.assertEqual(opened["command"], ["tail", "-n", "200", "-F", log])  # the run is not in there
+        self.assertEqual(opened["options"], ["--focus=false", "--shell=none", "-c", self.run_state(tid)["worktree"], "--json"])
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_for(lambda: self.rex_db()["closed"])
+        self.assertEqual(self.rex_db()["closed"], opened["blocks"])
+        self.assertEqual(self.rex_windows(), ["zsh"])
+        self.assertEqual(self.rex_windows("session:0"), ["zsh"])  # yours is left alone
+        self.wait_ended(tid)
+        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")], ["", "", ""])
+        self.assertEqual(self.rex_warnings(), [])
+
+    def test_a_blocked_runs_rex_tab_stays_until_done(self):
+        self.use_rex()
+        tid = self.new_in_rex("stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{tid} Add hello"])
+        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")],
+                         ["rex", self.REX_SESSION, *self.rex_db()["opened"][0]["blocks"]])
+        self.task("done", tid)
+        self.assertEqual(self.rex_windows(), ["zsh"])
+
+    def test_a_rex_tab_that_is_no_longer_this_tasks_is_not_closed(self):
+        self.use_rex()
+        tid = self.new_in_rex("stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        db = self.rex_db()
+        db["sessions"][1]["windows"][1]["label"] = f"#{tid}0 Another"  # you gave it another name
+        (self.root / "rex.json").write_text(json.dumps(db))
+        self.task("done", tid)
+        self.assertEqual(self.rex_db()["closed"], [])
+
+    def test_without_its_rex_the_run_goes_in_the_background_with_one_warning(self):
+        def down(tid):
+            self.env["TASK_TEST_REX_DOWN"] = "1"
+
+        def session_gone(tid):
+            db = self.rex_db()
+            db["sessions"].pop()
+            (self.root / "rex.json").write_text(json.dumps(db))
+
+        def no_program(tid):
+            (self.root / "Rex Server.app/rex").unlink()
+
+        def not_a_program(tid):
+            (self.root / "Rex Server.app/rex").write_bytes(b"\0")
+
+        def window_fails(tid):
+            self.env["TASK_TEST_REX_FAIL"] = "window"
+
+        def no_json(tid):
+            self.env["TASK_TEST_REX_FAIL"] = "json"
+
+        def hangs(tid):
+            self.env.update(TASK_TEST_REX_FAIL="hang", TASK_REX_SECONDS="1")
+
+        for broken in (down, session_gone, no_program, not_a_program, window_fails, no_json, hangs):
+            with self.subTest(broken.__name__):
+                shutil.rmtree(self.root / "Rex Server.app", ignore_errors=True)
+                self.use_rex()
+                tid = self.new_in_rex()
+                broken(tid)
+                self.stderr.clear()
+                out = self.task("start", tid)
+                self.assertIn(f"logs/{tid}.log", out)  # where to watch it instead
+                warned = self.rex_warnings()
+                self.assertEqual(len(warned), 1, warned)
+                self.assertRegex(warned[0], f"^warning: task {tid}: .*background")
+                self.assertEqual(self.wait(tid), "In review")
+                self.wait_ended(tid)
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")], ["", "", ""])
+                self.assertEqual(self.rex_db()["opened"], [])
+                for k in ("TASK_TEST_REX_DOWN", "TASK_TEST_REX_FAIL", "TASK_REX_SECONDS"):
+                    self.env.pop(k, None)
+
+    def test_a_task_not_asked_for_in_rex_opens_no_rex_tab(self):
+        self.use_rex()
+        tid = self.new()  # from a phone, a trigger, gh issue create
+        self.move(tid, "Ready")
+        self.task()
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.rex_db()["calls"], [])
+
+    def test_a_task_started_in_rex_opens_there_unless_it_was_asked_for_elsewhere(self):
+        self.use_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        mine, herdrs = self.new("stuck"), self.new_in_herdr("w2", "stuck")
+        with self.in_rex():
+            for tid in (mine, herdrs):
+                self.task("start", tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{mine} Add hello"])
+        self.assertEqual(self.run_state(herdrs)["display"], "herdr")
+
+    def test_in_a_herdr_pane_inside_rex_the_task_is_herdrs(self):
+        self.use_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        with self.in_rex():
+            tid = self.new_in_herdr("w2")
+        self.assertEqual(self.asked(tid)["workspace"], "w2")
+        self.assertEqual(self.rex_db()["calls"], [])
+
+    def test_a_run_shown_in_rex_is_resumed_with_a_new_tab(self):
+        self.use_rex()
+        tid = self.new_in_rex("slow")
+        self.task("start", tid)
+        old = self.run_state(tid)["tab"]
+        self.kill_run_and_agent(tid)
+        self.task()
+        self.assertEqual(self.rex_db()["closed"], [old])
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{tid} Add hello"])
+        self.assertNotEqual(self.run_state(tid)["tab"], old)
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_every_rex_call_leaves_a_stopped_server_stopped(self):
+        """lld.md 9: --autostart=false in each call, which has a limit of its own and names its server."""
+        self.use_rex()
+        tid = self.new_in_rex("stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.task("done", tid)
+        calls = [c["argv"] for c in self.rex_db()["calls"]]
+        for argv in calls:
+            self.assertEqual(argv[:3], ["--autostart=false", "--timeout", "5s"], argv)
+        self.assertEqual([[x for x in c[3:] if x not in ("-S", "unix:///tmp/fake-rex.sock")][:2] for c in calls],
+                         [["whoami", "--json"], ["ls", "--json"],  # task new
+                          ["ls", "--json"], ["window", "new"],  # task start
+                          ["session", "inspect"], ["block", "close"]])  # task done
+        self.assertTrue(all("-S" in c for c in calls[1:]))
+        # and no other way to call it: every call goes through RexDisplay.rex
+        source = TASK_HUB.read_text().split("\nclass RexDisplay(", 1)[1].split("\nDISPLAYS = ", 1)[0]
+        self.assertEqual(len(re.findall(r"[^.\w]run\(", source)), 1)
+
+    def test_task_rex_0_turns_the_rex_display_off(self):
+        self.use_rex()
+        asked = self.new_in_rex("stuck")
+        self.env["TASK_REX"] = "0"
+        before = len(self.rex_db()["calls"])
+        self.assertIsNone(self.asked(self.new_in_rex()))
+        self.task("start", asked)
+        self.assertEqual(self.wait(asked), "Blocked")
+        self.wait_ended(asked)
+        self.assertEqual(len(self.rex_db()["calls"]), before)
+        self.assertEqual(self.rex_warnings(), [])  # you asked for it
+
+    def test_windows_has_no_rex_display(self):
+        task = self.hub_module()
+        record = {"display": "rex", "workspace": "session:1", "label": "work", "bin": sys.executable, "server": "s"}
+        calls = []
+        with unittest.mock.patch.object(task, "WINDOWS", True), \
+                unittest.mock.patch.object(task, "run", lambda *a, **k: calls.append(a)), \
+                unittest.mock.patch.dict(os.environ, {"REX_BLOCK": "b", "REX_BIN_DIR": str(self.root)}):
+            os.environ.pop("TASK_REX", None)
+            self.assertIsNone(task.RexDisplay().here())
+            self.assertFalse(task.RexDisplay().available({"id": "1"}, record))
+        self.assertEqual(calls, [])
+
+    def test_the_run_and_its_agent_do_not_get_what_marks_a_rex_pane(self):
+        """lld.md 9: with REX_BLOCK or OSC7577_TOKEN the agent could act as the pane's own program. Started from a Rex
+        shell: in the background, in a herdr pane whose server was started in Rex, and an agent without a run."""
+        self.use_rex()
+        setup = f"\n[setup]\njyoka/app = env >> {self.root}/setup-env.txt\n"  # as the run itself, before its agent
+        self.write_config(extra=setup)
+        with self.in_rex():
+            tid = self.new()
+            self.task("start", tid)
+            self.assertEqual(self.wait(tid), "In review")
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        self.env["TASK_TEST_HERDR_PANE_ENV"] = json.dumps({"REX_BLOCK": "block:1", "OSC7577_TOKEN": "secret-token"})
+        self.write_config(pass_env="OSC7577_TOKEN FAKE_AGENT_KEY", extra=setup)
+        with self.in_rex(FAKE_AGENT_KEY="k1"):
+            tid = self.new_in_herdr("w2")
+            self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual([c["pane"] for c in self.agent_calls()], [[], []])
+        self.assertEqual(self.agent_calls()[1]["key"], "k1")
+        ran_with = (self.root / "setup-env.txt").read_text()
+        self.assertEqual(len(re.findall("^HOME=", ran_with, re.M)), 2)
+        self.assertNotRegex(ran_with, "(?m)^(REX_BLOCK|REX_SESSION|OSC7577_TOKEN)=")
+        task = self.hub_module()
+        seen = []
+        with unittest.mock.patch.dict(os.environ, {**self.env, "REX_BLOCK": "b", "OSC7577_TOKEN": "t"}), \
+                unittest.mock.patch.object(task, "agent_command", lambda *a: [
+                    sys.executable, "-c", "import os; print([k for k in os.environ if k in "
+                                          "('REX_BLOCK', 'REX_SESSION', 'OSC7577_TOKEN')])"]):
+            task.agent_process("fake", "p", self.root, seen.append)  # as `task check` and `task review` do
+        self.assertIn("[]", seen)
 
     def test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes(self):
         import bench

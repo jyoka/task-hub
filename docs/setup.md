@@ -21,7 +21,7 @@ Windows では、[windows.md](windows.md) だけで進められます(インス�
 - ログイン済みのエージェント CLI が 1 つ以上: `claude`、`codex`、`pi`、`kiro-cli`。[agents.md](agents.md) を参照してください
 - 任意: 起動中の herdr。あると、各実行が herdr サイドバーに専用のワークスペースを持ちます。
   herdr がない場合、実行はバックグラウンドで行われ、`task log <id>` で進行を追います
-- 任意: Rex。ターミナルを Ghostty や herdr から Rex に移す手順と、iPad などからつなぐ手順は [rex.md](rex.md) にあります
+- 任意: Rex。Rex のペインで頼んだタスクのログが、同じセッションのタブに出ます。設定は要りません。ターミナルを Ghostty や herdr から Rex に移す手順と、iPad などからつなぐ手順は [rex.md](rex.md) にあります
 - 任意: `fzf`。`task start` で矢印キーの選択リストを使うためのものです(ない場合は番号付きメニュー)
 
 ## 0.4 から 0.5 に上げるとき
@@ -433,6 +433,10 @@ plist を書き換えたら、`bootout` してから `bootstrap` し直すと確
 「見え方と、手元に残るもの」と [operations.md](operations.md#実行の様子を見る) を参照)。通知は、実行が
 終わったプロセス自身が出します。herdr が動いていれば herdr の通知、動いていなければ macOS の通知
 (`osascript`)になるので、launchd から動かしていても In review や Blocked は届きます([operations.md](operations.md#通知llm-なし))。
+
+**Rex のタブはどうなるか。** Rex のペインで登録したタスクは、launchd の `task watch` が始めても、登録した Rex のセッションに
+ログのタブが開きます。Rex が動いていなければ、`task watch` のログに warning が 1 行出て、バックグラウンドで動きます
+([rex.md](rex.md))。
 
 ## スマートフォンから登録する(`task intake`)
 

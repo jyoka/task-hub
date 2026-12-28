@@ -1,4 +1,5 @@
-"""rex/: task-hub's board as a Rex block (an experiment, rex/README.md), on a Rex server of the test's own.
+"""rex/: task-hub's board as a Rex block (an experiment, rex/README.md), and the runs shown in Rex (RexDisplay), on a
+Rex server of the test's own.
 
 The real Rex runs the real rex/init.lua, which runs the real bin/task against the fakes of tests/test_task.py: no
 GitHub, no agent, and neither the person's Rex server nor their config. Skipped where there is no Rex Server 1.1 or
@@ -394,6 +395,115 @@ class RexBlockTest(unittest.TestCase):
                 time.sleep(0.05)
                 shown = self.screen()
                 self.assertNotIn("failed", shown, f"{columns}x{rows} after {keys}: {shown}")
+
+
+@unittest.skipUnless(REX, "no Rex Server 1.1 or later on this machine (rex/README.md)")
+class RexDisplayTest(unittest.TestCase):
+    """bin/task_hub.py's RexDisplay on the real Rex; what goes wrong in Rex is in tests/test_task.py, on a fake one."""
+
+    SESSION = "taskhub-card-test"
+
+    def setUp(self):
+        self.hub = test_task.TaskTest("task")
+        with unittest.mock.patch.object(tempfile, "tempdir", "/tmp"):  # a socket's path has at most 103 bytes
+            self.hub.setUp()
+        self.addCleanup(self.hub.tearDown)
+        self.root, self.server = self.hub.root, f"unix://{self.hub.root}/r.sock"
+        self.hub.env.pop("TASK_REX")
+        (self.root / "init.lua").write_text("")
+        log = open(self.root / "rex.log", "w")
+        self.addCleanup(log.close)
+        # REX_SERVER: a server that a `rex` command or the app started has it, and its panes get it
+        self.process = subprocess.Popen(
+            [REX, "--autostart=false", "server", "run", "--listen", self.server, "--state-dir",
+             str(self.root / "rexstate"), "--config", str(self.root / "init.lua"), "--restore=false"],
+            env={**self.hub.env, "REX_SERVER": self.server}, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        self.addCleanup(self.stop)
+        self.hub.wait_for(lambda: self.rex("ls", "--json", check=False).returncode == 0,
+                          what=lambda: "the server; log:\n" + (self.root / "rex.log").read_text())
+        self.rex("session", "new", self.SESSION, "-c", str(self.root), "--keep-open")
+
+    def stop(self):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+
+    def rex(self, *args, check=True):
+        r = subprocess.run([REX, "--autostart=false", "-S", self.server, *args], env=self.hub.env, capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, timeout=20)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def session(self):
+        return json.loads(self.rex("session", "inspect", self.SESSION, "--json").stdout)
+
+    def tabs(self, tid):
+        return [w["label"] for w in self.session()["windows"] if w["label"].startswith(f"#{tid} ")]
+
+    def new_in_a_pane(self, mode):
+        """`task new` in a pane of the session, as an agent there runs it."""
+        out = self.root / f"new-{mode}.txt"
+        self.rex("window", "new", "-s", self.SESSION, "asks", "--focus=false", "--shell=none", "--", "sh", "-c",
+                 f'"{test_task.BIN}" new --title "Add hello" --repo jyoka/app --goal "Say hello. MODE:{mode}" '
+                 f'> "{out}.tmp" 2>&1; mv "{out}.tmp" "{out}"')
+        self.hub.wait_for(out.exists, what=lambda: "task new in the pane")
+        found = re.search(r"id: (\d+)", out.read_text())
+        self.assertTrue(found, out.read_text())
+        return found[1]
+
+    def test_a_task_asked_for_in_a_pane_shows_its_log_in_that_session(self):
+        focused = self.session()["active_window_id"]
+        tid = self.new_in_a_pane("stuck")
+        asked = json.loads((self.root / f".local/state/task-hub/asked/{tid}.json").read_text())
+        self.assertEqual((asked["display"], asked["label"], asked["server"]), ("rex", self.SESSION, self.server))
+        self.hub.task("start", tid)  # with nothing of Rex in the environment, as launchd's watch
+        self.assertEqual(self.hub.wait(tid), "Blocked")
+        self.hub.wait_ended(tid)
+        self.assertEqual(self.tabs(tid), [f"#{tid} Add hello"])  # Blocked: it stays
+        tab = self.hub.run_state(tid)["tab"]
+        self.hub.wait_for(lambda: f"task {tid} is now Blocked" in self.rex("block", "capture", "-b", tab).stdout,
+                          what=lambda: "the log in the tab:\n" + self.rex("block", "capture", "-b", tab).stdout)
+        self.assertEqual(self.session()["active_window_id"], focused)
+        self.hub.task("done", tid)
+        self.assertEqual(self.tabs(tid), [])
+        self.assertEqual(len(self.rex("ls", "--json").stdout.split("session_id")), 2)  # no session of its own
+        self.assertNotIn("warning", "".join(self.hub.stderr))
+
+    def test_the_tab_closes_at_in_review(self):
+        tid = self.new_in_a_pane("ok")
+        self.hub.task("start", tid)
+        self.assertTrue(self.hub.run_state(tid)["log"])
+        self.assertEqual(self.hub.wait(tid), "In review")
+        self.hub.wait_ended(tid)
+        self.assertIn("Closing this tab", self.hub.task("log", tid))  # it had one
+        self.assertEqual(self.tabs(tid), [])
+
+    def test_closing_the_tab_or_stopping_the_server_leaves_the_run_going(self):
+        tid = self.new_in_a_pane("slow")
+        self.hub.task("start", tid)
+        self.hub.wait_for(lambda: "waiting" in self.hub.task("log", tid))
+        state = self.hub.run_state(tid)
+        self.rex("block", "close", state["tab"])
+        self.hub.wait_for(lambda: self.tabs(tid) == [])
+        time.sleep(1)  # a run in the tab would be gone by now (SIGHUP)
+        self.assertFalse(test_task.process_gone(int(state["pid"])))
+        self.rex("server", "stop")
+        self.process.wait(timeout=10)
+        time.sleep(1)
+        for key in ("pid", "agent_pid"):
+            self.assertFalse(test_task.process_gone(int(state[key])), key)
+        self.assertEqual(self.hub.status(tid), "In progress")
+        # the next start of the same run finds no Rex: in the background, never Blocked
+        self.hub.kill_run_and_agent(tid)
+        self.hub.stderr.clear()
+        self.hub.task()
+        self.assertEqual("".join(self.hub.stderr).count("no tab in Rex"), 1)
+        self.assertIn("no Rex server is running", "".join(self.hub.stderr))
+        self.assertEqual(self.hub.wait(tid), "In review")
 
 
 if __name__ == "__main__":
