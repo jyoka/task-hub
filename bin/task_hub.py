@@ -928,12 +928,15 @@ def first_step(report):
     return " ".join(re.sub(r"^([-*+]|\d+[.)])\s+", "", first.strip().split("\n\n")[0]).split())
 
 
+REPORT_PR = re.compile(r"\n\nPR: (\S+)\s*\Z")  # only the last line task-hub appends, not the agent's text
+
+
 def digest(report="", replan=""):
     """The short summary a human decides from, built from the report and replan comments task-hub writes on the
     Issue. The run builds it from the text it is about to post, so writing an event reads nothing from GitHub."""
     d = {}
     if report:
-        m = re.search(r"\n\nPR: (\S+)\s*\Z", report)  # only the last line task-hub appends, not the agent's text
+        m = REPORT_PR.search(report)
         pr, report = (m.group(1), report[:m.start()]) if m else ("", report)
         parts = report_parts(report)
         auto = parts.get("Automated review", "")
@@ -9203,13 +9206,16 @@ def update_by_installer(current):
 
 def cmd_show(a):
     if sum(bool(a[k]) for k in ("full", "digest", "json")) > 1:
-        fail("--full, --digest and --json do not go together", "usage: task show <id> [--full | --digest | --json]", 2)
+        fail("--full, --digest and --json do not go together",
+             "usage: task show <id> [--full | --digest | --json [--files]]", 2)
+    if a["files"] and not a["json"]:
+        fail("--files goes with --json", "usage: task show <id> --json --files", 2)
     t = get(a["id"], max_age=LIST_MAX_AGE)  # read only: an open card needs no more of GitHub than its Issue
-    i = issue(t)
+    i, files = issue_and_pr_diff(t) if a["files"] else (issue(t), None)
     if a["digest"]:
         return show_digest(t, i)
     if a["json"]:
-        return show_json(t, i)
+        return show_json(t, i, files)
     lines = ["task:"] + [f"  {k}: {q(shown_status(t) if k == 'status' else t.get(k))}"
                          for k in ("id", "title", "status", "repo", "base", "agent", "url", "pr") if t.get(k)] \
         + ([f"  waits_for: {q(t['waits_for'])}"] if t.get("waits_for") else [])
@@ -9224,14 +9230,47 @@ def cmd_show(a):
     out(*lines)
 
 
-def show_json(t, i):
+def pr_diff(url):
+    """How big the PR is and which files it changes, for `task show --json --files`. Never raises: a PR that cannot be
+    read is no reason not to show the card, so "error" says why and the rest stays empty."""
+    found = {"pr": url, "additions": 0, "deletions": 0, "changed": 0, "files": [], "truncated": False, "error": ""}
+    try:
+        d = gh_json("pr", "view", url, "--json", "files,additions,deletions,changedFiles")
+        files = [{k: f[k] for k in ("path", "additions", "deletions")} for f in d["files"] or []]
+        return {**found, "additions": d["additions"], "deletions": d["deletions"], "changed": d["changedFiles"],
+                "files": files, "truncated": d["changedFiles"] > len(files)}  # gh gives the first 100 files only
+    except RuntimeError as e:
+        return {**found, "error": str(e)}
+    except Exception as e:  # not the JSON asked for
+        return {**found, "error": f"cannot read what `gh pr view` gave: {type(e).__name__}: {e}"}
+
+
+def issue_and_pr_diff(t):
+    """(issue(t), pr_diff of the card's PR or None without one). Both are read at once when the card names its PR;
+    otherwise (its run was on another machine) the last line of the report does, once the Issue is read."""
+    is_pr = lambda url: re.fullmatch(PR_URL, url)  # a report without a PR may end in the agent's own "PR: ..."
+    found = []
+    reader = None
+    if is_pr(t.get("pr") or ""):
+        reader = threading.Thread(target=lambda: found.append(pr_diff(t["pr"])), daemon=True)
+        reader.start()
+    i = issue(t)  # in this thread: its failure is the command's, and does not wait for the PR
+    if reader:
+        reader.join()
+    elif (m := REPORT_PR.search(i["report"])) and is_pr(m[1]):
+        found.append(pr_diff(m[1]))
+    return i, found[0] if found else None
+
+
+def show_json(t, i, files=None):
     """What a program reads to show a card to decide on (the Kiro extension's decision view): the card, the Issue's
     body, the latest task-hub report exactly as on the Issue and when it was written, and all its comments, oldest
-    first. From the one Issue read `task show` makes; nothing more is asked of GitHub."""
+    first. From the one Issue read `task show` makes; nothing more is asked of GitHub, except with --files (files:
+    pr_diff's answer, None without a PR)."""
     card = {k: shown_status(t) if k == "status" else t.get(k) or "" for k in
             ("id", "title", "status", "repo", "base", "agent", "url", "pr", "waits_for")}
     out(json.dumps({"task": card, "body": i["body"], "report": i["report"], "reported": i["reported"],
-                    "comments": i["comments"]}, ensure_ascii=False))
+                    "comments": i["comments"], **({"pr_files": files} if files else {})}, ensure_ascii=False))
 
 
 def show_digest(t, i):
@@ -10138,9 +10177,10 @@ COMMANDS = {
     "watch": (cmd_watch, [], {}, f"task watch  # start Ready cards automatically (checks every {WATCH_SECONDS}s)"),
     "intake": (cmd_intake, [], {}, "task intake  # turn messages on the [intake] ntfy topic into Backlog cards (from "
                "the phone)"),
-    "show": (cmd_show, ["id"], {"full": False, "digest": False, "json": False},
-             "task show <id> [--full | --digest | --json]  # the Issue and its latest report; --digest: only what to "
-             "decide from; --json: the card, the Issue's body, its latest report and its comments as one JSON object"),
+    "show": (cmd_show, ["id"], {"full": False, "digest": False, "json": False, "files": False},
+             "task show <id> [--full | --digest | --json [--files]]  # the Issue and its latest report; --digest: only "
+             "what to decide from; --json: the card, the Issue's body, its latest report and its comments as one JSON "
+             "object; --files: also the size of its PR and the files it changes"),
     "log": (cmd_log, ["id"], {"full": False}, "task log <id> [--full]  # the run's output on this machine"),
     "stop": (cmd_stop, ["id"], {},
              "task stop <id>  # stop the task's run on this machine, as Ctrl-C in its tab: what it did so far is pushed "

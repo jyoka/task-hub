@@ -281,6 +281,8 @@ elif cmd == ["pr", "create"]:
                       "body": open(opt("--body-file")).read(), "base": opt("--base")}
     print(url)
 elif cmd == ["pr", "view"]:
+    if db.get("pr_view_fails"):
+        fail(db["pr_view_fails"])
     key, pr = pr_of(a[2])
     out = {"body": pr["body"], "state": pr["state"], "url": pr["url"], "isDraft": pr.get("isDraft", False),
            "headRefName": key.split(" ", 1)[1], "baseRefName": pr.get("base") or "main",
@@ -290,6 +292,8 @@ elif cmd == ["pr", "view"]:
     if "mergeStateStatus" in (opt("--json") or ""):
         state = merge_state(key, pr) if pr["state"] == "OPEN" else "UNKNOWN"
         out.update(mergeStateStatus=state, mergeable="CONFLICTING" if state == "DIRTY" else "MERGEABLE")
+    if "files" in (opt("--json") or "").split(","):  # only what was asked, as gh: pr["diff"], as gh prints it
+        out = {k: pr["diff"][k] for k in opt("--json").split(",") if k in pr["diff"]}
 elif cmd == ["pr", "checks"]:  # db["checks"][url]: [{name, bucket, link, required}]
     checks = [c for c in db.get("checks", {}).get(a[2], []) if c.get("required") or "--required" not in a]
     if not checks:
@@ -9502,6 +9506,110 @@ wait
                 self.zero_calls()
                 self.assertEqual(status(), "In review")
                 self.assertIn("item-list", self.gh()["gh_calls"])
+
+    PR = "https://github.com/jyoka/app/pull/7"
+
+    def card_with_pr(self, files, changed=None, run=True, report=None):
+        """A card whose PR changed `files` ([(path, additions, deletions)], as many as gh gives; changed: how many
+        there are). run: this machine's run record names the PR. report: the text of task-hub's report comment."""
+        tid = self.new()
+        db = self.gh()
+        db["prs"]["jyoka/app task/1"] = {"url": self.PR, "state": "OPEN", "body": "", "diff": {
+            "additions": sum(f[1] for f in files), "deletions": sum(f[2] for f in files),
+            "changedFiles": len(files) if changed is None else changed,
+            "files": [{"path": p, "additions": m, "deletions": n, "changeType": "MODIFIED"} for p, m, n in files]}}
+        if report:
+            db["issues"][tid]["comments"].append({"body": f"<!-- task-hub report -->\n\n{report}",
+                                                  "viewerDidAuthor": True, "createdAt": "2026-12-29T00:00:00Z"})
+        self.save_db(db)
+        if run:
+            self.state("runs").mkdir(parents=True, exist_ok=True)
+            self.state(f"runs/{tid}.json").write_text(json.dumps({"id": tid, "pr": self.PR}))
+        self.task("list")  # the cache, as `task watch` leaves it
+        self.zero_calls()
+        return tid
+
+    def test_show_files_gives_the_size_of_the_pr_and_its_files(self):
+        tid = self.card_with_pr([("bin/app.py", 100, 30), ("docs/使い方.md", 20, 10)])
+        shown = json.loads(self.task("show", tid, "--json", "--files"))
+        self.assertEqual(sorted(self.gh()["gh_calls"]), ["issue view", "pr view"])
+        self.assertEqual(shown.pop("pr_files"), {
+            "pr": self.PR, "additions": 120, "deletions": 40, "changed": 2,
+            "files": [{"path": "bin/app.py", "additions": 100, "deletions": 30},
+                      {"path": "docs/使い方.md", "additions": 20, "deletions": 10}],
+            "truncated": False, "error": ""})
+        self.zero_calls()
+        self.assertEqual(json.loads(self.task("show", tid, "--json")), shown)  # nothing else differs
+        self.assertEqual(self.gh()["gh_calls"], ["issue view"])  # without --files the PR is not asked for
+
+    def test_show_files_takes_the_pr_from_the_last_line_of_the_report_when_the_card_has_none(self):
+        other = "https://github.com/jyoka/app/pull/99"
+        tid = self.card_with_pr([("a.py", 1, 0)], run=False, report=f"## Report\n\nAs in\n\nPR: {other}\n\nPR: {self.PR}")
+        shown = json.loads(self.task("show", tid, "--json", "--files"))
+        self.assertEqual((shown["task"]["pr"], shown["pr_files"]["pr"], shown["pr_files"]["changed"]), ("", self.PR, 1))
+
+    def test_show_files_has_no_pr_files_without_a_pr(self):
+        # no report yet; a report without a PR; an agent's own last words, which must never reach gh as an option
+        for report in (None, f"## Report\n\nSee {self.PR} for more.", "## Report\n\nDone.\n\nPR: --web"):
+            with self.subTest(report=report):
+                tid = self.card_with_pr([], run=False, report=report)
+                self.assertNotIn("pr_files", json.loads(self.task("show", tid, "--json", "--files")))
+                self.assertEqual(self.gh()["gh_calls"], ["issue view"])
+
+    def test_show_files_says_why_the_pr_could_not_be_read_and_still_shows_the_card(self):
+        tid = self.card_with_pr([("a.py", 1, 0)], report="## Report\n\nDone.")
+        nothing = {"pr": self.PR, "additions": 0, "deletions": 0, "changed": 0, "files": [], "truncated": False}
+        db = self.gh()
+        for name, change, why in (
+                ("gh fails", {"pr_view_fails": "HTTP 502: Bad Gateway"}, "HTTP 502: Bad Gateway"),
+                ("gh gives something else", {"prs": {"jyoka/app task/1": {
+                    "url": self.PR, "state": "OPEN", "body": "", "diff": {"additions": 1}}}}, "gh pr view")):
+            with self.subTest(name):
+                self.save_db({**db, **change})
+                shown = json.loads(self.task("show", tid, "--json", "--files"))  # exit code 0
+                self.assertIn(why, shown["pr_files"].pop("error"))
+                self.assertEqual(shown["pr_files"], nothing)
+                self.assertIn("Done.", shown["report"])
+
+    def test_show_files_says_when_the_pr_has_more_files_than_gh_gives(self):
+        files = [(f"f{n}.py", 1, 0) for n in range(100)]
+        for changed, truncated in ((100, False), (101, True)):
+            with self.subTest(changed=changed):
+                tid = self.card_with_pr(files, changed=changed)
+                found = json.loads(self.task("show", tid, "--json", "--files"))["pr_files"]
+                self.assertEqual((found["changed"], len(found["files"]), found["truncated"]), (changed, 100, truncated))
+
+    def test_show_files_reads_the_issue_and_the_pr_at_the_same_time(self):
+        tid = self.card_with_pr([("a.py", 1, 0)])
+        calls, wrapper = self.root / "gh-spans", self.root / "gh-spans-wrapper"
+        # each call notes its start, waits until the other one started too (one after the other never does), then ends
+        wrapper.write_text(f"""#!{sys.executable}
+import subprocess, sys, time
+from pathlib import Path
+calls, name = Path({str(calls)!r}), " ".join(sys.argv[1:3])
+def note(what):
+    with open(calls, "a") as f:
+        f.write(f"{{what}} {{name}}\\n")
+note("start")
+end = time.time() + 5
+while calls.read_text().count("start ") < 2 and time.time() < end:
+    time.sleep(0.02)
+code = subprocess.run([{str(self.root / "gh")!r}, *sys.argv[1:]]).returncode
+note("end")
+sys.exit(code)
+""")
+        wrapper.chmod(0o755)
+        self.env["TASK_GH"] = str(wrapper)
+        self.assertEqual(json.loads(self.task("show", tid, "--json", "--files"))["pr_files"]["changed"], 1)
+        spans = calls.read_text().splitlines()
+        self.assertEqual(sorted(spans[:2]), ["start issue view", "start pr view"], spans)
+        self.assertEqual(sorted(spans[2:]), ["end issue view", "end pr view"], spans)
+
+    def test_show_files_goes_with_json_only(self):
+        for flags in ([], ["--full"], ["--digest"]):
+            with self.subTest(flags=flags):
+                self.assertIn("--files goes with --json", self.task("show", "1", "--files", *flags, code=2))
+        self.assertIn("task show <id> [--full | --digest | --json [--files]]", self.task("help", "--all"))
 
     def test_a_board_read_begun_before_a_change_is_never_used(self):
         tid = self.new(title="moved while read")
