@@ -38,10 +38,12 @@ section.empty { color: var(--vscode-descriptionForeground); }
 ul.checks { list-style: none; padding-left: 0; }
 ul.checks li { margin: 6px 0; }
 ul.checks label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+ul.checks li { padding-left: 6px; border-left: 2px solid transparent; }
+ul.checks li.at { border-left-color: var(--vscode-focusBorder); }
 ul.checks input { margin-top: .35em; }
 ul.checks .md > :first-child { margin-top: 0; }
 ul.checks .md > :last-child { margin-bottom: 0; }
-details { margin: 10px 0; }
+details { margin: 10px 0; scroll-margin-top: 2em; }
 summary { cursor: pointer; font-weight: 600; }
 .fold { padding-left: 14px; }
 .comment { margin: 10px 0; padding-left: 8px; border-left: 2px solid var(--vscode-panel-border); }
@@ -64,3 +66,11 @@ textarea:focus { outline: 1px solid var(--vscode-focusBorder); }
 .result.failed .kind { color: var(--vscode-charts-red); }
 .result.notrun .kind { color: var(--vscode-charts-yellow); }
 .result.busy .kind { color: var(--vscode-descriptionForeground); }
+.hint { margin: 6px 0 0; font-size: .9em; color: var(--vscode-descriptionForeground); }
+kbd { padding: 0 4px; border: 1px solid var(--vscode-panel-border); border-radius: 3px; font-family: var(--vscode-editor-font-family);
+  font-size: .95em; }
+dialog.keys { max-height: 92vh; box-sizing: border-box; overflow: auto; padding: 8px 16px; outline: none; line-height: 1.35; border: 1px solid var(--vscode-panel-border);
+  color: var(--vscode-foreground); background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); }
+dialog.keys::backdrop { background: rgba(0, 0, 0, .4); }
+dialog.keys td { padding: 1px 12px 1px 0; vertical-align: top; }
+dialog.keys td:first-child { white-space: nowrap; }

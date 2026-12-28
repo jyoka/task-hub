@@ -15,6 +15,7 @@ import { runInNewContext } from 'node:vm'
 import { NONE, pixels, scene } from '../../../claude/task-board/hooks/ship.ts'
 import { ROOT, build } from '../scripts/build.mjs'
 import { parseList } from '../../../claude/task-board/hooks/parse.ts'
+import * as pages from '../src/page.ts'
 import { CONFIG, EVENTS, LIST, METRICS, NOW } from './fixtures.ts'
 
 const temps: string[] = []
@@ -2187,28 +2188,54 @@ const openPage = (html: string, tab: { state?: any; y?: number }, max = Infinity
   const box: any = area && { value: unesc(area[2]), defaultValue: unesc(area[2]), readOnly: / readonly/.test(area[1]),
     dataset: { sent: area[1].match(/data-sent="(\d+)"/)?.[1] }, selectionStart: 0, selectionEnd: 0,
     setSelectionRange(a: number, z: number) { this.selectionStart = a; this.selectionEnd = z },
-    focus() { document.activeElement = this }, addEventListener: listen }
-  const folds = [...html.matchAll(/<details data-fold="(\w+)"( open)?/g)].map(m => ({ dataset: { fold: m[1] }, open: Boolean(m[2]) }))
-  document.body = { dataset: { card: html.match(/<body data-card="(\d+)"/)?.[1] } }
+    focus() { document.activeElement = this }, blur() { document.activeElement = null }, addEventListener: listen }
+  const seen: any[] = [] // what was scrolled into view, in order
+  const folds = [...html.matchAll(/<details data-fold="(\w+)"( open)?/g)].map(m => ({ dataset: { fold: m[1] }, open: Boolean(m[2]),
+    scrollIntoView() { seen.push(this) } }))
+  document.body = { dataset: { card: html.match(/<body data-card="(\d+)"/)?.[1], reported: html.match(/<body [^>]*data-reported="([^"]*)"/)?.[1] } }
+  class Element {}
+  class HTMLInputElement extends Element {}
+  const items = [...html.matchAll(/<input type="checkbox" data-item="(\d+)"( checked)?/g)].map(m => {
+    const li = { at: false, classList: { toggle: (name: string, on: boolean) => { if (name === 'at') li.at = on } }, scrollIntoView() { seen.push(li) } }
+    return Object.assign(new HTMLInputElement(), { li, dataset: { item: m[1] }, checked: Boolean(m[2]), closest: (q: string) => q === 'li' ? li : null,
+      click() { this.checked = !this.checked; fire('change', { target: this }) } })
+  })
+  const listed = html.match(/<dialog id="keys"[^>]* data-keys="([^"]*)"/)
+  const list: any = listed && { dataset: { keys: unesc(listed[1]) }, open: false, showModal() { this.open = true },
+    close() { this.open = false }, addEventListener() {} }
   const line = (id: string) => {
     const m = html.match(new RegExp(`<p id="${id}"[^>]*?(?: data-ms="(\\d+)")?>([^<]*)</p>`))
     return m ? { dataset: { ms: m[1] }, textContent: unesc(m[2]) } : null
   }
   const lines: Record<string, any> = { flash: line('flash'), left: line('left') }
   const buttons = [...html.matchAll(/data-act="(\w+)" data-off="(\d?)"( disabled)?/g)].map(m => ({ dataset: { act: m[1], off: m[2] }, disabled: Boolean(m[3]) }))
-  document.getElementById = (id: string) => id === 'box' ? box : id in lines ? lines[id] : { append() {} }
+  document.documentElement = { scrollHeight: 5000 }
+  document.querySelector = (q: string) => q === 'footer' ? { offsetHeight: 200 } : null
+  document.getElementById = (id: string) => id === 'box' ? box : id === 'keys' ? list : id in lines ? lines[id] : { append() {} }
   document.createElement = () => ({})
-  document.querySelectorAll = (q: string) => q.startsWith('details') ? folds : q.startsWith('button') ? buttons : []
+  document.querySelectorAll = (q: string) => q.startsWith('details') ? folds : q.startsWith('button') ? buttons : q.startsWith('input') ? items : []
   const posted: any[] = []
-  const window: any = { scrollY: 0, scrollTo: (_: number, y: number) => { window.scrollY = Math.min(y, max) }, addEventListener: listen }
+  const window: any = { scrollY: 0, innerHeight: 800, scrollTo: (_: number, y: number) => { window.scrollY = Math.max(0, Math.min(y, max)) },
+    scrollBy: (_: number, y: number) => window.scrollTo(0, window.scrollY + y), addEventListener: listen }
   const later: Array<{ fn: () => void; ms: number }> = [] // what waits a second or more; the rest runs at once
   runInNewContext(readFileSync(join(ROOT, 'media', 'decide.js'), 'utf8'), { document, window, clearTimeout: () => {},
-    setTimeout: (fn: () => void, ms: number) => (ms >= 1000 ? later.push({ fn, ms }) : fn(), 1), Element: class {}, HTMLInputElement: class {},
+    setTimeout: (fn: () => void, ms: number) => (ms >= 1000 ? later.push({ fn, ms }) : fn(), 1), Element, HTMLInputElement,
     acquireVsCodeApi: () => ({ postMessage: (m: unknown) => posted.push(m), getState: () => tab.state,
       setState: (s: unknown) => { tab.state = JSON.parse(JSON.stringify(s)) } }) })
   if (window.scrollY === 0) window.scrollY = tab.y ?? 0
   fire('load')
-  return { box, folds, window, document, posted, fire, lines, buttons, later,
+  return { box, folds, window, document, posted, fire, lines, buttons, later, items, list, seen,
+    // the keys this page carries, as media/decide.js reads them
+    keys: (list ? JSON.parse(list.dataset.keys) : []) as Array<{ key: string; do: string; arg?: string }>,
+    // A key pressed where the focus is (or on a button, `on`). True when the page took it (preventDefault).
+    press(key: string, { on, ...e }: any = {}): boolean {
+      let taken = false
+      const target = on ? Object.assign(new Element(), { closest: (q: string) => q.includes(on) ? {} : null }) : document.activeElement ?? new Element()
+      if (!target.closest) target.closest = () => null
+      fire('keydown', { key, target, isComposing: false, repeat: false, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false,
+        preventDefault: () => { taken = true }, ...e })
+      return taken
+    },
     type(text: string, at = text.length) {
       box.focus()
       box.value = text
@@ -2722,6 +2749,308 @@ test('判断の画面: 失敗した操作より前に始めた読みの答えも
     assert.match(panel.webview.html, /class="result failed"/)
   } finally {
     b.stop()
+  }
+})
+
+// ---------- keys ----------
+
+const FULL = REPORT.replace('## Please review', '### Details\n\n細かいこと\n\n## Please review')
+  .replace('- 二つ目\n', '- 二つ目\n- three\n- Learning route:\n  - Question: どこ?\n')
+// `task show` of a card whose report has every part, so that every key has something to do.
+const fullOf = (id: string, status: string, over: any = {}): string => {
+  const s = JSON.parse(showOf(id, status, '2026-11-03T00:00:00Z'))
+  return JSON.stringify({ ...s, report: FULL, comments: [s.comments[0], { ...s.comments[1], body: FULL }], ...over })
+}
+const label = (key: string): string => key === ' ' ? 'Space' : key
+const tagsOff = (html: string): string => unesc(html.replace(/<[^>]*>/g, ''))
+// The page of one card, opened in the extension. `on()` runs the script on what the tab shows now; `tell` hands what it posted
+// to the extension.
+const keyed = async (status: string, over: any = {}, others: Array<[string, string]> = []) => {
+  const task = fakeTask(id => id === '1' ? fullOf('1', status, over) : showOf(id, 'In review', '2026-11-03T00:00:00Z'))
+  const b = start(async () => boardOf([['1', status], ...others]), NO_FILES, memento(), task.exec)
+  await b.refresh()
+  await b.seen.commands.get('taskHub.task.decide')!('1')
+  const [panel] = b.seen.panels
+  await eventually(() => /に読んだ</.test(panel.webview.html))
+  await settle()
+  return { b, task, panel, tab: {} as { state?: any },
+    acts: () => task.calls.filter(c => c.args[0] !== 'show'),
+    on(tab: { state?: any } = {}) { return openPage(panel.webview.html, tab) },
+    tell(page: ReturnType<typeof openPage>) { for (const m of page.posted.splice(0)) panel.send(m) } }
+}
+
+test('キー: 表の全部の操作が、画面の知らせか画面の中の動きになる', async () => {
+  const done = new Set<string>()
+  for (const status of ['In review', 'Backlog']) {
+    const k = await keyed(status)
+    try {
+      for (const { key, do: what, arg } of k.on().keys) {
+        const page = k.on()
+        page.posted.length = 0
+        if (key === 'N') page.press('n')
+        if (key === 'k' || key === 'g') page.window.scrollY = 300
+        page.box.value = '文'
+        const y = page.window.scrollY
+        assert.equal(page.press(key), true, `${key} is taken`)
+        const said = page.posted.map(({ card, ...m }) => (assert.equal(card, '1'), m))
+        if (what === 'act') assert.deepEqual(said, [{ type: 'act', action: arg, text: '文', ask: true }])
+        else if (what === 'command') assert.deepEqual(said, [{ type: 'command', name: arg }])
+        else if (what === 'tick') {
+          assert.deepEqual(said, [{ type: 'tick', item: 0, on: true }])
+          page.press(key)
+          assert.deepEqual({ ...page.posted.at(-1) }, { card: '1', type: 'tick', item: 0, on: false })
+        } else {
+          assert.deepEqual(said, [], key) // in the page only
+          if (what === 'fold') {
+            const fold = page.folds.find(f => f.dataset.fold === arg)!
+            assert.equal(fold.open, true, key)
+            assert.equal(page.seen.at(-1), fold)
+            page.press(key)
+            assert.equal(fold.open, false, key)
+          } else if (what === 'box') assert.equal(page.document.activeElement, page.box)
+          else if (what === 'item') {
+            assert.deepEqual(page.items.map(i => i.li.at), key === 'n' ? [false, true, false] : [true, false, false], key)
+          } else if (what === 'scroll') {
+            const to = page.window.scrollY
+            assert.ok(({ j: to === y + 40, k: to === y - 40, ' ': to > y + 400 && to < y + 600, g: to === 0, G: to === 5000 } as any)[key], `${key}: ${y} to ${to}`)
+          } else if (what === 'keys') assert.equal(page.list.open, true)
+          else assert.fail(`${key}: nothing here knows \`${what}\``)
+        }
+        done.add(JSON.stringify([key, what, arg ?? '']))
+      }
+    } finally {
+      k.b.stop()
+    }
+  }
+  const table = (pages as any).KEYS.flatMap((r: any) => r.keys.map((k: any) => JSON.stringify([k.key, k.do, k.arg ?? ''])))
+  assert.deepEqual([...done].sort(), table.sort(), 'every key of the table was pressed')
+  assert.deepEqual([...new Set(table.map((t: string) => JSON.parse(t)[0]))].sort(), // the design's table, `f` left out
+    ['a', 's', 'm', 'e', 'n', 'N', 'x', 'd', 'L', 'c', 'i', 'l', 'b', 'r', 'j', 'k', ' ', 'g', 'G', '?'].sort())
+})
+
+test('キー: ? の一覧と下の 1 行は、同じ表の、そのカードで使える行から作る。使えない操作のキーは何もしない', async () => {
+  const all = (pages as any).KEYS as Array<{ keys: Array<{ key: string }>; does: string; short?: string }>
+  const none = { report: '', reported: '', comments: [] }
+  for (const [status, over, without] of [
+    ['In review', {}, []], ['wait for merge', {}, ['a']], ['Backlog', { ...none }, ['s', 'n', 'N', 'x', 'd', 'L', 'c']],
+    ['Ready', {}, ['a', 's', 'n', 'N', 'x', 'd', 'L']], ['In progress', { ...none }, ['a', 's', 'n', 'N', 'x', 'd', 'L', 'c']],
+  ] as Array<[string, any, string[]]>) {
+    const k = await keyed(status, over)
+    try {
+      const page = k.on()
+      const html = k.panel.webview.html
+      const rows = all.filter(r => !r.keys.every(x => without.includes(x.key)))
+      const keysOf = (r: (typeof all)[number]) => [...new Set(r.keys.map(x => label(x.key)))]
+      assert.deepEqual([...html.match(/<dialog id="keys"[\s\S]*?<\/dialog>/)![0].matchAll(/<tr><td>(.*?)<\/td><td>(.*?)<\/td><\/tr>/g)]
+        .map(m => [[...m[1].matchAll(/<kbd>(.*?)<\/kbd>/g)].map(x => unesc(x[1])), unesc(m[2])]), rows.map(r => [keysOf(r), r.does]), status)
+      assert.equal(tagsOff(html.match(/<p class="hint">(.*?)<\/p>/)![1]),
+        rows.filter(r => r.short).map(r => `${keysOf(r).join('/')} ${r.short}`).join(' · '), status)
+      assert.deepEqual([...new Set(page.keys.map(x => x.key))], [...new Set(rows.flatMap(r => r.keys.map(x => x.key)))])
+      page.posted.length = 0
+      for (const key of [...without, 'f', 'q', 'A', 'Enter']) assert.equal(page.press(key), false, `${status}: ${key}`)
+      assert.deepEqual(page.posted, [], status)
+    } finally {
+      k.b.stop()
+    }
+  }
+})
+
+test('キー: コメント欄の中、修飾キーつき、変換中は効かない。Esc で欄から出て、文は残る', async () => {
+  const k = await keyed('In review')
+  try {
+    const tab: { state?: any } = {}
+    const page = k.on(tab)
+    page.posted.length = 0
+    const keys = [...new Set(page.keys.map(x => x.key))]
+    const same = (why: string) => {
+      assert.deepEqual([page.posted.filter(m => m.type !== 'draft'), page.window.scrollY, page.list.open, page.folds.some(f => f.open),
+        page.items.map(i => i.li.at)], [[], 0, false, false, [true, false, false]], why)
+    }
+    for (const how of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+      for (const key of keys) assert.equal(page.press(key, how), false, `${key} ${JSON.stringify(how)}`)
+      same(JSON.stringify(how))
+    }
+    assert.equal(page.press(' ', { shiftKey: true }), false) // the browser's own: a page up
+    assert.equal(page.press(' ', { on: 'button' }), false) // presses the button the focus is on
+    for (const key of ['a', 's', 'm', 'x', 'r', '?', 'd']) page.press(key, { repeat: true }) // held down
+    same('held, or on a button')
+    page.press('e')
+    page.type('書きかけ')
+    for (const key of keys) assert.equal(page.press(key), false, `${key} in the box`)
+    same('in the box')
+    assert.equal(page.press('Escape', { isComposing: true }), false) // ends the composition, not the writing
+    assert.equal(page.document.activeElement, page.box)
+    assert.equal(tab.state.typing, true)
+    page.press('Escape')
+    assert.equal(page.document.activeElement, null)
+    assert.equal(page.box.value, '書きかけ')
+    assert.equal(k.on(tab).document.activeElement, null) // drawn again: the next key is not typed into the box
+    page.press('j')
+    assert.equal(page.window.scrollY, 40)
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('キー: ? の一覧が開いている間は、Esc と ? のほかは効かない', async () => {
+  const k = await keyed('In review')
+  try {
+    for (const close of ['Escape', '?']) {
+      const tab: { state?: any } = {}
+      const page = k.on(tab)
+      page.posted.length = 0
+      page.press('?')
+      assert.equal(page.list.open, true)
+      for (const { key } of page.keys) if (key !== '?') assert.equal(page.press(key), false, key)
+      assert.deepEqual([page.posted, page.window.scrollY, page.document.activeElement, page.folds.some(f => f.open)], [[], 0, null, false])
+      assert.equal(k.on(tab).list.open, true) // drawn again under the reader: still open
+      page.press(close)
+      assert.equal(page.list.open, false, close)
+      assert.equal(k.on(tab).list.open, false)
+      page.press('r')
+      assert.equal(page.posted.length, 1)
+    }
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('キー: 今の項目は端で止まり、描き直しても残り、新しいレポートでは最初に戻る。箱を押すと今の項目になる', async () => {
+  const k = await keyed('In review')
+  try {
+    const at = (p: ReturnType<typeof openPage>) => p.items.findIndex(i => i.li.at)
+    const page = k.on(k.tab)
+    assert.equal(at(page), 0)
+    page.press('N')
+    assert.equal(at(page), 0)
+    for (const _ of [1, 2, 3, 4]) page.press('n')
+    assert.equal(at(page), 2)
+    assert.equal(page.seen.at(-1), page.items[2].li)
+    assert.equal(at(k.on(structuredClone(k.tab))), 2)
+    const newer = k.panel.webview.html.replace(/data-reported="[^"]*"/, 'data-reported="2026-12-01T00:00:00Z"')
+    assert.equal(at(openPage(newer, structuredClone(k.tab))), 0)
+    page.items[1].click()
+    assert.equal(at(page), 1)
+    page.press('x')
+    k.tell(page)
+    await settle()
+    assert.deepEqual(k.b.globalState.writes.at(-1), ['taskHub.ticks', { 1: { reported: '2026-11-03T00:00:00Z', ticked: [] } }])
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('キー: a、s、m は確かめたあとだけ task を動かす。メモのボタンは確かめない', async () => {
+  const text = '大文字に。\n2 行目'
+  for (const [status, key, yes, args, question] of [
+    ['In review', 'a', '承認する', ['merge', '1'], 'を承認しますか?'],
+    ['Backlog', 'a', '始める', ['start', '1'], 'を始めますか?'],
+    ['In review', 's', '差し戻しする', ['send-back', '1', '-'], 'を差し戻ししますか?'],
+    ['Ready', 'm', 'メモを残す', ['comment', '1', '-'], 'にメモを残しますか?'],
+  ] as Array<[string, string, string, string[], string]>) {
+    const k = await keyed(status, {}, [['2', 'In review']])
+    try {
+      const page = k.on()
+      page.type(text)
+      page.press('Escape')
+      const send = () => { page.press(key); k.tell(page) }
+      k.b.seen.answers.push(undefined) // Esc in the modal
+      send()
+      await eventually(() => k.panel.posted.at(-1)?.kind === 'notrun', `${key}: stopped`)
+      const { text: asked, detail, choices } = k.b.seen.asked[0]
+      assert.equal(asked, `#1 Test kiro automation workflow ${question}`)
+      assert.deepEqual(choices, [yes])
+      assert.equal(detail.includes(text), key !== 'a')
+      assert.deepEqual(k.acts(), [], `${key}: not run`)
+      k.b.seen.answers.push(yes)
+      send()
+      await eventually(() => k.acts().length === 1, `${key}: run`)
+      assert.deepEqual(k.acts()[0], { args, ms: 300_000, ...(key === 'a' ? {} : { stdin: text }) })
+      assert.equal(k.b.seen.asked.length, 2)
+    } finally {
+      k.b.stop()
+    }
+  }
+  const k = await keyed('Ready')
+  try {
+    k.panel.send({ type: 'act', action: 'note', text }) // the button
+    await eventually(() => k.panel.posted.at(-1)?.kind === 'done')
+    assert.equal(k.acts().length, 1)
+    assert.deepEqual(k.b.seen.asked, [])
+    // the key, with nothing written: neither asked nor run
+    const page = k.on()
+    page.box.value = ''
+    page.press('m')
+    k.tell(page)
+    await eventually(() => k.panel.posted.at(-1)?.text === 'メモ: コメント欄が空です')
+    assert.deepEqual([k.b.seen.asked, k.acts().length], [[], 1])
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('キー: 操作が動いている間、a、s、m は何もしない', async () => {
+  const k = await keyed('In review')
+  try {
+    let finish = (_: unknown) => {}
+    k.task.acted = new Promise(resolve => { finish = resolve })
+    const page = k.on()
+    k.panel.send({ type: 'act', action: 'note', text: 'x' })
+    await eventually(() => k.panel.posted.at(-1)?.kind === 'busy')
+    page.fire('message', { data: k.panel.posted.at(-1) })
+    page.posted.length = 0
+    for (const key of ['a', 's', 'm']) page.press(key)
+    assert.deepEqual(page.posted, [])
+    finish({ exitCode: 1, stdout: 'error: x\n', stderr: '' })
+    await eventually(() => k.panel.posted.at(-1)?.kind === 'failed')
+    page.fire('message', { data: k.panel.posted.at(-1) })
+    page.press('a')
+    assert.equal(page.posted.length, 1)
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('キー: i と l はタブを開き、b は PR(なければ Issue)をブラウザで開き、r は読み直す', async () => {
+  for (const [over, url] of [[{}, 'https://github.com/jyoka/task-hub/pull/36'],
+    [{ task: JSON.parse(showOf('1', 'Ready', '', '')).task, report: '', reported: '' }, 'https://github.com/jyoka/tasks/issues/1']] as Array<[any, string]>) {
+    const k = await keyed('Ready', over)
+    try {
+      const page = k.on()
+      const shows = k.task.calls.length
+      for (const key of ['i', 'l', 'b', 'r']) page.press(key)
+      k.tell(page)
+      await eventually(() => k.task.calls.length === shows + 1, 'read again')
+      assert.deepEqual(k.b.seen.executed.filter(e => e[0].startsWith('taskHub.task.')), [['taskHub.task.goal', '1'], ['taskHub.task.log', '1']])
+      assert.deepEqual(k.b.seen.opened, [url])
+    } finally {
+      k.b.stop()
+    }
+  }
+})
+
+test('判断の画面: 操作が失敗したとき、タブが見えていなければ通知も 1 つ出す。見えていれば出さない。どちらでも出力と文は画面に残る', async () => {
+  for (const visible of [false, true]) {
+    const t = boardAndTask([['1', 'In review'], ['2', 'In review']])
+    try {
+      await t.ready()
+      await t.decide('1')
+      const [panel] = t.b.seen.panels
+      t.task.acted = { exitCode: 1, stdout: 'error: HTTP 502: Bad Gateway\nhelp: try again\n', stderr: '' }
+      t.b.seen.answers.push('差し戻しする')
+      panel.visible = visible
+      panel.send({ type: 'act', action: 'sendBack', text: '大文字に' })
+      await eventually(() => panel.posted.at(-1)?.kind === 'failed')
+      await settle()
+      assert.deepEqual(t.b.seen.warnings, visible ? [] : ['#1 差し戻し: 失敗。error: HTTP 502: Bad Gateway'])
+      assert.match(panel.posted.at(-1).text, /error: HTTP 502: Bad Gateway\nhelp: try again/)
+      assert.equal(panel.posted.at(-1).clear, false)
+      await t.decide('1') // looked at again
+      assert.match(panel.webview.html, /class="result failed">[\s\S]*HTTP 502/)
+      assert.match(panel.webview.html, /<textarea[^>]*>大文字に<\/textarea>/)
+    } finally {
+      t.b.stop()
+    }
   }
 })
 

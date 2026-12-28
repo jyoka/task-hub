@@ -73,6 +73,56 @@ const readLine = (p: Page): string => p.trouble
   ? `<p class="read failed">${esc(p.readAt)} に読んだもの · 読み直せませんでした: ${esc(p.trouble)}</p>`
   : `<p class="read">${esc(p.readAt)} に読んだ${p.reading ? 'もの · 読み直しています' : ''}</p>`
 
+// ---------- the keys ----------
+
+// What each key of the view does: the one table that the page carries as JSON (media/decide.js looks a pressed key up in
+// it), that the list `?` shows and the line at the bottom are made from, and that docs/kiro-ide.md repeats
+// (tests/test_docs.py reads it here, one row a line). `do` and `arg` are media/decide.js's: a message to the extension
+// (act, tick, command), or something in the page itself. They are task-gpui's keys (gpui/src/keys.rs).
+export type Key =
+  | { key: string; do: 'act'; arg: Action } // asks first, also for a note: one letter is easily hit by mistake
+  | { key: string; do: 'command'; arg: 'goal' | 'log' | 'browser' | 'reload' }
+  | { key: string; do: 'fold'; arg: 'details' | 'route' | 'comments' }
+  | { key: string; do: 'scroll'; arg: 'down' | 'up' | 'page' | 'top' | 'end' }
+  | { key: string; do: 'item'; arg: 'next' | 'previous' }
+  | { key: string; do: 'tick' | 'box' | 'keys' }
+// `short`: its word in the bottom line; without one only `?` lists it.
+export type KeyRow = { keys: Key[]; does: string; short?: string }
+export const KEYS: KeyRow[] = [
+  { keys: [{ key: 'a', do: 'act', arg: 'approve' }, { key: 'a', do: 'act', arg: 'start' }], does: '承認(Backlog は承認(Ready))。確かめてから動かす', short: '承認' },
+  { keys: [{ key: 's', do: 'act', arg: 'sendBack' }], does: 'コメント欄の文で差し戻し。確かめてから動かす', short: '差し戻し' },
+  { keys: [{ key: 'm', do: 'act', arg: 'note' }], does: 'コメント欄の文をメモに残す。確かめてから動かす(ボタンは確かめない)', short: 'メモ' },
+  { keys: [{ key: 'e', do: 'box' }], does: 'コメント欄に書く(Esc で出る。文は残る)', short: '書く' },
+  { keys: [{ key: 'n', do: 'item', arg: 'next' }, { key: 'N', do: 'item', arg: 'previous' }], does: '次、前のチェックの項目', short: '項目' },
+  { keys: [{ key: 'x', do: 'tick' }], does: 'その項目のチェックを付ける、外す', short: 'チェック' },
+  { keys: [{ key: 'd', do: 'fold', arg: 'details' }], does: 'Details を開く、畳む' },
+  { keys: [{ key: 'L', do: 'fold', arg: 'route' }], does: 'Learning route を開く、畳む' },
+  { keys: [{ key: 'c', do: 'fold', arg: 'comments' }], does: 'コメントを開く、畳む' },
+  { keys: [{ key: 'i', do: 'command', arg: 'goal' }], does: 'Goal のタブを開く' },
+  { keys: [{ key: 'l', do: 'command', arg: 'log' }], does: 'ログのタブを開く' },
+  { keys: [{ key: 'b', do: 'command', arg: 'browser' }], does: 'PR(なければ Issue)をブラウザで開く' },
+  { keys: [{ key: 'r', do: 'command', arg: 'reload' }], does: '読み直す' },
+  { keys: [{ key: 'j', do: 'scroll', arg: 'down' }, { key: 'k', do: 'scroll', arg: 'up' }], does: '下、上へスクロール', short: 'スクロール' },
+  { keys: [{ key: ' ', do: 'scroll', arg: 'page' }], does: '1 画面下へ' },
+  { keys: [{ key: 'g', do: 'scroll', arg: 'top' }, { key: 'G', do: 'scroll', arg: 'end' }], does: '先頭、最後へ' },
+  { keys: [{ key: '?', do: 'keys' }], does: 'キーの一覧を開く、閉じる(Esc でも閉じる)', short: 'キー' },
+]
+// The rows with only the keys that do something on this page; a row without any is left out.
+const rowsFor = (works: (k: Key) => boolean): KeyRow[] =>
+  KEYS.map(r => ({ ...r, keys: r.keys.filter(works) })).filter(r => r.keys.length > 0)
+const keyNames = (r: KeyRow): string[] => [...new Set(r.keys.map(k => k.key === ' ' ? 'Space' : k.key))]
+const kbd = (name: string): string => `<kbd>${esc(name)}</kbd>`
+// The list, closed. It comes first in the page: its id is then its own, whatever a comment's HTML has.
+const keyList = (rows: KeyRow[]): string => `<dialog id="keys" class="keys" aria-label="キーの一覧" data-keys="${esc(JSON.stringify(rows.flatMap(r => r.keys)))}">
+<table>${rows.map(r => `<tr><td>${keyNames(r).map(kbd).join(' ')}</td><td>${esc(r.does)}</td></tr>`).join('')}</table>
+</dialog>
+`
+const keyHint = (rows: KeyRow[]): string =>
+  `<p class="hint">${rows.filter(r => r.short).map(r => `${keyNames(r).map(kbd).join('/')} ${esc(r.short!)}`).join(' · ')}</p>`
+// What `b` opens: the card's PR, else its Issue; '' when neither is an https link.
+export const browserUrl = (shown: Shown, r: Report): string =>
+  [shown.task.pr || r.pr, shown.task.url].find(u => /^https:\/\//.test(u)) ?? ''
+
 // How many other cards wait for a decision, in task-gpui's words.
 export const leftText = (n: number): string => n > 0 ? `${n} more to decide` : 'no other card to decide'
 const leftLine = (left: string | undefined): string => left === undefined ? '' : `<p id="left" class="left">${esc(left)}</p>\n`
@@ -118,6 +168,12 @@ ${parts.report ? verdictLine(r) : ''}
     const ok = applies(act, t.status, t.pr || r.pr)
     return `<button class="act ${act}" data-act="${act}" data-off="${ok ? '' : '1'}"${ok && !p.busy ? '' : ' disabled'}${ok ? '' : ` title="${esc(WHY_NOT[act])}"`}>${esc(buttonLabel(act))}</button>`
   }).join('')
+  const details = md(r.details)
+  const route = md(r.learningRoute)
+  const rows = rowsFor(k => k.do === 'act' ? applies(k.arg, t.status, t.pr || r.pr)
+    : k.do === 'item' || k.do === 'tick' ? parts.report && r.review.length > 0
+    : k.do === 'fold' ? (k.arg === 'comments' ? comments : parts.report ? { details, route }[k.arg] : '') !== ''
+    : k.do === 'command' && k.arg === 'browser' ? browserUrl(shown, r) !== '' : true)
   const needText = ACTIONS.filter(act => takesText(act) && shows(act, t.status, t.pr || r.pr)).map(buttonLabel).join('と')
   return `<!DOCTYPE html>
 <html lang="ja">
@@ -128,16 +184,17 @@ ${parts.report ? verdictLine(r) : ''}
 <link rel="stylesheet" href="${esc(a.style)}">
 <title>#${esc(t.id)} 判断</title>
 </head>
-<body data-card="${esc(t.id)}">
-${head}
+<body data-card="${esc(t.id)}" data-reported="${esc(shown.reported)}">
+${keyList(rows)}${head}
 <main>
 ${goal}${body}
-${parts.report ? fold('details', 'Details', md(r.details)) + fold('route', 'Learning route', md(r.learningRoute)) + fold('review', 'Automated review', md(r.automatedReview)) : ''}${fold('comments', `コメント ${parts.comments.length} 件`, comments, !parts.report)}
+${parts.report ? fold('details', 'Details', details) + fold('route', 'Learning route', route) + fold('review', 'Automated review', md(r.automatedReview)) : ''}${fold('comments', `コメント ${parts.comments.length} 件`, comments, !parts.report)}
 </main>
 <footer>
 <textarea id="box" rows="4" data-sent="${p.sent ?? 0}"${p.busy ? ' readonly' : ''} placeholder="${esc(needText)}の文(Issue にあなたのコメントとして残ります)">${esc(p.draft)}</textarea>
 <div class="buttons">${buttons}</div>
 ${resultLine(p.result)}
+${keyHint(rows)}
 </footer>
 <script nonce="${a.nonce}" src="${esc(a.script)}"></script>
 </body>

@@ -16,7 +16,7 @@ import {
   ACTIONS, LABELS, applies, argsOf, asTicks, buttonLabel, commandLine, confirms, decidable, nextCard, opensDecision,
   parseReport, parseShow, prIn, prStays, question, startNote, takesText, tickedOf, withTick, yesOf,
 } from './report.ts'
-import { esc, leftText, markdownOf, notice, page } from './page.ts'
+import { browserUrl, esc, leftText, markdownOf, notice, page } from './page.ts'
 import { execTask } from './task.ts'
 
 export type Exec = (args: string[], timeoutMs: number, stdin?: string) => Promise<Ran>
@@ -243,13 +243,14 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     tellLeft()
   }
 
-  const act = async (o: Open, action: Action, text: string): Promise<void> => {
+  // `ask`: a key was pressed, not the button: then a note asks first too.
+  const act = async (o: Open, action: Action, text: string, ask: boolean): Promise<void> => {
     if (working.get(o.id) === 'row') { // the page does not show that one
       return status(o, { kind: 'notrun', text: `${buttonLabel(action)}: ボードの行からの操作が動いています。終わってからもう一度押してください` })
     }
-    await once(o.id, 'view', () => actNow(o, action, text))
+    await once(o.id, 'view', () => actNow(o, action, text, ask))
   }
-  const actNow = async (o: Open, action: Action, text: string): Promise<Follow> => {
+  const actNow = async (o: Open, action: Action, text: string, ask: boolean): Promise<Follow> => {
     if (o.busy || !o.shown || !o.report || !ACTIONS.includes(action)) return
     const t = o.shown.task
     const label = buttonLabel(action)
@@ -260,7 +261,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
       return status(o, { kind: 'notrun', text: `${label}: コメント欄が空です` })
     }
     const line = commandLine(action, t.id)
-    if (confirms(action)) {
+    if (ask || confirms(action)) {
       const yes = yesOf(action)
       const answer = await vscode.window.showWarningMessage(question(action, t.id, t.title),
         { modal: true, detail: takesText(action) ? `${line}\n\n${text}` : line }, yes)
@@ -283,7 +284,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     const here = inTab(o)
     if (!ok) {
       status(o, { kind: 'failed', text: `${line}\n${said(action, ran)}`.trim() })
-      if (!here) void vscode.window.showWarningMessage(`#${t.id} ${label}: 失敗。${why(ran)}`)
+      if (!here?.panel.visible) void vscode.window.showWarningMessage(`#${t.id} ${label}: 失敗。${why(ran)}`)
       return
     }
     ended(o.id, action)
@@ -332,13 +333,17 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
         .catch(() => {}) // not kept: the page keeps the tick until it is drawn again
     } else if (msg.type === 'act' && typeof msg.action === 'string' && typeof msg.text === 'string') {
       if (!o.busy) o.draft = msg.text
-      void act(o, msg.action as Action, msg.text)
+      void act(o, msg.action as Action, msg.text, msg.ask === true)
     } else if (msg.type === 'open' && typeof msg.url === 'string' && /^https:\/\//.test(msg.url)) {
       void vscode.env.openExternal(vscode.Uri.parse(msg.url))
     } else if (msg.type === 'command') {
       const command = { goal: 'taskHub.task.goal', changes: 'taskHub.task.changes', log: 'taskHub.task.log' }[String(msg.name)]
       if (command) void vscode.commands.executeCommand(command, o.id)
       else if (msg.name === 'reload' && !o.busy) void load(o, reads)
+      else if (msg.name === 'browser' && o.shown && o.report) {
+        const url = browserUrl(o.shown, o.report)
+        if (url) void vscode.env.openExternal(vscode.Uri.parse(url))
+      }
     }
   }
 

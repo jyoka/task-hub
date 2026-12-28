@@ -1,6 +1,7 @@
 """The setup docs tell what the setup turns on: a new config.ini has `[merge] queue = on` (kiro/install-board), so
 approving a PR lets task-hub merge it. Every place that says so also says what follows, and links to the merge queue in
 docs/operations.md. The links of these docs lead to a file and a heading that exist.
+The keys kiro-ide.md lists for the decision view are the extension's own table (KEYS in src/page.ts).
 """
 import re
 import sys
@@ -44,6 +45,20 @@ class SetupDocsTest(unittest.TestCase):
                     self.assertTrue(path.exists())
                     if anchor:
                         self.assertIn(anchor, anchors(path))
+
+    def test_the_decision_views_keys_are_the_extensions_table(self):
+        source = (DOCS.parent / "kiro" / "board-extension" / "src" / "page.ts").read_text(encoding="utf-8")
+        table = re.search(r"(?ms)^export const KEYS: KeyRow\[\] = \[\n(.*?)^\]$", source).group(1)
+        rows = []
+        for keys, does in re.findall(r"(?s)\{ keys: \[(.*?)\],\s*does: '([^']*)'", table):
+            each = ["Space" if k == " " else k for k in re.findall(r"\bkey: '([^']+)'", keys)]
+            rows.append((list(dict.fromkeys(each)), does))
+        self.assertEqual(len(rows), table.count("does:"))  # none is written in a way this does not read
+        self.assertGreater(len(rows), 10)
+        text = (DOCS / "kiro-ide.md").read_text(encoding="utf-8")
+        listed = re.search(r"(?m)^\| キー \| すること \|\n\|---\|---\|\n((?:\|.*\n)+)", text).group(1)
+        self.assertEqual([(re.findall(r"`([^`]+)`", keys), does) for keys, does in
+                          re.findall(r"(?m)^\| (.*?) \| (.*) \|$", listed)], rows)
 
 
 if __name__ == "__main__":

@@ -242,7 +242,7 @@ const ARGS: Record<Action, (id: string) => string[]> = {
 }
 // The arguments after `task`. The text, when there is one, goes on stdin (`-`).
 export const argsOf = (action: Action, id: string): string[] => ARGS[action](id)
-// A note only adds a comment; the others change the card, so they ask first.
+// A note only adds a comment; the others change the card, so they ask first. (The key `m` asks for a note too: decide.ts.)
 export const confirms = (action: Action): boolean => action !== 'note'
 // Whether it takes the comment box's text (then the text must not be empty).
 export const takesText = (action: Action): boolean => action === 'sendBack' || action === 'note'
@@ -253,10 +253,10 @@ export const commandLine = (action: Action, id: string): string =>
 export const question = (action: Action, id: string, title: string): string => {
   const t = `#${id} ${title}`
   return action === 'start' ? `${t} を始めますか?` : action === 'retry' ? `${t} をもう一度動かしますか?`
-    : action === 'finish' ? `${t} を完了にしますか?` : action === 'cancel' ? `${t} を取り消しますか?`
+    : action === 'note' ? `${t} にメモを残しますか?` : action === 'finish' ? `${t} を完了にしますか?` : action === 'cancel' ? `${t} を取り消しますか?`
     : `${t} を${LABELS[action]}しますか?`
 }
-export const yesOf = (action: Action): string => action === 'retry' ? 'もう一度動かす'
+export const yesOf = (action: Action): string => action === 'retry' ? 'もう一度動かす' : action === 'note' ? 'メモを残す'
   : action === 'finish' || action === 'start' || action === 'cancel' ? LABELS[action] : `${LABELS[action]}する`
 
 // Approve on In review or Blocked with a PR (a research card has nothing to merge; wait for merge is approved already);
