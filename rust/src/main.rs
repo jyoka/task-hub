@@ -14,6 +14,7 @@ use std::{env, fs, thread};
 mod art;
 mod decide;
 mod gate;
+mod markdown;
 mod report;
 mod tui;
 

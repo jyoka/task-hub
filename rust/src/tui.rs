@@ -5,6 +5,7 @@
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
 
 use super::gate::Gate;
+use super::markdown::{heading_line, markdown_lines, QUOTE};
 use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableMouseCapture, Event,
@@ -223,14 +224,16 @@ const NO_END: &str = "「『（【〔〈《［｛“‘([{";
 fn hang(text: &str) -> usize {
     let item = text.trim_start_matches(' ');
     let digits = item.len() - item.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let mark = ["• ☐ ", "• ☑ ", "• ", "■ ", "▸ ", "▾ "].iter().find(|m| item.starts_with(**m)).map(|m| cols(m))
+    let mark = ["• ☐ ", "• ☑ ", "• ", "◦ ☐ ", "◦ ☑ ", "◦ ", QUOTE, "■ ", "▸ ", "▾ "].iter()
+        .find(|m| item.starts_with(**m)).map(|m| cols(m))
         .or_else(|| (digits > 0 && item[digits..].starts_with(". ")).then_some(digits + 2));
     text.len() - item.len() + mark.unwrap_or(0)
 }
 
 /// A line cut into rows of at most `width` columns, for reading. Wide (Japanese) characters can end a row anywhere,
 /// words of letters and digits only at a space, unless one is wider than a row. No row starts with "、", "。" or a
-/// closing bracket. The rows after the first start under the text: past the line's indent and list mark.
+/// closing bracket. The rows after the first start under the text: past the line's indent and list mark. A quote's
+/// bar is on every row.
 fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width {
         return vec![line.clone()];
@@ -294,7 +297,8 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
             }
         }
         if i > 0 && indent > 0 {
-            spans.insert(0, Span::raw(" ".repeat(indent)));
+            let bar = line.spans.first().filter(|s| s.content == QUOTE).cloned();
+            spans.insert(0, bar.unwrap_or_else(|| Span::raw(" ".repeat(indent))));
         }
         let mut row = Line::from(spans).style(line.style);
         row.alignment = line.alignment;
@@ -688,7 +692,7 @@ fn summary(markdown: &str, kind: &str) -> String {
 }
 
 /// Columns on screen of a text: a wide character (Japanese) takes two.
-fn cols(s: &str) -> usize {
+pub(super) fn cols(s: &str) -> usize {
     Span::raw(s).width()
 }
 
@@ -711,7 +715,7 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Spans cut to `max` columns ("…" where they were cut), then padded with spaces to `max` when `pad`.
-fn clip_spans(spans: Vec<Span<'static>>, max: usize, pad: bool) -> Vec<Span<'static>> {
+pub(super) fn clip_spans(spans: Vec<Span<'static>>, max: usize, pad: bool) -> Vec<Span<'static>> {
     let mut out = vec![];
     let mut used = 0;
     let total: usize = spans.iter().map(Span::width).sum();
@@ -731,133 +735,6 @@ fn clip_spans(spans: Vec<Span<'static>>, max: usize, pad: bool) -> Vec<Span<'sta
         out.push(Span::raw(" ".repeat(max - used)));
     }
     out
-}
-
-/// `code`, paths and commands in a line of Markdown: quieter than the text around them (dimmed, never bold or
-/// colored), so that they do not compete with headings. In bold text (a heading), the bold text's own style.
-fn code_style(style: Style) -> Style {
-    if style.add_modifier.contains(Modifier::BOLD) { style } else { style.add_modifier(Modifier::DIM) }
-}
-
-/// `**bold**` and `code` in a line of Markdown, over the line's own style.
-fn inline_spans(text: &str, style: Style) -> Vec<Span<'static>> {
-    let (mut spans, mut plain, mut rest) = (vec![], String::new(), text);
-    let flush = |plain: &mut String, spans: &mut Vec<Span<'static>>| {
-        if !plain.is_empty() {
-            spans.push(Span::styled(std::mem::take(plain), style));
-        }
-    };
-    while let Some(ch) = rest.chars().next() {
-        if let Some((code, after)) = rest.strip_prefix('`').and_then(|r| r.split_once('`')) {
-            flush(&mut plain, &mut spans);
-            spans.push(Span::styled(code.to_string(), code_style(style)));
-            rest = after;
-        } else if let Some((bold, after)) = rest.strip_prefix("**").and_then(|r| r.split_once("**")).filter(|(b, _)| !b.is_empty()) {
-            flush(&mut plain, &mut spans);
-            spans.extend(inline_spans(bold, style.add_modifier(Modifier::BOLD)));
-            rest = after;
-        } else {
-            plain.push(ch);
-            rest = &rest[ch.len_utf8()..];
-        }
-    }
-    flush(&mut plain, &mut spans);
-    spans
-}
-
-/// The cells of a Markdown table's row: `| a | b |` -> ["a", "b"].
-fn cells(row: &str) -> Vec<&str> {
-    let row = row.trim();
-    let row = row.strip_prefix('|').unwrap_or(row);
-    let row = row.strip_suffix('|').unwrap_or(row);
-    row.split('|').map(str::trim).collect()
-}
-
-/// A Markdown table with its columns lined up. When it is wider than `width`, the widest columns are cut ("…").
-fn table_lines(rows: &[&str], width: usize, lines: &mut Vec<Line<'static>>) {
-    let rule = |c: &&str| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '));
-    let rows: Vec<Vec<&str>> = rows.iter().map(|r| cells(r)).collect();
-    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0; n];
-    for row in rows.iter().filter(|r| !r.iter().all(rule)) {
-        for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(cols(&c.replace("**", "").replace('`', "")));
-        }
-    }
-    let room = width.saturating_sub(3 * n.saturating_sub(1));
-    while widths.iter().sum::<usize>() > room {
-        let widest = (0..n).max_by_key(|&i| widths[i]).unwrap_or(0);
-        if widths[widest] <= 3 {
-            break; // too many columns to fit: the rows wrap
-        }
-        widths[widest] -= 1;
-    }
-    let header = rows.iter().any(|r| r.iter().all(rule));
-    let mut above = true; // the rows above the |---| line are the header
-    for row in &rows {
-        if row.iter().all(rule) {
-            above = false;
-            lines.push(Line::from(widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─")).dim());
-            continue;
-        }
-        let style = if header && above { Style::new().bold() } else { Style::new() };
-        let mut spans = vec![];
-        for (i, w) in widths.iter().enumerate() {
-            if i > 0 {
-                spans.push(" │ ".dim());
-            }
-            spans.extend(clip_spans(inline_spans(row.get(i).copied().unwrap_or(""), style), *w, i + 1 < n));
-        }
-        lines.push(Line::from(spans));
-    }
-}
-
-/// A heading as the reader draws it: a colored mark ("■", or "▸" and "▾" for a section that opens and closes), then
-/// its title in bold, underlined at level 1. Its `code` stays in its bold.
-fn heading_line(level: usize, title: &str, mark: &str) -> Line<'static> {
-    let style = if level == 1 { Style::new().bold().underlined() } else { Style::new().bold() };
-    let mark_style = if level <= 2 { Style::new().bold().cyan() } else { Style::new().cyan() };
-    let mut spans = vec![Span::styled(format!("{mark} "), mark_style)];
-    spans.extend(inline_spans(title, style));
-    Line::from(spans)
-}
-
-/// Markdown drawn for reading: headings in bold with a mark, lists with even indents, `**bold**` and `code`, code
-/// blocks in a frame, and tables with their columns lined up within `width`.
-fn markdown_lines(markdown: &str, width: usize, lines: &mut Vec<Line<'static>>) {
-    let source: Vec<String> = markdown.lines().map(|l| l.replace('\t', "    ")).collect();
-    let mut code = false;
-    let mut i = 0;
-    while i < source.len() {
-        let l = &source[i];
-        let trimmed = l.trim_start();
-        let indent = l.len() - trimmed.len();
-        i += 1;
-        if let Some(lang) = trimmed.strip_prefix("```") {
-            code = !code;
-            lines.push(if code { Line::from(format!("┌─ {}", lang.trim())).dim() } else { Line::from("└─").dim() });
-        } else if code {
-            lines.push(Line::from(vec!["│ ".dim(), Span::raw(l.clone())]));
-        } else if trimmed.starts_with('|') {
-            let start = i - 1;
-            while i < source.len() && source[i].trim_start().starts_with('|') {
-                i += 1;
-            }
-            let rows: Vec<&str> = source[start..i].iter().map(String::as_str).collect();
-            table_lines(&rows, width, lines);
-        } else if let Some((level, title)) = heading_of(trimmed) {
-            if lines.last().is_some_and(|l| l.width() > 0) {
-                lines.push(Line::default()); // a blank row above, so that the heading stands apart from the text
-            }
-            lines.push(heading_line(level, title, "■"));
-        } else if let Some((mark, item)) = list_item(trimmed) {
-            let mut spans = vec![Span::raw(format!("{}{mark} ", "  ".repeat(indent / 2 + 1)))];
-            spans.extend(inline_spans(item, Style::new()));
-            lines.push(Line::from(spans));
-        } else {
-            lines.push(Line::from(inline_spans(l, Style::new())));
-        }
-    }
 }
 
 /// A Markdown heading's level (1 to 6) and title: "## Report" -> (2, "Report").
@@ -894,22 +771,6 @@ fn untitled<'a>(markdown: &'a str, kind: &str) -> &'a str {
         Some((_, title)) if title.eq_ignore_ascii_case(kind) => blank_lines(after),
         _ => markdown,
     }
-}
-
-/// A list item's mark as shown, and its text: "- [x] done" -> ("• ☑", "done"), "2. two" -> ("2.", "two").
-fn list_item(l: &str) -> Option<(String, &str)> {
-    if let Some(item) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).or_else(|| l.strip_prefix("+ ")) {
-        for (box_, shown) in [("[ ] ", "• ☐"), ("[x] ", "• ☑"), ("[X] ", "• ☑")] {
-            if let Some(rest) = item.strip_prefix(box_) {
-                return Some((shown.into(), rest));
-            }
-        }
-        return Some(("•".into(), item));
-    }
-    let digits = l.len() - l.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let rest = &l[digits..];
-    let item = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))?;
-    (digits > 0 && digits < 10).then(|| (format!("{}.", &l[..digits]), item))
 }
 
 /// The full-screen reader: one task's Issue, diff or log. It stays on the task it opened on, by id: the arrows scroll
@@ -1833,6 +1694,20 @@ mod tests {
     }
 
     #[test]
+    fn every_row_of_a_long_quote_has_its_bar() {
+        let quote = "引用の続きの行にも、どこまでが引用か分かるように左の線が付く。".repeat(2);
+        let rows = markdown_rows(&format!("> {quote}\n\nafter"), 30);
+        assert!(rows.len() > 4, "{rows:?}");
+        assert!(rows[..rows.len() - 2].iter().all(|r| r.starts_with("▎ ") && cols(r) <= 30), "{rows:?}");
+        assert_eq!(rows[..rows.len() - 2].iter().map(|r| &r["▎ ".len()..]).collect::<String>(), quote);
+        // the third level's mark, with the text of its next rows under its own
+        let rows = markdown_rows(&format!("- a\n  - b\n    - {quote}\n    - [ ] {quote}"), 30);
+        assert!(rows[2].starts_with("      ◦ 引") && rows[3].starts_with("        ") && !rows[3].starts_with("         "), "{rows:?}");
+        let open = rows.iter().position(|r| r.starts_with("      ◦ ☐ 引")).unwrap_or_else(|| panic!("{rows:?}"));
+        assert!(rows[open + 1].starts_with("          ") && !rows[open + 1].starts_with("           "), "{rows:?}");
+    }
+
+    #[test]
     fn headings_stand_apart_with_a_blank_row_above() {
         let mut lines = vec![];
         markdown_lines("text\n## Big\n**作ったもの**\n- item\n**not** a heading", 80, &mut lines);
@@ -1853,10 +1728,9 @@ mod tests {
         let span = |line: usize, text: &str| lines[line].spans.iter().find(|s| s.content == text).unwrap().style;
         let (title, code) = (span(0, "Checked "), span(1, "rust/src/tui.rs"));
         assert!(title.add_modifier.contains(Modifier::BOLD) && !title.add_modifier.contains(Modifier::DIM));
-        assert!(code.add_modifier.contains(Modifier::DIM) && !code.add_modifier.contains(Modifier::BOLD), "{code:?}");
-        assert_eq!(code.fg, None); // no color of its own: not the orange of before
+        assert_eq!(code, Style::new().magenta()); // a color, never the headings' bold
         assert_eq!(span(0, "cargo test"), title); // in a heading, the heading's own look
-        assert_eq!(span(1, "bold").add_modifier, Modifier::BOLD);
+        assert_eq!(span(1, "bold"), Style::new().bold().magenta());
         assert_eq!(span(3, "make").fg, None);
         assert_eq!(span(1, "ran ").add_modifier, Modifier::empty());
     }
