@@ -327,6 +327,15 @@ class TuiCase(unittest.TestCase):
         text = re.sub(r"[│─┌┐└┘]", " ", self.screen.text(rows=POPUP[:2], cols=POPUP[2:]))
         return re.sub(r"\s+", " ", text).strip()
 
+    def click(self, text):
+        """Clicks where text starts on the screen (each cell of the grid is a column; "" is a wide one's second)."""
+        for row, cells in enumerate(self.screen.grid):
+            at = "".join(cells).find(text)
+            if at >= 0:
+                starts = [len("".join(cells[:col])) for col in range(len(cells))]
+                return self.press(click(row, starts.index(at)))
+        self.fail(f"{text!r} is not on the screen:\n{self.screen.text()}")
+
     def settle(self, seconds=1.0):
         end = time.time() + seconds
         while time.time() < end:
@@ -589,6 +598,11 @@ WORDS = " ".join(f"w{n:04}" for n in range(1, 601))  # one logical line, 3600 ch
 WHEEL_UP, WHEEL_DOWN = "\x1b[<64;20;10M", "\x1b[<65;20;10M"  # SGR mouse reports, as a terminal sends them
 UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
 PGUP, PGDN, HOME, END = "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"
+
+
+def click(row, col):
+    """A left click on this cell (from 0): the button's press and release, as SGR reports count from 1."""
+    return f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m"
 
 
 def with_body(it, body):
@@ -1513,6 +1527,75 @@ class ActionsTest(DecisionViewCase):
         self.wait_screen("task start 8: done")
         self.wait_screen("#9 Echo", self.header)
         self.assertEqual(self.ran(), ["start 8"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_click_ticks_opens_and_closes_and_never_runs_an_action(self):
+        for name in ("open", "xdg-open"):  # the browser
+            fake = self.bin / name
+            fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.tmp}/opened"\n')
+            fake.chmod(0o755)
+        self.start()
+        self.assertNotIn("\x1b[?1000h", self.out)  # the board leaves the mouse to the terminal
+        self.press(click(3, 5))  # and a report that comes all the same does nothing
+        self.settle(0.5)
+        self.assertIn(" Board ", self.screen.text())
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+        self.wait_screen("☐ second item")
+        self.assertIn("\x1b[?1000h", self.out)
+        # an item: ticked and kept, then not
+        self.click("☐ second item")
+        self.wait_screen("▌ ☑ second item")
+        self.assertIn("☐ first item", self.body())
+        self.assertEqual(json.loads(self.checks.read_text())["cards"]["5"]["checked"], ["second item"])
+        self.click("☑ second item")
+        self.wait_screen("▌ ☐ second item")
+        # a folded section, and the PR's size for its files
+        self.click("▸ Details")
+        self.wait_screen("DETAILS-TEXT")
+        self.click("▾ Details")
+        self.wait_screen("▌ ▸ Details")
+        self.assertNotIn("DETAILS-TEXT", self.body())
+        self.click("3 files, +120")
+        self.wait_screen("src/a.py")
+        self.click("3 files, +120")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.assertNotIn("src/a.py", self.body())
+        self.click(self.PR)
+        self.wait_screen(f"opened {self.PR}", self.status)
+        end = time.time() + 10
+        while not (self.tmp / "opened").exists() and time.time() < end:
+            self.read(0.1)
+        self.assertEqual((self.tmp / "opened").read_text().split(), [self.PR])
+        # the actions and the comment box: no question, nothing runs, no text
+        for label in ("a Approve", "s Send back", "m Note", "a runs task merge 5", "Comment on #5"):
+            self.click(label)
+            self.settle(0.4)
+            self.assertNotIn("y yes · n or Esc no", self.screen.text(), label)
+            self.assertNotIn("Esc leaves the box", self.status(), label)
+        # nor is a click the answer to the question
+        self.ask("task merge 5")
+        self.click("y yes")
+        self.settle(0.5)
+        self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.press("n")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertEqual(self.ran(), [])
+        # on the Issue, the comments and their sections
+        self.press("i")
+        self.wait_screen("▸ Please review")
+        self.click("▸ Please review")
+        self.wait_screen("• first item")
+        self.click("▸ Comment · alice")
+        self.wait_screen("▾ Comment · alice")
+        self.click("▾ Comment · alice")
+        self.wait_screen("▸ Comment · alice")
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen(" Decide ", self.header)
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertIn("\x1b[?1000l", self.out[self.mark:])
         self.assertEqual(self.quit(), 0)
 
     def test_a_paste_never_approves_and_never_opens_lazygit(self):

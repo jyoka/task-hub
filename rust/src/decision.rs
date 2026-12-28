@@ -8,11 +8,12 @@
 
 use super::markdown::markdown_lines;
 use super::report::{self, FileChange, Kind, PrDiff, Report, Verdict};
-use super::tui::{clip, clip_spans, color, cols, comments_note, local_at, wrap_line, Comments};
+use super::tui::{clip, clip_spans, color, cols, comments_note, local_at, wrap_line, Comments, Spot};
 use super::{epoch, fetch_pr_diff, Task};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -79,6 +80,7 @@ pub struct Decide {
     unsaved: bool, // a tick could not be saved: said once
     opened: HashSet<Rc<str>>,
     stops: Vec<Stop>,
+    pub spots: Vec<(usize, Range<usize>, Spot)>, // what a click acts on: its row, its columns
     at: Option<usize>, // the stop under the cursor
     picked: bool,      // the person put it there: it stays while on screen
     from: Vec<Origin>, // each row's; empty while another view's lines are shown
@@ -89,7 +91,7 @@ impl Default for Decide {
     fn default() -> Self {
         Decide { issues: String::new(), run_pr: String::new(), left: 0, pr: String::new(), size: Size::default(),
                  checks: report::checks_path(), report: String::new(), checked: BTreeSet::new(), unsaved: false,
-                 opened: HashSet::new(), stops: vec![], at: None, picked: false, from: vec![], place: None }
+                 opened: HashSet::new(), stops: vec![], spots: vec![], at: None, picked: false, from: vec![], place: None }
     }
 }
 
@@ -168,7 +170,7 @@ impl Decide {
         // the cursor stays on what it was on, by its key
         let key = self.at.and_then(|i| self.stops.get(i)).map(|s| s.key.clone());
         self.at = key.and_then(|key| p.stops.iter().position(|s| s.key == key));
-        (self.stops, self.from) = (p.stops, p.from);
+        (self.stops, self.spots, self.from) = (p.stops, p.spots, p.from);
         p.rows
     }
 
@@ -194,7 +196,18 @@ impl Decide {
         parts.push(vec![if self.pr.is_empty() { "no PR".dim() } else { self.pr.clone().cyan().underlined() }]);
         p.section("head");
         p.flow(parts);
+        // the PR's URL, the only underlined text here, on every row it takes
+        for (row, line) in p.rows.iter().enumerate() {
+            let mut x = 0;
+            for s in &line.spans {
+                if s.style.add_modifier.contains(Modifier::UNDERLINED) {
+                    p.spots.push((row, x..x + s.width(), Spot::Pr));
+                }
+                x += s.width();
+            }
+        }
         p.section("size");
+        let start = p.rows.len();
         if let Some(size) = &self.size.read {
             // "3 files, +120 −40", the counts in their colors
             let all = size.summary();
@@ -202,6 +215,10 @@ impl Decide {
             let (added, deleted) = counts.split_once(' ').unwrap_or((counts, ""));
             p.put(&Line::from(vec![format!("{files}, ").into(), added.to_string().green(), " ".into(),
                                    deleted.to_string().red()]), &[], &[]);
+            if !size.files.is_empty() {
+                // a click on the size opens and closes the changed files, right under it
+                p.spots.extend((start..p.rows.len()).map(|row| (row, 0..p.width, Spot::Stop("files".into()))));
+            }
         }
         if !self.size.error.is_empty() {
             p.put(&Line::from(format!("could not read the PR's changes: {}", self.size.error)).yellow(), &[], &[]);
@@ -284,6 +301,15 @@ impl Decide {
     /// The cursor is on a folded section's title, which Enter and `o` open and close.
     pub fn on_fold(&self) -> bool {
         self.at.and_then(|i| self.stops.get(i)).is_some_and(|s| s.what == What::Fold)
+    }
+
+    /// Puts the cursor on the stop with this key, as a click does. False when there is none.
+    pub fn point(&mut self, key: &str) -> bool {
+        let at = self.stops.iter().position(|s| &*s.key == key);
+        if at.is_some() {
+            (self.at, self.picked) = (at, true);
+        }
+        at.is_some()
     }
 
     /// Opens or closes the section under the cursor; the caller makes the lines again.
@@ -403,6 +429,7 @@ struct Page {
     rows: Vec<Line<'static>>,
     from: Vec<Origin>,
     stops: Vec<Stop>,
+    spots: Vec<(usize, Range<usize>, Spot)>,
     key: Rc<str>, // the section being made
     line: usize,  // the lines of text put in it
 }
@@ -539,7 +566,9 @@ impl Page {
         open
     }
 
+    /// A click acts on its first row: an item's box, a section's title.
     fn stop(&mut self, line: usize, rows: usize, what: What) {
+        self.spots.push((line, 0..self.width, Spot::Stop(self.key.clone())));
         self.stops.push(Stop { key: self.key.clone(), line, rows, what });
     }
 
@@ -566,22 +595,21 @@ fn plain(line: Line<'static>) -> Vec<Span<'static>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::{Buffer, Cell};
-    use ratatui::style::Modifier;
     use ratatui::widgets::Paragraph;
     use ratatui::Terminal;
     use serde_json::json;
     use std::{env, fs, process};
 
-    const REPORT: &str = "<!-- task-hub report -->\n\n## Blocked\n\nNeed the Stripe test key.\n\n## Report\n\n### Summary\n\n\
+    pub const REPORT: &str = "<!-- task-hub report -->\n\n## Blocked\n\nNeed the Stripe test key.\n\n## Report\n\n### Summary\n\n\
         - Decide: which key?\n\n### How to check it yourself\n\n1. Open the page: it says OK\n\n### Details\n\nDETAILS-TEXT\n\n\
         ## Please review\n\n- first `item`\n  - its sub-item\n- second item\n- Learning route:\n  - Question: ROUTE-TEXT\n\n\
         ## Automated review\n\n<!-- task-hub review: {\"verdict\": \"needs changes\", \"blocking\": 2, \"minor\": 1} -->\n\
         Verdict: needs changes\n\nPR: https://github.com/you/app/pull/41\n";
-    const PR: &str = "https://github.com/you/app/pull/41";
+    pub const PR: &str = "https://github.com/you/app/pull/41";
 
     fn task(status: &str) -> Task {
         let s = String::new;
@@ -598,7 +626,7 @@ mod tests {
     }
 
     /// A view whose PR's size is read already (no gh), with its ticks in a file of this test only.
-    fn decide(test: &str) -> Decide {
+    pub fn decide(test: &str) -> Decide {
         let checks = env::temp_dir().join(format!("task-rs-decide-{test}-{}/checks.json", process::id()));
         let _ = fs::remove_dir_all(checks.parent().unwrap());
         let file = |path: &str, additions, deletions| FileChange { path: path.into(), additions, deletions };
@@ -731,6 +759,23 @@ mod tests {
         assert!(draw(&mut d, &t, &c, 80).1.iter().any(|r| r.contains("☑ second item")));
         assert_eq!(d.tick("5"), Some(Ok(())));
         let _ = fs::remove_file(&folder);
+    }
+
+    #[test]
+    fn a_long_prs_url_is_clicked_on_every_row_it_takes_and_only_there() {
+        let mut d = decide("spots");
+        let c = comments(&[REPORT]);
+        for width in [100, 24] {
+            let (_, rows) = draw(&mut d, &task("In review"), &c, width);
+            let shown: Vec<String> = d.spots.iter().filter(|(_, _, s)| *s == Spot::Pr)
+                .map(|(row, columns, _)| rows[*row][columns.clone()].to_string()).collect();
+            assert_eq!(shown.concat(), PR, "{width}: {shown:?}");
+            assert_eq!(shown.len() > 1, width == 24);
+        }
+        // without a list of files there is nothing for the size to open
+        d.size.read.as_mut().unwrap().files.clear();
+        draw(&mut d, &task("In review"), &c, 100);
+        assert!(!d.spots.iter().any(|(_, _, s)| *s == Spot::Stop("files".into())));
     }
 
     #[test]
