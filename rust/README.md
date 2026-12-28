@@ -271,6 +271,46 @@ When GitHub cannot be reached (offline, `gh` not logged in, an error), the reade
 when it was read: `could not read the comments: <reason>; the copy read at 13:05`. With no copy, it shows the Goal
 and `could not read the comments: <reason>`.
 
+## Open it beside your work
+
+task-rs is an ordinary terminal program: it needs no plugin or setting for any of these. In a pane narrower than 110
+columns the details go under the board. The decision view is not in the `task-rs-v0.3.0` binary:
+[build from source](#build-from-source) for it until a newer `task-rs-v*` is out.
+
+- **Ghostty, herdr**: split the window or the pane, and type `task-rs tui` in the new one.
+- **Rex**: from the pane you work in, one command opens it on the right, in 40% of the width:
+
+  ```sh
+  rex split --ratio 40 -- task-rs tui
+  alias tb='rex split --ratio 40 -- task-rs tui'   # in ~/.zshrc, to type only tb
+  ```
+
+  It runs the `task-rs` on your login shell's `PATH` (`--env PATH=...` did not change which one). `q` quits it and
+  closes the pane. This is not the [Rex block](../rex/README.md), a separate plugin.
+- **iPad**: connect to the Mac that runs task-hub with SSH or mosh (Blink, for example) and type `task-rs tui`. The
+  browser that `b` opens is the Mac's: tap the PR's URL instead, if your terminal opens links.
+
+### What was tried in each terminal
+
+"not tried" means nobody has checked it. A guess is marked as one. The tests drive task-rs in a terminal of their
+own, not in these.
+
+| Terminal | Several lines in the comment box | Japanese input method (IME) | Paste | Look | Clicks |
+|---|---|---|---|---|---|
+| Ghostty | not tried | not tried | not tried | not tried | not tried |
+| herdr in Ghostty | not tried | not tried | not tried (nor whether herdr marks pastes) | not tried | not tried |
+| Rex, a terminal pane (Rex Server 1.1.0-preview.4, macOS, 2026-12-28) | works (*) | not tried | works (*): in the box the lines stay lines, outside it the paste is ignored | frames, `☑`, colors, italic and strikethrough reach Rex (*); how the app draws them: not tried | works (*) |
+| Blink on an iPad, with mosh | not tried | not tried | not tried (nor whether mosh marks pastes) | not tried | not tried (nor whether Blink sends them) |
+
+(*) Tried with the `rex` command, which sent the keys, the paste and the click to the pane and read its screen back,
+with a made-up board and a fake `task`. Typing, pasting and clicking in the Rex app itself: not tried.
+
+- Where an input method does not work in the comment box, write the comment on the Issue in the browser, or with
+  `task send-back <id> "<text>"` or `task comment <id> "<text>"` in a shell.
+- On an iPad, Esc is on the row above Blink's on-screen keyboard, or Ctrl-[ (a guess, not tried).
+- Where clicks or pastes do not work, the [keys](#the-decision-view) do everything, and
+  [paste only in the comment box](#approve-send-back-note).
+
 ## Lazygit in a task's worktree (g)
 
 `g` lends this terminal to [Lazygit](https://github.com/jesseduffield/lazygit) in the worktree that task-hub recorded
