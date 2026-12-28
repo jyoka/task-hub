@@ -19,6 +19,7 @@ mod decision;
 mod gate;
 mod markdown;
 mod report;
+mod text_box;
 mod tui;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION"); // task-rs's own version, not task-hub's

@@ -10,7 +10,7 @@ of task-hub and is not installed by `task update`.
 | `task-rs fetch` | Copies the open cards from GitHub to the local board, once. Reads only |
 | `task-rs list --fetch` | `fetch`, then `list`. If the fetch fails, it shows the local board |
 | `task-rs events [--only "In review,Blocked"]` | The last 20 events, like `task events` |
-| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, `a` there approves it, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
+| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, `a`, `s` and `m` there approve it, send it back or leave a note, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
 
 `task-rs list` leaves out three things `task list` can show: when `task watch` last checked the board, usage limits
 (the `limit:` line and the cards they hold back), and the notice of a newer task-hub.
@@ -19,12 +19,13 @@ The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/tas
 
 - `task-rs list` shows it at any age, and prints its age on stderr.
 - GitHub is read only when you ask: `task-rs fetch` or `list --fetch`, and in the TUI `f`, opening a card (for its
-  Issue's comments and its PR's size), or the end of an approval. All of them only read. (`sync`, the 0.1 name, still works.)
+  Issue's comments and its PR's size), or the end of an approval, a send-back or a note. All of
+  them only read. (`sync`, the 0.1 name, still works.)
 - Nothing syncs to GitHub, and nothing needs to: the local board is only a copy. Change the board on GitHub or with
   `task new`, `task start` and `task done`.
 - `task list` (when its copy is old) and `task` also refresh it, and a running `task watch` refreshes it every minute.
 - `task-rs` itself never moves cards or changes anything on GitHub. Approving a card in the TUI runs `task merge` or
-  `task start`, and that does.
+  `task start`, sending it back `task send-back`, and a note `task comment`, and those do.
 
 ## The TUI
 
@@ -36,9 +37,9 @@ The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/tas
   comments), its diff, or its agent's log, over the whole terminal.
   Only a one-line header (the view, the task, where you are) and the keys at the bottom stay.
 
-Both redraw when the local files change. The board is read only. The decision view can approve its card, through the
-`task` command and after you confirm (see [Approve](#approve)). `g` hands the terminal to Lazygit, which is not
-read only (see below).
+Both redraw when the local files change. The board is read only. The decision view can approve its card, send it back
+or leave a note on it, through the `task` command and after you confirm (see [Approve, send back,
+note](#approve-send-back-note)). `g` hands the terminal to Lazygit, which is not read only (see below).
 
 ### Keys on the board
 
@@ -105,10 +106,11 @@ The reader stays on the task you opened it on. No key in it selects another card
 | n, p | On the Issue: the next, the previous heading: a comment's, or a section's in an open comment. A comment's rule or a section's heading goes to the top, and the heading gets the cursor |
 | Enter, o | On the Issue, with the cursor on a comment's or a section's heading: open or close that comment or section. With no heading on screen, Enter does nothing and `o` is `task open` as on the board |
 | a | On the Issue: open all the sections of the open comments, or close them all when all are open. The heading under the cursor stays where it is on screen |
+| e, m | On the Issue: write a comment, leave it as a note ([below](#approve-send-back-note)) |
 | g | Lazygit in this task's worktree, as on the board. Quitting it brings back the same view at the same place |
 | b, o, f | As on the board, for this task (`o` on a heading opens or closes it instead). On the Issue, `f` also reads its comments again, and on the decision view also the PR's size |
 | Esc | Back to the decision view when you came from it, else to the board, on the same card |
-| q | Quit task-rs, as on the board |
+| q | Quit task-rs, as on the board. With a comment not sent yet, press it twice |
 
 The Issue and the log wrap long lines, and every row of a long line can be scrolled to. The header shows the rows on
 screen and how many there are. The Issue is at most 100 columns wide, so that its lines stay easy to read in a wide
@@ -133,8 +135,8 @@ Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the 
 ### The decision view
 
 Enter on an In review, Blocked, wait for merge or Backlog card opens what you need to decide on it, in the order and
-the look of task-gpui's decision view. `a` approves it (see [Approve](#approve)). Send back or comment with
-`task send-back` and `task comment`.
+the look of task-gpui's decision view. `a` approves it, `s` sends it back and `m` leaves a note (see
+[Approve, send back, note](#approve-send-back-note)).
 
 From the top:
 
@@ -146,11 +148,15 @@ From the top:
 - Please review as a checklist
 - Details with the automated review, the Learning route, and the comments, oldest first (all folded)
 
-The row under the text says what `a` does on this card. It is dimmed, with the reason, when the card cannot be approved.
+Under the text are the comment box and the actions. An action that does not apply to this card is dimmed, and the row
+says what `a` runs, or why the card cannot be approved.
 
 | Key | What it does |
 |---|---|
-| a | Approve the card. It asks first, and only `y` approves |
+| a | Approve the card. Like `s` and `m`, it asks first, and only `y` runs it |
+| e | Write in the comment box |
+| s | Send the card back with the text in the box |
+| m | Leave the text in the box as a note. With an empty box, it goes to the box |
 | n, p | The next, the previous checklist item or folded section. A cyan `▌` marks the one the keys act on |
 | x | Tick or untick the checklist item |
 | Enter, o | Open or close the folded section. On a checklist item, Enter does nothing and `o` is `task open` |
@@ -166,28 +172,42 @@ Opening the view reads GitHub twice at most, in the background: the Issue's comm
 read too. The PR's size is not kept: without GitHub, the view says so in one line and shows the rest from the copy of
 the comments.
 
-### Approve
+### Approve, send back, note
 
-`a` on the decision view runs one `task` command, as you would type it:
+Each key runs one `task` command, as you would type it:
 
-| Card | Command | What it does |
-|---|---|---|
-| In review or Blocked, with a PR | `task merge <id>` | The PR joins the merge queue ([docs/operations.md](../docs/operations.md)). With the queue off, `task` says how to turn it on |
-| Backlog | `task start <id>` | The card moves to Ready, and starts on this machine when a slot is free |
+| Key | Card | Command | What it does |
+|---|---|---|---|
+| a | In review or Blocked, with a PR | `task merge <id>` | The PR joins the merge queue ([docs/operations.md](../docs/operations.md)). With the queue off, `task` says how to turn it on |
+| a | Backlog | `task start <id>` | The card moves to Ready, and starts on this machine when a slot is free |
+| s | In review, Blocked or wait for merge | `task send-back <id> -` | The text goes on the Issue as your comment, and the agent runs again with it on the same PR |
+| m | Any card, also from its Issue | `task comment <id> -` | The text goes on the Issue as your comment. Nothing else changes |
 
-A yellow frame shows the card's number and title and the command. Press `y` to run it, `n` or Esc to leave it. No other
-key is an answer, Enter included. In a terminal too small for the whole title, `y` does nothing: make it larger.
+`e` puts you in the comment box. There, every key is text:
 
-- **While it runs**, you can go on reading. A second approval and `q` wait until it ends. After 5 minutes task-rs stops
+- Enter starts a new line, and a paste goes in with its lines. The arrows, Home and End move; the box grows with the
+  text, up to a third of the screen.
+- Esc leaves the box, and the text stays. Then `s` or `m` sends it, to `task`'s standard input.
+- Each card has its own text, in memory only: quitting loses it, so `q` asks for a second `q` while there is one.
+- The terminal's cursor is where the next character goes, for a Japanese input method to show its text there. Outside the
+  box, turn the input method off: the keys may not reach task-rs otherwise.
+
+A yellow frame shows the card's number and title, the command, and the first lines of the text. Press `y` to run it,
+`n` or Esc to leave it. No other key is an answer, Enter included. In a terminal too small for the whole title, `y`
+does nothing: make it larger.
+
+- **While it runs**, you can go on reading. A second action and `q` wait until it ends. After 5 minutes task-rs stops
   it and says so: check the card, since it may have taken effect. If the terminal closes, the command goes on to its end.
-- **When it worked**, a green line says so, the board is fetched again, and the next card that needs a decision opens
-  (In review, Blocked, wait for merge; below this one, then from the top). With none left, the board comes back.
-- **When it failed**, `task`'s own `error:` and `help:` lines are shown in red, and you stay on the card.
+- **When it worked**, a green line says so, the board is fetched again, the sent text leaves the box, and the next card
+  that needs a decision opens (In review, Blocked, wait for merge; below this one, then from the top). With none left,
+  the board comes back. After a note, or while you are writing in the box, you stay on the card.
+- **When it failed**, `task`'s own `error:` and `help:` lines are shown in red, and you stay on the card. The text is
+  kept.
 
-Pasted text is never a key: the terminal marks a paste (bracketed paste), and task-rs ignores it, on the board too. In a
-terminal that does not mark pastes, the letters arrive as keys. Then only the timing protects you: a `y` counts only 0.3
-seconds after the frame came up and after any other key, and an Enter right after `g` does not open Lazygit. Other
-letters still act as keys, so do not paste into task-rs there.
+Pasted text is never a key: the terminal marks a paste (bracketed paste), and outside the comment box task-rs ignores
+it, on the board too. In a terminal that does not mark pastes, the letters arrive as keys. Then only the timing
+protects you: a `y` counts only 0.3 seconds after the frame came up and after any other key, and an Enter right after
+`g` does not open Lazygit. Other letters still act as keys, so there, paste only while you are in the comment box.
 
 task-rs runs the `task` on your PATH. Set `TASK_RS_TASK` to the path of another one, a clone's `bin/task` for example.
 `o` uses the same one.
