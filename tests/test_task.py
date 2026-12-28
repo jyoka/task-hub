@@ -9,6 +9,7 @@
 - What herdr and Rex set in their panes (OUTSIDE_DISPLAY) is taken out of the environment, and TASK_REX=0 is set:
   the owner runs these tests inside Rex, and they must not open a tab there.
 """
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -1065,6 +1066,54 @@ else:
     fail(f"fake herdr: unsupported {a}")
 '''
 
+class RexTab:
+    """What a Rex tab does with the command it was opened with (FAKE_REX only notes it): it runs the command on a
+    terminal of its own, with nothing of the test's settings, keeps the bytes it writes (raw) and each report of the
+    Program Status Protocol among them (reports), and gives the fake Rex the newest one, as Rex keeps it."""
+
+    def __init__(self, test, opened):
+        self.test, self.block, self.raw, self.reports = test, opened["blocks"][0], b"", []
+        self.master, slave = os.openpty()
+        env = {"HOME": test.env["HOME"], "PATH": test.env["PATH"], "LC_ALL": "C", "REX_BLOCK": self.block}
+        self.process = subprocess.Popen(opened["command"], stdin=slave, stdout=slave, stderr=slave, env=env,
+                                        start_new_session=True)
+        os.close(slave)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+        test.addCleanup(self.close)
+
+    def read(self):
+        while True:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError:  # Linux: the program ended
+                return
+            if not data:
+                return
+            self.raw += data
+            found = re.findall(rb"\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)", self.raw)
+            for report in found[len(self.reports):]:
+                self.reports.append(dict(pair.split("=", 1) for pair in report.decode().split(":")))
+                at = datetime.datetime.now().astimezone().isoformat()
+                with contextlib.suppress(OSError, ValueError):  # the test is over and its folder gone
+                    self.test.rex_status(self.block, {**self.reports[-1], "updated_at": at})
+
+    def states(self):
+        return [r["state"] for r in self.reports]
+
+    def msg(self, state):
+        """The text of the only report with this state."""
+        (report,) = [r for r in self.reports if r["state"] == state]
+        return base64.b64decode(report["msg"], validate=True).decode()
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=5)
+        self.reader.join(timeout=5)
+        os.close(self.master)
+
+
 FAKE_REX = r'''#!/usr/bin/env python3
 # The answers' shape is Rex Server 1.1.0-preview.4's; tests/test_rex.py runs the same flow on the real one
 import fcntl, json, os, sys
@@ -1131,6 +1180,12 @@ with open(path + ".lock", "w") as lock:
         done(0, {"session_id": s["session_id"], "label": s["label"], "windows": [
             {"window_id": w["window_id"], "label": w["label"], "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]}
             for w in s["windows"]]})
+    elif a[:2] == ["client", "ls"]:  # the CLI that asks is a client too, one that says nothing of itself here
+        done(0, {"clients": [{"client_id": "client:0", "connection_state": "connected"}, *db["clients"]]})
+    elif a[:3] == ["block", "call", "-b"] and a[4:] == ["program_status"]:
+        if not holding(a[3])[1]:
+            done(3, err=f'block target "{a[3]}" not found')
+        done(0, {"records": [db["status"][a[3]]] if a[3] in db["status"] else []})
     elif a[:2] == ["block", "close"]:
         s, w = holding(a[2])
         if not w:
@@ -4437,6 +4492,7 @@ wait
         window = lambda n: [{"window_id": f"window:{n}", "label": "zsh", "blocks": [f"block:{n}"]}]
         (self.root / "rex.json").write_text(json.dumps({
             "n": 100, "server": "unix:///tmp/fake-rex.sock", "calls": [], "opened": [], "closed": [],
+            "clients": [], "status": {},  # no app connected; what each block's program reported (RexTab)
             "sessions": [{"session_id": "session:0", "label": "Onboarding", "windows": window(0)},
                          {"session_id": self.REX_SESSION, "label": "work", "windows": window(1)}]}))
         rex = self.root / "Rex Server.app/rex"
@@ -4448,6 +4504,25 @@ wait
 
     def rex_db(self):
         return json.loads((self.root / "rex.json").read_text())
+
+    def change_rex(self, change):
+        """change(db), under the lock the fake Rex takes."""
+        path = self.root / "rex.json"
+        with open(f"{path}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            db = json.loads(path.read_text())
+            change(db)
+            (self.root / "rex.json.new").write_text(json.dumps(db))
+            os.replace(self.root / "rex.json.new", path)
+
+    def rex_status(self, block, record):
+        self.change_rex(lambda db: db["status"].update({block: record}))
+
+    def connect_rex_app(self, **app):
+        """Rex.app on this Mac, as `client ls --json` shows it."""
+        client = {"client_id": "client:1", "connection_state": "connected",
+                  "info": {"kind": "app", "platform": "macos", "name": "Rex", **app}}
+        self.change_rex(lambda db: db.update(clients=[client]))
 
     def rex_windows(self, session=REX_SESSION):
         return [w["label"] for s in self.rex_db()["sessions"] if s["session_id"] == session for w in s["windows"]]
@@ -4482,23 +4557,221 @@ wait
             "display": "rex", "workspace": self.REX_SESSION, "label": "work", "server": "unix:///tmp/fake-rex.sock",
             "bin": str(self.root / "Rex Server.app/rex")})
 
-    def test_a_task_asked_for_in_rex_shows_its_log_there_and_closes_at_in_review(self):
+    def test_a_task_asked_for_in_rex_shows_its_log_there_until_done(self):
         self.use_rex()
         tid = self.new_in_rex()
         self.task("start", tid)  # from launchd, say: nothing of Rex in the environment or on PATH
         opened = self.rex_db()["opened"][0]
         self.assertEqual((opened["session"], opened["label"]), (self.REX_SESSION, f"#{tid} Add hello"))
-        log = str(self.root / f".local/state/task-hub/logs/{tid}.log")
-        self.assertEqual(opened["command"], ["tail", "-n", "200", "-F", log])  # the run is not in there
-        self.assertEqual(opened["options"], ["--focus=false", "--shell=none", "-c", self.run_state(tid)["worktree"], "--json"])
+        self.assertEqual(opened["command"][1:], [str(BIN), "_view", tid])  # the run is not in there
+        self.assertEqual(opened["options"], ["--focus=false", "--shell=none", "--keep-open", "-c",
+                                             self.run_state(tid)["worktree"], "--json"])
         self.assertEqual(self.wait(tid), "In review")
-        self.wait_for(lambda: self.rex_db()["closed"])
+        self.wait_ended(tid)
+        # it stays: Rex takes back the `done` mark and notification of a tab that closes
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{tid} Add hello"])
+        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")],
+                         ["rex", self.REX_SESSION, *opened["blocks"]])
+        self.assertIn("This pane stays open", self.task("log", tid))
+        self.task("done", tid)
         self.assertEqual(self.rex_db()["closed"], opened["blocks"])
         self.assertEqual(self.rex_windows(), ["zsh"])
         self.assertEqual(self.rex_windows("session:0"), ["zsh"])  # yours is left alone
-        self.wait_ended(tid)
-        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")], ["", "", ""])
         self.assertEqual(self.rex_warnings(), [])
+
+    def view_in_rex(self, tid):
+        """The tab of the task's newest run, as Rex runs it (RexTab)."""
+        return RexTab(self, [o for o in self.rex_db()["opened"] if o["label"].startswith(f"#{tid} ")][-1])
+
+    def test_a_blocked_card_is_told_to_rex_once_and_its_view_goes_on(self):
+        self.use_rex()
+        tid = self.new_in_rex("stuck")
+        self.task("start", tid)
+        tab = self.view_in_rex(tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.wait_for(lambda: f"task {tid} is now Blocked".encode() in tab.raw, what=lambda: f"the log: {tab.raw!r}")
+        time.sleep(3)  # longer than it takes the view to see that the run ended
+        self.assertEqual(tab.states(), ["working", "blocked"])
+        self.assertEqual(tab.raw.count(b"\x1b]7501;state=blocked:kind=question:app=task-hub:msg="), 1)
+        self.assertTrue(tab.msg("blocked").startswith(f"#{tid} "), tab.msg("blocked"))
+        self.assertIn(self.events_of(tid)[-1]["reason"][:40], tab.msg("blocked"))
+        self.assertIsNone(tab.process.poll())  # a terminal drops `blocked` once its program ends
+        self.task("start", tid)  # the run after it does not begin with the last one's Blocked
+        again = self.view_in_rex(tid)
+        self.wait_for(lambda: "blocked" in again.states())
+        self.assertEqual(again.states(), ["working", "blocked"])
+
+    def test_in_review_is_told_to_rex_as_done_and_the_view_ends(self):
+        self.use_rex()
+        tid = self.new_in_rex()
+        self.task("start", tid)
+        tab = self.view_in_rex(tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(tab.process.wait(timeout=20), 0)
+        tab.reader.join(timeout=5)  # what it wrote last
+        self.assertEqual(tab.states(), ["working", "done"])
+        self.assertTrue(tab.msg("done").startswith(f"#{tid} "), tab.msg("done"))
+        self.assertIn(f"task {tid} is now In review".encode(), tab.raw)  # the log to its last line
+
+    def test_a_run_whose_process_is_gone_is_told_to_rex_as_an_error(self):
+        self.use_rex()
+        tid = self.new_in_rex("slow")
+        self.task("start", tid)
+        tab = self.view_in_rex(tid)
+        self.wait_for(lambda: tab.states() == ["working"])
+        self.kill_run_and_agent(tid)
+        self.wait_for(lambda: tab.states() == ["working", "error"], what=lambda: f"an error: {tab.states()}")
+        self.assertTrue(tab.msg("error").startswith(f"#{tid} "), tab.msg("error"))
+
+    def test_control_sequences_in_the_log_and_in_a_reason_never_reach_rex(self):
+        """lld.md 9: an agent's output must not set the tab's mark, or show a notification."""
+        self.use_rex()
+        state = self.root / ".local/state/task-hub"
+        for folder in ("runs", "logs"):
+            (state / folder).mkdir(parents=True, exist_ok=True)
+        log, started = state / "logs/7.log", "2026-12-29T00:00:00Z"
+        fakes = ["\x1b]7501;state=error:app=task-hub\x1b\\", "\x1b]7501;state=error\x07", "\x9d7501;state=error\x9c",
+                 "\x1b\x1b]7501;state=error\x07", "\x1b]7501;state=error"]  # the last has no end on its line
+        lines = [f"before {fake} after" for fake in fakes] + ["\x1b[31mred\x1b[0m 日本語\tx", "\x1b]0;title\x07plain\r"]
+        old = [f"line {n}" for n in range(300)]
+        log.write_bytes("\n".join([*old, *lines, ""]).encode() + b"raw \x9d7501;state=error\x07 byte\n")
+        (state / "runs/7.json").write_text(json.dumps({
+            "title": "A \x1b]7501;state=error\x07 title", "log": str(log), "started": started, "stage": "", "pid": ""}))
+        (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in [
+            {"time": "2026-12-28T00:00:00Z", "id": "7", "event": "In review"},  # of the run before
+            {"time": started, "id": "7", "event": "Blocked", "reason": "Which\n\x1b]7501;state=done\x07 \x9b one\u202e?"},
+            {"time": started, "id": "70", "event": "In review"}, {"time": started, "id": "7", "event": "replan"}]))
+        tab = RexTab(self, {"blocks": ["block:9"], "command": [sys.executable, str(BIN), "_view", "7"]})
+        self.wait_for(lambda: tab.reports, what=lambda: f"a report: {tab.raw!r}")
+        with log.open("a") as f:  # and in what comes later, a piece at a time
+            f.write("later \x1b]75")
+            f.flush()
+            time.sleep(0.6)
+            f.write("01;state=error\x07 end\n")
+        self.wait_for(lambda: b" end" in tab.raw, what=lambda: f"the later line: {tab.raw!r}")
+        self.assertEqual(tab.states(), ["blocked"])
+        msg = tab.msg("blocked")
+        self.assertTrue(msg.startswith("#7 Which "), msg)
+        self.assertEqual([c for c in msg if not c.isprintable()], [])
+        shown = re.sub(rb"\x1b\]7501;state=blocked:[^\x1b]*\x1b\\", b"", tab.raw, count=1).decode()
+        self.assertEqual([c for c in shown if unicodedata.category(c) == "Cc" and c not in "\r\n\t"], [])
+        self.assertNotIn("state=error", shown.replace("raw \ufffd7501;state=error byte", ""))  # text, no sequence
+        self.assertEqual(shown.count("before  after"), 4)
+        self.assertIn("red 日本語\tx\r\nplain\r\n", shown)
+        self.assertNotIn("line 100\r", shown)  # only the last 200 lines of what was there
+        self.assertIn("line 299\r", shown)
+
+    def test_the_view_waits_for_the_record_of_its_own_run(self):
+        """start_run opens the tab just before it saves the new run's record: the last run's Blocked is not shown."""
+        self.use_rex()
+        state = self.root / ".local/state/task-hub"
+        (state / "runs").mkdir(parents=True, exist_ok=True)
+        record = state / "runs/7.json"
+        last = {"title": "Add hello", "log": str(state / "logs/7.log"), "started": "2026-12-28T00:00:00Z",
+                "stage": "agent", "pid": "999999"}  # killed, and its card then Blocked
+        record.write_text(json.dumps(last))
+        (state / "events.jsonl").write_text(
+            json.dumps({"time": "2026-12-28T00:01:00Z", "id": "7", "event": "Blocked", "reason": "old"}) + "\n")
+        tab = RexTab(self, {"blocks": ["block:9"], "command": [sys.executable, str(BIN), "_view", "7"]})
+        time.sleep(0.7)
+        started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        record.write_text(json.dumps({**last, "started": started, "stage": "preparing", "pid": ""}))
+        self.wait_for(lambda: tab.reports)
+        self.assertEqual(tab.states(), ["working"])
+
+    def test_the_view_of_a_task_without_a_run_here_says_so(self):
+        self.assertIn("task 99 has not run on this machine", self.task("_view", "99"))
+
+    def test_the_mac_notification_is_left_out_only_when_the_rex_app_shows_one(self):
+        """lld.md 9: never both, never neither. ntfy gets every one."""
+        url = self.ntfy_server()
+        self.write_config(extra=f"\n[notify]\nevents = In review, Blocked\nntfy = {url}/my-topic\n")
+        self.use_rex()
+        self.env["TASK_REX_TOLD_SECONDS"] = "15"  # a busy machine: the view may take a while to start
+        for connected in (True, False):
+            self.change_rex(lambda db: db.update(clients=[]))
+            if connected:
+                self.connect_rex_app()
+            for mode, event in (("stuck", "Blocked"), ("ok", "In review")):
+                with self.subTest(event, connected=connected):
+                    tid = self.new_in_rex(mode)
+                    self.task("start", tid)
+                    tab = self.view_in_rex(tid)
+                    self.assertEqual(self.wait(tid), event)
+                    self.wait_ended(tid)  # notify is over, whatever it chose
+                    self.wait_for(lambda: any(p["json"]["title"].startswith(f"#{tid} {event}") for p in self.ntfy_posts))
+                    self.wait_for(lambda: tab.states()[-1] in ("blocked", "done"))
+                    if connected:
+                        time.sleep(0.5)  # a detached notifier would have written by now
+                        self.assertEqual(self.notifications_of(tid, event), [])
+                    else:
+                        self.wait_for(lambda: self.notifications_of(tid, event))
+
+    def test_a_blocked_card_that_becomes_done_is_notified_on_this_mac(self):
+        """Its view is still there and says `done`, but the tab closes at once, and Rex's notification with it."""
+        self.write_config(extra="\n[notify]\nevents = Blocked, Done\n")
+        self.use_rex()
+        self.connect_rex_app()
+        self.env["TASK_REX_TOLD_SECONDS"] = "15"  # a busy machine: the view may take a while to start
+        for how in ("closed on GitHub", "task done"):  # GitHub closes the Issue of a merged PR too ("Closes #...")
+            with self.subTest(how):
+                tid = self.new_in_rex("stuck")
+                self.task("start", tid)
+                tab = self.view_in_rex(tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+                self.wait_ended(tid)
+                self.wait_for(lambda: tab.states()[-1:] == ["blocked"])
+                asked = len(self.rex_db()["calls"])
+                if how == "task done":
+                    self.task("done", tid)
+                else:
+                    db = self.gh()
+                    db["issues"][tid]["state"] = "CLOSED"
+                    self.save_db(db)
+                    self.move(tid, "Done")
+                    self.task()
+                self.assertEqual(self.status(tid), "Done")
+                self.assertIn(tab.block, self.rex_db()["closed"])
+                self.wait_for(lambda: self.notifications_of(tid, "Done"), what=lambda: "the notification of Done")
+                self.assertEqual(self.notifications_of(tid, "Blocked"), [])  # Rex showed that one
+                self.assertEqual([c["argv"] for c in self.rex_db()["calls"][asked:] if "client" in c["argv"]], [])
+
+    def test_what_counts_as_told_by_rex(self):
+        task = self.hub_module()
+        rex = task.RexDisplay()
+        t = {"id": "7", "tab": "block:1"}
+        asked = {"display": "rex", "workspace": "session:1", "label": "work", "bin": "rex", "server": "s"}
+        app = {"connection_state": "connected", "info": {"kind": "app", "platform": "macos"}}
+        record = {"state": "blocked", "app": "task-hub", "updated_at": "2026-12-29T09:00:01.36471+09:00"}
+        event = {"id": "7", "event": "Blocked", "time": "2026-12-29T00:00:01Z"}
+
+        def told(clients=({"client_id": "client:0"}, app), records=(record,), e=event, t=t, asked=asked):
+            answers = {"client": clients if clients is None else {"clients": list(clients)},
+                       "block": records if records is None else {"records": list(records)}}
+            with unittest.mock.patch.object(rex, "rex", lambda _bin, _server, what, *a: (answers[what], "")), \
+                    unittest.mock.patch.object(task, "REX_TOLD_SECONDS", 0), \
+                    unittest.mock.patch.dict(os.environ):
+                os.environ.pop("TASK_REX")
+                return rex.told(t, asked, e)
+
+        self.assertTrue(told())
+        self.assertTrue(told(records=[{**record, "state": "done"}], e={**event, "event": "In review"}))
+        for name, case in {
+                "no app": {"clients": []}, "Rex does not answer": {"clients": None},
+                "an iPad only": {"clients": [{**app, "info": {"kind": "app", "platform": "ios"}}]},
+                "the app is gone": {"clients": [{**app, "connection_state": "disconnected"}]},
+                "the tab is gone": {"records": None}, "a tab of `tail`, from before": {"records": []},
+                "the tab still says working": {"records": [{**record, "state": "working"}]},
+                "another program's": {"records": [{**record, "app": "claude"}]},
+                "the Blocked before this one": {"e": {**event, "time": "2026-12-29T00:00:02Z"}},
+                "of another shape": {"records": [{"app": "task-hub", "state": "blocked", "updated_at": "now"}]},
+                "an event Rex shows nothing for": {"e": {**event, "event": "replan"}},
+                "In progress": {"e": {**event, "event": "In progress"}, "records": [{**record, "state": "working"}]},
+                "Done, whose tab closes now": {"e": {**event, "event": "Done"}, "records": [{**record, "state": "done"}]},
+                "a run without a tab": {"t": {**t, "tab": ""}}, "asked for elsewhere": {"asked": {}}}.items():
+            with self.subTest(name):
+                self.assertFalse(told(**case))
 
     def test_a_blocked_runs_rex_tab_stays_until_done(self):
         self.use_rex()
@@ -4621,6 +4894,7 @@ wait
         self.assertEqual([[x for x in c[3:] if x not in ("-S", "unix:///tmp/fake-rex.sock")][:2] for c in calls],
                          [["whoami", "--json"], ["ls", "--json"],  # task new
                           ["ls", "--json"], ["window", "new"],  # task start
+                          ["client", "ls"],  # Blocked: is the app there to show it (notify)
                           ["session", "inspect"], ["block", "close"]])  # task done
         self.assertTrue(all("-S" in c for c in calls[1:]))
         # and no other way to call it: every call goes through RexDisplay.rex
@@ -4649,6 +4923,10 @@ wait
             os.environ.pop("TASK_REX", None)
             self.assertIsNone(task.RexDisplay().here())
             self.assertFalse(task.RexDisplay().available({"id": "1"}, record))
+            self.assertFalse(task.RexDisplay().told({"id": "1", "tab": "b"}, record, {"event": "Blocked", "time": ""}))
+            with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as said:
+                task.cmd_view({"id": "1"})
+            self.assertIn("does not work on Windows", said.getvalue())
         self.assertEqual(calls, [])
 
     def test_the_run_and_its_agent_do_not_get_what_marks_a_rex_pane(self):

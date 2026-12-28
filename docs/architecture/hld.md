@@ -28,7 +28,7 @@ flowchart LR
     gh[("GitHub<br/>Issue、Project、PR")]
     team[("チームの GitHub<br/>組織のリポジトリ、Project")]
     agents["エージェントの CLI<br/>claude -p、codex、pi、kiro-cli"]
-    herdr["表示役(herdr、Rex)<br/>タブ。herdr は通知も"]
+    herdr["表示役(herdr、Rex)<br/>タブ、通知"]
     os["OS の通知<br/>macOS、Windows"]
 
     you -- "話す、頼む" --> chat
@@ -122,7 +122,7 @@ flowchart TB
     sync --> board
     sync -- "起動" --> runner
     sync -- "タブを開く" --> display
-    runner -- "In review で閉じる" --> display
+    runner -- "In review で閉じる(herdr だけ)" --> display
     display -- "herdr はタブで実行、Rex はログを追うタブ" --> herdr
     sync --> mergeq
     cli --> mergeq
@@ -151,8 +151,8 @@ flowchart TB
 | 部品 | 役割 | 書いてよいもの |
 |---|---|---|
 | `bin/task`(ランチャー)と `bin/task_hub.py`(本体) | `bin/task` は `task_hub.py` を読み込むだけ(バイトコードを `__pycache__` に残し、起動を速くする。[lld.md](lld.md) の 1 章)。本体は CLI、同期、開始、ボードの読み書き、通知、トリガーのカード([triggers.md](../triggers.md))。In progress で `task _run` が死んだカードを、1 回だけ再開する(`relaunch`)。2 回目は Blocked | GitHub のボード、手元の状態、作業場所 |
-| 表示役(`Display`。`HerdrDisplay`、`RexDisplay`) | 実行の様子を見せる場所。herdr はタブの中で実行を動かし、Rex はバックグラウンドの実行のログを追うタブだけを開く。どちらを使うかは、頼んだ場所の記録(`asked/<番号>.json`)で決まる。使えなくても実行は止めない | 自分が開いたタブだけを閉じる。`asked/<番号>.json` |
-| `task _run <番号>` | 1 回の実行(準備、エージェント、レビュー、PR、仕分け)。In review で表示役のタブを閉じる。エージェントと `[setup]` のコマンドを、それぞれ自分のプロセスグループで動かし、止められたとき(Ctrl-C、`task stop`、SIGHUP、SIGTERM)はグループごと止める。出力も CPU もなく黙って止まったコマンドは watchdog が止める。記録の段階(`resume_stage`)から続ける。エージェントが外から kill されたとき、watchdog がエージェントを止めたときは、その場で 1 回だけ再開する。エージェントを起動する前に、前のエージェントが残したツールのコマンドのグループを止める(`stop_left_commands`) | そのタスクの worktree、実行の記録、GitHub のそのタスク |
+| 表示役(`Display`。`HerdrDisplay`、`RexDisplay`) | 実行の様子を見せる場所。herdr はタブの中で実行を動かし、Rex はバックグラウンドの実行のログとカードの状態を見せるタブだけを開く(中身は `task _view`)。Rex のアプリが Blocked と In review の通知を出せたときは、このマシンの通知を省く。どちらを使うかは、頼んだ場所の記録(`asked/<番号>.json`)で決まる。使えなくても実行は止めない | 自分が開いたタブだけを閉じる。`asked/<番号>.json` |
+| `task _run <番号>` | 1 回の実行(準備、エージェント、レビュー、PR、仕分け)。In review で herdr のタブを閉じる(Rex のタブは Done まで残す)。エージェントと `[setup]` のコマンドを、それぞれ自分のプロセスグループで動かし、止められたとき(Ctrl-C、`task stop`、SIGHUP、SIGTERM)はグループごと止める。出力も CPU もなく黙って止まったコマンドは watchdog が止める。記録の段階(`resume_stage`)から続ける。エージェントが外から kill されたとき、watchdog がエージェントを止めたときは、その場で 1 回だけ再開する。エージェントを起動する前に、前のエージェントが残したツールのコマンドのグループを止める(`stop_left_commands`) | そのタスクの worktree、実行の記録、GitHub のそのタスク |
 | つなぎ先(`task share`、`to_team`、つなぎ手) | 選んだタスクをチームの GitHub に写し、個人の Issue につなぎ先を記録する。そのあとも、task-hub が Status を変えたとき、実行を始めるとき、Report や仕分けを書いたとき、閉じたときにチームへ写す(失敗しても止めない)。つなぎ手は共有先の種類ごとの部品で、今はチームの GitHub(`TeamGitHub`)だけ | チームの Issue(本文、コメント、閉じる)とカード、個人の Issue のつなぎ先のコメント、開いている PR の `Closes` |
 | エージェントの CLI | Goal を実装し、テストし、レポートを書く。`{session}` を受けると、その ID で会話を保存する。再開のときは `[resume]` のコマンド(組み込みの pi と claude は既定のもの、なければ `[agents]` の新しいセッション)で、同じ `{session}` と「# Resumed」の節を足したプロンプトから続ける。pi と claude はツールのコマンドを `worker/group-shell` に通す(pi は `pi/task-groups.ts`、claude は `CLAUDE_CODE_SHELL_PREFIX`)ので、そのプロセスグループが `runs/<id>.groups/` に記録される | worktree のファイルと `.task-report.md` だけ |
 | B の実行役(実験、`durable/`) | エージェントの 1 つ([durable/README.md](../../durable/README.md))。worktree の `.task-durable/` に会話と途中のツールの呼び出しを SQLite で持ち、同じ `{session}` で起動し直されると、そこから続ける(`harness.resume()`)。pi のログインを読むだけで使う | worktree のファイルと `.task-report.md`、自分の `.task-durable/` だけ |
