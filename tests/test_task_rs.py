@@ -1,11 +1,12 @@
 """task-rs tui, driven the way a person does, in a real terminal (a PTY): `g` (Lazygit in the selected task's worktree)
-and the full-screen reader (Enter, d, l).
+and the full-screen reader (Enter, i, d, l).
 
 Each test builds task-rs (cargo, debug) once, then runs `task-rs tui` in a PTY with a temporary HOME: a config, a
 local board, runs/<id>.json, logs and real git worktrees. `lazygit` on PATH is a fake that records where and how it ran
 (working directory, arguments, whether its stdin and stdout are a terminal, the terminal's mode), talks to the
 person through the terminal, and can change the board or exit with a code meanwhile. `gh` (TASK_GH) notes any call:
-the reader may ask it for an Issue's comments only, and IssueCommentsTest's fake answers that.
+the reader may ask it for an Issue's comments and a PR's size only, and the fake of IssueCommentsTest and
+DecisionViewTest answers that.
 Skipped without cargo, and on Windows (no PTY).
 """
 import calendar
@@ -588,7 +589,7 @@ def with_body(it, body):
 
 
 class ReaderTest(TuiCase):
-    """The full-screen reader in a small terminal: Enter, d and l open the selected task's Issue, diff and log over
+    """The full-screen reader in a small terminal: i, d and l open the selected task's Issue, diff and log over
     the whole screen; arrows, pages, Home, End and the wheel scroll it and never change the task; Esc goes back."""
 
     SMALL = (20, 80)
@@ -638,7 +639,7 @@ class ReaderTest(TuiCase):
 
     def test_issue_opens_full_screen_and_every_wrapped_word_is_reachable(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         self.settle(0.5)  # the whole screen drawn
         self.assertIn("#5 Alpha", self.header())
@@ -664,7 +665,7 @@ class ReaderTest(TuiCase):
 
     def test_arrows_and_jk_scroll_the_reader_and_never_change_the_task(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         for key in (DOWN, "j") * 3:  # past the title, the link and the heading above it
             self.press(key)
@@ -693,7 +694,7 @@ class ReaderTest(TuiCase):
         self.wait_screen(" Board ")
         self.assertIn("\x1b[?1000l", self.out[self.mark:])  # the board leaves the mouse to the terminal again
         self.assertIn("▶ #5", self.screen.text())
-        self.assertIn("⏎ issue", self.status())
+        self.assertIn("i issue", self.status())
         self.assertEqual(self.quit(), 0)
 
     def test_the_diff_shows_all_lines_and_scrolls_sideways_to_the_end_of_a_wide_line(self):
@@ -785,7 +786,7 @@ class ReaderTest(TuiCase):
 
     def test_a_view_resized_away_comes_back_at_the_same_words(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(PGDN)
         self.press(PGDN)
@@ -794,7 +795,7 @@ class ReaderTest(TuiCase):
         self.press("l")
         self.wait_screen("Log", self.header)
         self.resize(20, 120)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         now = int(self.body().split()[0][1:])
         # within a long line the place is kept in proportion: up to 2 rows (40 words at 120 columns) off
@@ -823,7 +824,7 @@ class ReaderTest(TuiCase):
     def test_enter_d_l_switch_the_reader_and_keep_each_position(self):
         self.log.write_text("".join(f"log line {n:03}\n" for n in range(1, 301)))
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(END)
         self.wait_screen("last line of the Issue")
@@ -831,7 +832,7 @@ class ReaderTest(TuiCase):
         self.wait_screen("log line 300")
         self.press("d")
         self.wait_screen("Diff", self.header)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         self.wait_screen("last line of the Issue")  # where it was
         self.assertIn("#5 Alpha", self.header())
@@ -839,7 +840,7 @@ class ReaderTest(TuiCase):
 
     def test_resize_and_shrinking_content_keep_a_valid_position(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.press(END)
         self.wait_screen("last line of the Issue")
         self.resize(30, 120)
@@ -862,7 +863,7 @@ class ReaderTest(TuiCase):
 
     def test_a_task_that_leaves_the_board_is_not_replaced_by_another(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.write_board(item(6, "Beta", "Blocked"))  # #5 is Done
         self.wait_screen("no longer on the local board", timeout=5)
@@ -892,7 +893,7 @@ class ReaderTest(TuiCase):
         self.wait_screen(" Board ")
         self.assertIn("▶ #6", self.screen.text())
         self.press("k")  # #5 has a worktree, but there is no lazygit on PATH
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press("gg")
         self.wait_screen("lazygit is not on PATH", self.status)
@@ -905,7 +906,7 @@ class ReaderTest(TuiCase):
     def test_g_from_the_reader_comes_back_to_the_same_view_and_position(self):
         self.install_fake()
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(PGDN)
         self.settle(0.3)
@@ -972,17 +973,18 @@ def local(stamp_or_epoch, year=True):
 
 
 FAKE_GH = r"""#!/bin/sh
-# a fake gh: notes each call, answers the comments query from $GH/comments.json, or fails as $GH/fail says
+# a fake gh: notes each call, answers the comments query from $GH/comments.json, or fails as $GH/fail says; answers
+# `pr view` from $GH/pr.json, or fails without it
 echo "$@" >> "$GH/calls"
+case "$1 $2" in "pr view") if [ -f "$GH/pr.json" ]; then cat "$GH/pr.json"; exit 0; fi; echo "no such PR" >&2; exit 1 ;; esac
 case "$*" in *"comments(last: 100)"*) ;; *) echo "not this one" >&2; exit 1 ;; esac
 if [ -f "$GH/fail" ]; then cat "$GH/fail" >&2; exit 1; fi
 cat "$GH/comments.json"
 """
 
 
-class IssueCommentsTest(TuiCase):
-    """The reader's Issue shows the Issue's comments under its Goal. They are read from GitHub (one call) when the
-    Issue opens and when f is pressed on it, and kept in task-rs's own file, never in the shared board-cache.json."""
+class CommentsCase(TuiCase):
+    """A board with one card and a fake gh that answers its Issue's comments."""
 
     HUMAN = {"author": {"login": "alice"}, "createdAt": "2026-10-09T04:09:00Z", "body": "HUMAN-COMMENT please check"}
     REPORT = {"author": {"login": "jyoka"}, "createdAt": "2026-10-10T05:30:00Z",
@@ -1006,11 +1008,16 @@ class IssueCommentsTest(TuiCase):
     def body(self):
         return self.screen.text(rows=(1, self.screen.rows - 3))
 
+
+class IssueCommentsTest(CommentsCase):
+    """The reader's Issue shows the Issue's comments under its Goal. They are read from GitHub (one call) when the
+    Issue opens and when f is pressed on it, and kept in task-rs's own file, never in the shared board-cache.json."""
+
     def test_comments_follow_the_goal_oldest_first_with_author_time_and_the_report_marked(self):
         self.answer(self.HUMAN, self.REPORT)
         board_before = (self.state / "board-cache.json").read_bytes()
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         shown = self.body()
         human = f"▸ Comment · alice · {local(self.HUMAN['createdAt'])}"  # closed: one line, the start of its body
@@ -1049,7 +1056,7 @@ class IssueCommentsTest(TuiCase):
                  "body": "HUMAN-FIRST " + "y " * 80 + "\n\nHUMAN-END"}
         self.answer(old, human, self.REPORT)
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         old_head, human_head = f"Report · jyoka · {local(old['createdAt'])}", f"Comment · alice · {local(human['createdAt'])}"
         # the older Report and the person's comment are one line each: their heading and the start of their body
@@ -1102,7 +1109,7 @@ class IssueCommentsTest(TuiCase):
     def test_a_reports_sections_open_with_enter_or_o_and_all_at_once_with_a(self):
         self.answer(self.REPORT)
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("▸ Please review")
         self.assertNotIn("• a file", self.body())
         self.assertIn("a all sections", self.status())
@@ -1129,7 +1136,7 @@ class IssueCommentsTest(TuiCase):
                   "body": "<!-- task-hub report -->\n\n## Report\n\n" + "\n".join(f"report line {n:02}" for n in range(1, 41))}
         self.answer(*others, report)
         self.start(rows=20, cols=80)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("C1-BODY")
 
         def top_heading():
@@ -1169,7 +1176,7 @@ class IssueCommentsTest(TuiCase):
         self.write_board(with_body(item(5, "Alpha", "In review"), goal))
         self.answer(self.REPORT)
         self.start(rows=70)  # 140 columns
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         shown = self.body()
         rows = [r.rstrip() for r in shown.split("\n")]
@@ -1205,7 +1212,7 @@ class IssueCommentsTest(TuiCase):
         self.cache.write_text(json.dumps(saved))
         (self.gh / "fail").write_text("error connecting to api.github.com\n")
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen(f"could not read the comments: error connecting to api.github.com; the copy read at "
                          f"{local(read_at, year=False)}")
         self.assertIn("HUMAN-COMMENT please check", self.body())
@@ -1216,13 +1223,161 @@ class IssueCommentsTest(TuiCase):
     def test_unreachable_github_and_no_copy_shows_the_goal_and_why(self):
         (self.gh / "fail").write_text("error connecting to api.github.com\n")
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("could not read the comments: error connecting to api.github.com")
         self.assertIn("GOAL-LINE", self.body())
         self.assertNotIn("──", self.body())
         self.press("\x1b")  # still answers keys
         self.wait_screen(" Board ")
         self.assertFalse(self.cache.exists())
+        self.assertEqual(self.quit(), 0)
+
+
+class DecisionViewTest(CommentsCase):
+    """Enter on a card to decide opens the decision view, read only: the report's parts in the order to decide from,
+    the PR's size, and the Please review checklist, whose ticks are kept in state/task-rs/checks.json."""
+
+    PR = "https://github.com/someone/app/pull/41"
+    BODY = ("<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- SUMMARY-TEXT\n\n### How to check it yourself\n\n"
+            "1. CHECK-TEXT\n\n### Details\n\nDETAILS-TEXT\n\n## Please review\n\n- first item\n- second item\n\n"
+            "- Learning route:\n  - Question: ROUTE-TEXT\n\n## Automated review\n\n"
+            '<!-- task-hub review: {"verdict": "pass", "blocking": 0, "minor": 1} -->\nVerdict: pass\n\nPR: ' + PR + "\n")
+
+    def setUp(self):
+        super().setUp()
+        self.write_board(with_body(item(5, "Alpha", "In review"), "GOAL-LINE"), item(6, "Beta", "Blocked"),
+                         with_body(item(7, "Gamma", "Ready"), "READY-GOAL"),
+                         with_body(item(8, "Delta", "Backlog"), "BACKLOG-GOAL"))
+        self.checks = self.state / "task-rs" / "checks.json"
+        self.answer(self.HUMAN, self.report())
+        self.pr_json(120, 40)
+
+    def report(self, at="2026-10-10T05:30:00Z", body=BODY):
+        return {"author": {"login": "jyoka"}, "createdAt": at, "body": body}
+
+    def pr_json(self, added, deleted):
+        (self.gh / "pr.json").write_text(json.dumps({"additions": added, "deletions": deleted, "changedFiles": 3, "files": [
+            {"path": "src/a.py", "additions": added, "deletions": 0}, {"path": "b.py", "additions": 0, "deletions": deleted},
+            {"path": "c.py", "additions": 0, "deletions": 0}]}))
+
+    def calls(self):
+        return self.gh_calls.read_text().splitlines() if self.gh_calls.exists() else []
+
+    def close(self):
+        self.assertEqual(self.quit(), 0)
+        os.close(self.fd)
+        self.fd = None
+
+    def test_enter_shows_the_report_and_the_prs_size_and_the_ticks_are_kept_until_a_newer_report(self):
+        runs = snapshot(self.state / "runs")
+        self.start()
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+        self.wait_screen("☐ second item")
+        self.assertIn("Decide", self.header())
+        self.assertIn("#5 Alpha", self.header())
+        shown = self.body()
+        order = [shown.find(s) for s in ("In review", "1 more to decide", "review: pass", "0 blocking · 1 minor", self.PR,
+                                         "3 files, +120 −40", "▸ Files changed (3)", "SUMMARY", "SUMMARY-TEXT",
+                                         "How to check it yourself", "CHECK-TEXT", "PLEASE REVIEW · 0/2 checked",
+                                         "☐ first item", "☐ second item", "▸ Details", "▸ Learning route",
+                                         "▸ Comments (2), oldest first")]
+        self.assertNotIn(-1, order, shown)
+        self.assertEqual(order, sorted(order), shown)
+        for hidden in ("DETAILS-TEXT", "ROUTE-TEXT", "GOAL-LINE", "HUMAN-COMMENT"):
+            self.assertNotIn(hidden, shown)
+        self.assertEqual([r[:3] for r in shown.split("\n") if "first item" in r], ["▌ ☐"])  # the cursor
+        # n to the second item, x ticks it
+        self.press("nx")
+        self.wait_screen("☑ second item")
+        self.assertIn("PLEASE REVIEW · 1/2 checked", self.body())
+        self.assertIn("☐ first item", self.body())
+        self.assertEqual(json.loads(self.checks.read_text()), {"key": "someone/tasks", "cards": {
+            "5": {"report": "2026-10-10T05:30:00Z", "checked": ["second item"]}}})
+        # the only calls: the comments' query and the PR's size, once each; nothing is written
+        calls = "\n".join(self.calls())
+        self.assertEqual((calls.count("api graphql"), calls.count("comments(last: 100)")), (1, 1), calls)
+        self.assertEqual([c for c in self.calls() if c.startswith("pr ")],
+                         [f"pr view {self.PR} --json files,additions,deletions,changedFiles"])
+        self.assertEqual(sum(c.startswith(("api ", "pr ")) for c in self.calls()), 2, calls)
+        self.assertNotIn("mutation", calls)
+        self.close()
+        # started again: the tick is still there
+        self.start()
+        self.press("\r")
+        self.wait_screen("☑ second item")
+        self.assertIn("☐ first item", self.body())
+        self.close()
+        # a newer report starts with none
+        self.answer(self.HUMAN, self.report(), self.report("2026-10-12T00:00:00Z"))
+        self.start()
+        self.press("\r")
+        self.wait_screen("▸ Comments (3)")
+        self.assertIn("PLEASE REVIEW · 0/2 checked", self.body())
+        self.assertIn("☐ second item", self.body())
+        self.assertEqual(snapshot(self.state / "runs"), runs)
+        self.assertEqual(self.quit(), 0)
+
+    def test_sections_open_and_esc_goes_back_through_the_decision_view(self):
+        self.start()
+        self.press("\r")
+        self.wait_screen("▸ Files changed (3)")
+        self.wait_screen("▌ ☐ first item")
+        self.press("p")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.press("\r")
+        self.wait_screen("src/a.py")
+        self.press("o")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.assertNotIn("src/a.py", self.body())
+        for _ in range(3):
+            self.press("n")
+        self.wait_screen("▌ ▸ Details")
+        self.press("\r")
+        self.wait_screen("DETAILS-TEXT")
+        # i, d and l show the other views; Esc comes back here from each, then goes to the board
+        for key, name in (("i", "Issue"), ("d", "Diff"), ("l", "Log")):
+            self.press(key)
+            self.wait_screen(f" {name} ", self.header)
+            self.press("\x1b")
+            self.wait_screen(" Decide ", self.header)
+            self.wait_screen("▾ Details")
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertIn("▶ #5", self.screen.text())
+        # opened with i on the board, Esc goes straight back to the board
+        self.press("i")
+        self.wait_screen("GOAL-LINE")
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertEqual(self.quit(), 0)
+
+    def test_f_reads_the_size_again_and_a_failed_read_leaves_the_rest(self):
+        (self.gh / "pr.json").unlink()
+        self.start()
+        self.press("\r")
+        self.wait_screen("could not read the PR's changes: no such PR")
+        self.wait_screen("☐ first item")
+        self.pr_json(7, 8)
+        self.press("f")
+        self.wait_screen("3 files, +7 −8")
+        self.assertNotIn("could not read the PR's changes", self.body())
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_backlog_card_shows_its_goal_and_a_ready_card_its_issue(self):
+        self.answer()
+        self.start()
+        self.press("jj\r")  # In review, Blocked, Ready, Backlog
+        self.wait_screen("READY-GOAL")
+        self.assertIn(" Issue ", self.header())
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("j\r")
+        self.wait_screen("▸ Comments (0)")
+        self.assertIn(" Decide ", self.header())
+        self.assertIn("BACKLOG-GOAL", self.body())
+        self.assertIn("no PR", self.body())
+        self.assertFalse([c for c in self.calls() if c.startswith("pr ")])  # no PR, nothing to ask
         self.assertEqual(self.quit(), 0)
 
 
