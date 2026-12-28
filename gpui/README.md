@@ -6,6 +6,10 @@ reads an Issue's comments and its PR's changed files, and only when you open it.
 [actions](#actions-and-the-comment-box) run the `task` CLI, which does. Not part of task-hub, not installed by
 `task update`, and `rust/` is untouched (the file reading in `src/data.rs` is a slimmed copy).
 
+The decision view is in task-rs too, in the terminal, with the same order and actions:
+[rust/README.md](../rust/README.md#the-decision-view). It is for deciding without leaving the terminal you work in.
+task-gpui stays as it is, and each keeps its own ticks.
+
 ```sh
 cargo run            # first build ~5 min (gpui is big); after that a few seconds
 ```
@@ -177,7 +181,7 @@ command the installed release does not have yet (`task comment` and `task send-b
 | Virtualized lists | `uniform_list` for cards, events, reader | Slices the visible range by hand |
 | Layout | Flexbox via methods (`.flex().flex_col().w(relative(0.5))`) | `Layout::split` |
 | Text | GPUI shapes and wraps (Japanese too) | `unicode-width` and wrapping by hand |
-| Markdown | `src/markdown.rs`: parsed on the background thread, each paragraph one `StyledText` with highlight ranges | Shown as raw text |
+| Markdown | `src/markdown.rs`: parsed on the background thread, each paragraph one `StyledText` with highlight ranges | `src/markdown.rs`: the same parser (`pulldown-cmark`), drawn as styled terminal lines (bold, italic, colors, frames) |
 
 ## Things learned building it
 
