@@ -14,6 +14,9 @@ pre { white-space: pre-wrap; word-break: break-word; }
 .md img { max-width: 100%; }
 .meta, .who, .notice, .read { color: var(--vscode-descriptionForeground); margin: 2px 0; }
 .read.failed { color: var(--vscode-errorForeground); }
+.left { color: var(--vscode-charts-yellow); margin: 2px 0; }
+.flash { position: sticky; top: 0; z-index: 1; min-height: 1.5em; margin: 0 0 4px; color: var(--vscode-charts-green);
+  background: var(--vscode-editor-background); }
 .status { color: var(--vscode-foreground); font-weight: 600; }
 .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; }
 .tools { margin-left: auto; display: flex; gap: 4px; }

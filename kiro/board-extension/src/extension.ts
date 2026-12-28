@@ -2,8 +2,8 @@
 // No LLM: it runs `task list` (read only) when task-hub's own files change, and every minute, and shows what it printed,
 // with what those files (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
 // The cards waiting on you are read ahead with `task show` (src/decide.ts), so their decision view opens at once.
-// A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card waiting on you opens in the
-// decision view (src/decide.ts), whose buttons run `task merge`, `task send-back` and `task comment` when you press them.
+// A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card's row opens the decision view
+// (src/decide.ts), whose buttons run `task merge`, `task start`, `task send-back`, `task comment` and `task done` when you press them.
 import * as vscode from 'vscode'
 import { randomBytes } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
@@ -16,7 +16,7 @@ import { badge, detailsOf, statusBar, toBoard, tree } from './board.ts'
 import { groups } from '../../../claude/task-board/hooks/panel.ts'
 import { FRAMES, shipHtml, shipState, unlock } from './picture.ts'
 import { registerTabs } from './tabs.ts'
-import { registerDecide } from './decide.ts'
+import { DECIDE_COMMAND, registerDecide } from './decide.ts'
 import type { Exec } from './decide.ts'
 import { execTask } from './task.ts'
 
@@ -120,6 +120,8 @@ class BoardView implements vscode.TreeDataProvider<Node> {
       item.iconPath = new vscode.ThemeIcon(node.icon, node.color ? new vscode.ThemeColor(node.color) : undefined)
     }
     if (node.link) item.command = { command: OPEN, title: 'PR を開く', arguments: [node.link] }
+    // a click, or Enter, on a card's row opens its decision view, whatever its column
+    if (node.task) item.command = { command: DECIDE_COMMAND, title: '判断の画面を開く', arguments: [node.task] }
     // the Goal, Changes and Log actions (package.json menus), and Decide on a card waiting on you
     // Backlog also has Start and Cancel, Blocked Cancel (package.json menus)
     if (node.task) {
@@ -272,6 +274,15 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     if (running) again = true
     else void refresh()
   }
+  // After an action: done when a read that began after it is. Whether the board could be read.
+  const refreshAfter = async (): Promise<boolean> => {
+    if (running) {
+      again = true
+      await running
+      await running // the one after it, started as the first ended
+    } else await refresh()
+    return provider.board?.error === ''
+  }
   // The refresh button: always a read of GitHub that starts after the press, and done when that read is.
   const press = async (): Promise<void> => {
     if (!running) return refresh(true)
@@ -290,7 +301,7 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     vscode.window.registerWebviewViewProvider(SHIP, ship),
     { dispose: () => { closed = true; unwatch(); clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
-  const boardRead = registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(),
+  const boardRead = registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), refreshAfter,
     async () => (await read()).events, exec)
   void refresh()
 }

@@ -2,14 +2,18 @@
 // Markdown already turned into HTML (by the IDE's Markdown extension, else shown as text). The page loads only the
 // script and style shipped in media/ (CSP); its links go through the extension, which opens https ones in the browser.
 import type { Action, Report, Shown } from './report.ts'
-import { ACTIONS, LABELS, applies, shows, takesText } from './report.ts'
+import { ACTIONS, applies, buttonLabel, decidable, opensDecision, shows, takesText } from './report.ts'
 
 export type Result = { kind: 'done' | 'failed' | 'notrun' | 'busy'; text: string }
+// The last card's result over the card that came after it, shown for `ms` more.
+export type Flash = { text: string; ms: number }
 export type Page = {
   shown: Shown; report: Report; ticked: string[]; draft: string; readAt: string; result?: Result; busy: boolean
   reading?: boolean // `task show` is running again: this is what it said at readAt
   trouble?: string // why that failed: this is still what it said at readAt
   sent?: number // how often the comment box was emptied because its text was sent (media/decide.js)
+  left?: string // leftText: how many other cards wait for a decision; none before the board was read
+  flash?: Flash
 }
 export type CardLine = { status: string; repo: string; waitsFor: string }
 export type Assets = { csp: string; nonce: string; script: string; style: string }
@@ -26,17 +30,29 @@ export const clean = (html: string): string => html
   .replace(/\s(on\w+|formaction|srcdoc)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
   .replace(/\s(href|src)\s*=\s*("\s*(?:javascript|vbscript|data:text):[^"]*"|'\s*(?:javascript|vbscript|data:text):[^']*')/gi, '')
 
+// What the page shows of a card: a Backlog one (to approve) and one that takes only a note begin with the Goal (the
+// Issue's body); one that takes only a note has no report sections: its last run's report is one of its comments.
+const partsOf = (shown: Shown): { goal: boolean; report: boolean; comments: Shown['comments'] } => {
+  const report = opensDecision(shown.task.status)
+  return { goal: !decidable(shown.task.status), report,
+    comments: report ? shown.comments.filter(c => c.body !== shown.report) : shown.comments }
+}
+
 // Every piece of Markdown the page shows, so decide.ts can render them all before building it.
-export const markdownOf = (shown: Shown, r: Report): string[] => [
-  r.blocked, r.summary, r.howToCheck, ...r.review, r.details, r.learningRoute, r.automatedReview,
-  ...shown.comments.filter(c => c.body !== shown.report).map(c => c.body),
-].filter(s => s.trim() !== '')
+export const markdownOf = (shown: Shown, r: Report): string[] => {
+  const parts = partsOf(shown)
+  return [
+    ...(parts.goal ? [shown.body] : []),
+    ...(parts.report ? [r.blocked, r.summary, r.howToCheck, ...r.review, r.details, r.learningRoute, r.automatedReview] : []),
+    ...parts.comments.map(c => c.body),
+  ].filter(s => s.trim() !== '')
+}
 
 const section = (title: string, body: string, cls = ''): string =>
   body === '' ? '' : `<section class="${cls}"><h2>${esc(title)}</h2>${body}</section>`
 // `name` is what media/decide.js remembers an open one by: the title may change (the number of comments).
-const fold = (name: string, title: string, body: string): string =>
-  body === '' ? '' : `<details data-fold="${name}"><summary>${esc(title)}</summary><div class="fold">${body}</div></details>`
+const fold = (name: string, title: string, body: string, open = false): string =>
+  body === '' ? '' : `<details data-fold="${name}"${open ? ' open' : ''}><summary>${esc(title)}</summary><div class="fold">${body}</div></details>`
 const link = (url: string, text: string): string =>
   /^https:\/\//.test(url) ? `<a href="${esc(url)}">${esc(text)}</a>` : ''
 
@@ -57,6 +73,13 @@ const readLine = (p: Page): string => p.trouble
   ? `<p class="read failed">${esc(p.readAt)} に読んだもの · 読み直せませんでした: ${esc(p.trouble)}</p>`
   : `<p class="read">${esc(p.readAt)} に読んだ${p.reading ? 'もの · 読み直しています' : ''}</p>`
 
+// How many other cards wait for a decision, in task-gpui's words.
+export const leftText = (n: number): string => n > 0 ? `${n} more to decide` : 'no other card to decide'
+const leftLine = (left: string | undefined): string => left === undefined ? '' : `<p id="left" class="left">${esc(left)}</p>\n`
+// media/decide.js empties it after `ms`; its line stays, so that the page does not move under the reader.
+const flashLine = (f: Flash | undefined): string =>
+  f ? `<p id="flash" class="flash" role="status" data-ms="${f.ms}">${esc(f.text)}</p>\n` : ''
+
 const WHY_NOT: Record<Action, string> = {
   approve: 'PR のある In review か Blocked のカードだけ承認できます',
   sendBack: 'In review、wait for merge、Blocked のカードだけ差し戻せます',
@@ -74,27 +97,28 @@ export const page = (p: Page, render: Render, a: Assets): string => {
   const { shown, report: r } = p
   const t = shown.task
   const md = (s: string): string => s.trim() === '' ? '' : `<div class="md">${clean(render(s))}</div>`
-  const head = `<header>
+  const parts = partsOf(shown)
+  const head = `${flashLine(p.flash)}<header>
 <h1>#${esc(t.id)} ${esc(t.title)}</h1>
 ${cardLine(t)}
-${readLine(p)}
+${opensDecision(t.status) ? leftLine(p.left) : ''}${readLine(p)}
 <p class="links">${[link(t.url, 'Issue'), link(t.pr || r.pr, 'PR')].filter(s => s).join(' · ')}
 <span class="tools"><button data-cmd="reload" title="task show をもう一度">読み直す</button><button data-cmd="goal">Goal</button><button data-cmd="changes">変更</button><button data-cmd="log">ログ</button></span></p>
-${verdictLine(r)}
+${parts.report ? verdictLine(r) : ''}
 </header>`
   const review = r.review.length === 0 ? '' : `<ul class="checks">${r.review.map((item, i) =>
     `<li><label><input type="checkbox" data-item="${i}"${p.ticked.includes(item) ? ' checked' : ''}><div class="md">${clean(render(item))}</div></label></li>`).join('')}</ul>`
-  const others = shown.comments.filter(c => c.body !== shown.report)
-  const comments = others.map(c => `<article class="comment ${c.kind}"><p class="who">${esc(c.author || '?')} · ${esc(c.createdAt)}${c.kind === 'human' ? '' : ` · ${c.kind === 'report' ? '前のレポート' : 'replanner'}`}</p>${md(c.body)}</article>`).join('')
-  const body = shown.report === ''
+  const comments = parts.comments.map(c => `<article class="comment ${c.kind}"><p class="who">${esc(c.author || '?')} · ${esc(c.createdAt)}${c.kind === 'human' ? '' : ` · ${c.body === shown.report ? 'レポート' : c.kind === 'report' ? '前のレポート' : 'replanner'}`}</p>${md(c.body)}</article>`).join('')
+  const goal = parts.goal ? section('Goal', md(shown.body) || '<p class="notice">本文がありません。</p>') : ''
+  const body = parts.goal && (!parts.report || shown.report === '') ? '' : shown.report === ''
     ? `<section class="empty"><p>まだレポートがありません。Issue のコメントは下にあります。</p></section>`
     : [section('Blocked', md(r.blocked), 'blocked'), section('Summary', md(r.summary)),
       section('How to check it yourself', md(r.howToCheck)), section('Please review', review)].join('\n')
   const buttons = ACTIONS.filter(act => shows(act, t.status, t.pr || r.pr)).map(act => {
     const ok = applies(act, t.status, t.pr || r.pr)
-    return `<button class="act ${act}" data-act="${act}" data-off="${ok ? '' : '1'}"${ok && !p.busy ? '' : ' disabled'}${ok ? '' : ` title="${esc(WHY_NOT[act])}"`}>${esc(LABELS[act])}</button>`
+    return `<button class="act ${act}" data-act="${act}" data-off="${ok ? '' : '1'}"${ok && !p.busy ? '' : ' disabled'}${ok ? '' : ` title="${esc(WHY_NOT[act])}"`}>${esc(buttonLabel(act))}</button>`
   }).join('')
-  const needText = ACTIONS.filter(takesText).map(act => LABELS[act]).join('と')
+  const needText = ACTIONS.filter(act => takesText(act) && shows(act, t.status, t.pr || r.pr)).map(buttonLabel).join('と')
   return `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -107,8 +131,8 @@ ${verdictLine(r)}
 <body data-card="${esc(t.id)}">
 ${head}
 <main>
-${body}
-${fold('details', 'Details', md(r.details))}${fold('route', 'Learning route', md(r.learningRoute))}${fold('review', 'Automated review', md(r.automatedReview))}${fold('comments', `コメント ${others.length} 件`, comments)}
+${goal}${body}
+${parts.report ? fold('details', 'Details', md(r.details)) + fold('route', 'Learning route', md(r.learningRoute)) + fold('review', 'Automated review', md(r.automatedReview)) : ''}${fold('comments', `コメント ${parts.comments.length} 件`, comments, !parts.report)}
 </main>
 <footer>
 <textarea id="box" rows="4" data-sent="${p.sent ?? 0}"${p.busy ? ' readonly' : ''} placeholder="${esc(needText)}の文(Issue にあなたのコメントとして残ります)">${esc(p.draft)}</textarea>
@@ -120,8 +144,10 @@ ${resultLine(p.result)}
 </html>`
 }
 
-// Before the first `task show` of a card answers, and when it fails: what the board says of the card, and `text`.
-export const notice = (title: string, text: string, a: Assets, retry: boolean, card?: CardLine): string => `<!DOCTYPE html>
+// Before the first `task show` of the card `id` answers, and when it fails: what the board says of the card, and `text`.
+export const notice = (id: string, text: string, a: Assets, retry: boolean, card?: CardLine & { title: string }, flash?: Flash): string => {
+  const title = card ? `#${id} ${card.title}` : `#${id} 判断`
+  return `<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
@@ -129,10 +155,11 @@ export const notice = (title: string, text: string, a: Assets, retry: boolean, c
 <link rel="stylesheet" href="${esc(a.style)}">
 <title>${esc(title)}</title>
 </head>
-<body>
-<header><h1>${esc(title)}</h1>${card ? cardLine(card) : ''}</header>
+<body data-card="${esc(id)}">
+${flashLine(flash)}<header><h1>${esc(title)}</h1>${card ? cardLine(card) : ''}</header>
 <p class="notice">${esc(text)}</p>
 ${retry ? '<p><button data-cmd="reload">読み直す</button></p>' : ''}
 <script nonce="${a.nonce}" src="${esc(a.script)}"></script>
 </body>
 </html>`
+}

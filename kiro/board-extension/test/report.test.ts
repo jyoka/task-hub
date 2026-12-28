@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
-  ACTIONS, ROW_ACTIONS, applies, shows, startNote, argsOf, asTicks, commandLine, confirms, decidable, parseReport, parseShow, prIn, prStays, takesText, tickedOf,
+  ACTIONS, ROW_ACTIONS, applies, nextCard, nextToDecide, opensDecision, shows, startNote, argsOf, asTicks, commandLine, confirms, decidable, parseReport, parseShow, prIn, prStays, takesText, tickedOf,
   withTick,
 } from '../src/report.ts'
 import type { Action } from '../src/report.ts'
@@ -154,7 +154,8 @@ test('task show --json を読む: カード、レポート、コメントの種�
 })
 
 test('操作: 引数、確かめ、文、どの列で使えるか(task send-back と同じ列)', () => {
-  const all = [...ACTIONS, ...ROW_ACTIONS]
+  const all: Action[] = ['approve', 'sendBack', 'note', 'retry', 'finish', 'start', 'cancel']
+  assert.deepEqual([...new Set([...ACTIONS, ...ROW_ACTIONS])].sort(), [...all].sort())
   assert.deepEqual(all.map(a => argsOf(a, '12')), [['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-'],
     ['start', '12'], ['done', '12'], ['start', '12'], ['done', '12']])
   assert.deepEqual(all.map(confirms), [true, true, false, true, true, true, true])
@@ -189,6 +190,39 @@ test('取り消す: カードの PR は events.jsonl の最後のもの。revert
   assert.match(prStays('Backlog', url(41)), /^PR #41 は閉じません/) // moved back to Backlog after a run
   assert.equal(prStays('Backlog', ''), '')
   assert.match(prStays('Blocked', ''), /^PR があれば、閉じずに残ります/)
+})
+
+// The same cases as gpui/src/data.rs's tests of next_to_decide.
+test('次のカード: 今の次の判断を待つカード。最後のあとは先頭へ。ほかになければなし', () => {
+  const needs = [true, true, true, false, true]
+  assert.equal(nextToDecide(needs, 0), 1)
+  assert.equal(nextToDecide(needs, 2), 4, 'the one between does not wait')
+  assert.equal(nextToDecide(needs, 4), 0, 'round to the top')
+  assert.equal(nextToDecide(needs, 3), 4, 'from a card not to decide (Backlog)')
+  assert.equal(nextToDecide([false, true, false], 1), undefined, 'only the card itself')
+  assert.equal(nextToDecide([false, false], 0), undefined)
+  assert.equal(nextToDecide([], undefined), undefined)
+  assert.equal(nextToDecide([false, true, true], undefined), 1, 'the card left the board: the first from the top')
+})
+
+test('次のカード: 並びは操作を始めたときのボード、Status は今のボードで決める。新しいカードはそのあと', () => {
+  const now = [{ id: '9', status: 'In review' }, { id: '3', status: 'Blocked' }, { id: '1', status: 'wait for merge' }, { id: '2', status: 'Ready' }]
+  const waits = (c: { status: string }) => decidable(c.status)
+  assert.equal(nextCard(['1', '2', '3'], now, '1', waits), '3', '2 waits no more')
+  assert.equal(nextCard(['1', '2', '3'], now, '3', waits), '9', 'the new one comes after those shown')
+  assert.equal(nextCard(['1', '2', '3'], now, '9', waits), '1')
+  assert.equal(nextCard(['1'], [{ id: '1', status: 'Blocked' }], '1', waits), undefined)
+  assert.equal(nextCard(['1', '2'], [], '1', waits), undefined)
+})
+
+test('判断の画面のボタン: 列ごとに出すもの', () => {
+  const shown = (status: string) => ACTIONS.filter(a => shows(a, status, 'https://github.com/you/app/pull/1'))
+  assert.deepEqual(shown('Backlog'), ['start', 'note'])
+  assert.deepEqual([shown('Ready'), shown('In progress › agent'), shown('Done')], [['note'], ['note'], ['note']])
+  assert.deepEqual(shown('Blocked'), ['approve', 'sendBack', 'note', 'retry'])
+  assert.deepEqual(shown('wait for merge'), ['approve', 'sendBack', 'note'])
+  assert.deepEqual(['Backlog', 'In review', 'wait for merge', 'Blocked', 'Ready', 'In progress', 'Done'].map(opensDecision),
+    [true, true, true, true, false, false, false])
 })
 
 test('始める: task start の出力から、始まったかどうかを 1 行で言う', () => {

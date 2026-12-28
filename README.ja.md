@@ -71,7 +71,7 @@ flowchart LR
     <td width="50%" valign="top">
       <a href="docs/kiro-ide.md#10-ボードをサイドバーとステータスバーに出す拡張"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/kiro-board-dark.png"><img width="400" alt="Kiro のサイドバーのボード。理由の付いた Blocked の #14、判定 pass と押して開ける PR #1 のある In review の #12、実行中の #13。ステータスバーに「実行中1 レビュー待ち1 止まり1」" src="assets/media/kiro-board-light.png"></picture></a><br>
       <b>ボードを横に</b><br>
-      Claude Code のペイン、Kiro のサイドバー、<code>task list --watch</code> で、いつでも見える。Kiro のサイドバーからは、始める、承認する、差し戻すもできる。
+      Claude Code のペイン、Kiro のサイドバー、<code>task list --watch</code> で、いつでも見える。Kiro のサイドバーでは、カードを押すと Goal やレポートを読んで、承認、差し戻し、メモもできる。
     </td>
     <td width="50%" valign="top">
       <a href="docs/usage.md#見え方と手元に残るもの"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/list-dark.png"><img width="400" alt="ターミナルの task list。#12 Add a search box to the notes list が In review で判定は pass、#13 が In progress でエージェントが実行中、#14 が Blocked、#15 が Backlog。4 枚とも you/notes-app のカード" src="assets/media/list-light.png"></picture></a><br>

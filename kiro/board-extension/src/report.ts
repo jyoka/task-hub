@@ -224,14 +224,17 @@ export const parseReport = (comment: string): Report => {
 
 // ---------- the actions ----------
 
-// The decision view's buttons are ACTIONS. Retry and Finish show only on the cards they apply to. Start and Cancel are
-// the board row's buttons (ROW_ACTIONS): the same confirm, run and read-again, without the view.
+// The decision view's buttons are ACTIONS, each shown on the cards it is for (`shows`). Start and Cancel are the board row's
+// buttons (ROW_ACTIONS): the same confirm, run and read-again, without the view. Start is in both: in the view, under the
+// Goal of a Backlog card, it is the approval to Ready (buttonLabel).
 export type Action = 'approve' | 'sendBack' | 'note' | 'retry' | 'finish' | 'start' | 'cancel'
-export const ACTIONS: Action[] = ['approve', 'sendBack', 'note', 'retry', 'finish']
+export const ACTIONS: Action[] = ['start', 'approve', 'sendBack', 'note', 'retry', 'finish']
 export const ROW_ACTIONS: Action[] = ['start', 'cancel']
 export const LABELS: Record<Action, string> = {
   approve: '承認', sendBack: '差し戻し', note: 'メモ', retry: 'もう一度', finish: '完了にする', start: '始める', cancel: '取り消す',
 }
+// What the view calls it: its button and the line about its result.
+export const buttonLabel = (action: Action): string => action === 'start' ? '承認(Ready)' : LABELS[action]
 // The only commands the extension runs for these: the id is checked before it gets here (validId in decide.ts).
 const ARGS: Record<Action, (id: string) => string[]> = {
   approve: id => ['merge', id], sendBack: id => ['send-back', id, '-'], note: id => ['comment', id, '-'],
@@ -270,9 +273,10 @@ export const applies = (action: Action, status: string, pr: string): boolean => 
   if (action === 'cancel') return col === 'Backlog' || col === 'Blocked'
   return true
 }
-// Whether the view draws the button at all: Retry and Finish only where they apply, the others always (disabled if not).
+// Whether the view draws the button at all: Note on any card, Approve and Send back on those waiting on a person
+// (disabled where they do not apply), the others only where they apply.
 export const shows = (action: Action, status: string, pr: string): boolean =>
-  (action !== 'retry' && action !== 'finish') || applies(action, status, pr)
+  action === 'approve' || action === 'sendBack' ? decidable(status) : applies(action, status, pr)
 
 // The card's PR as events.jsonl last named it, '' when it does not (the card has none, or it ran on another machine).
 // A `reverted` event names the revert's PR, not the card's.
@@ -303,9 +307,28 @@ export const startNote = (stdout: string): string => {
   if (status === 'Ready') return 'Ready にしました。まだ始まっていません(空きができたら始まります)'
   return status ? `まだ始まっていません(${status})` : ''
 }
-// The cards whose row has the decide button: those waiting on a person.
+// The cards waiting on a person: their row has the decide button, and the view goes on to them after an action.
 export const DECIDE = ['In review', 'wait for merge', 'Blocked']
 export const decidable = (status: string): boolean => DECIDE.includes(base(status))
+// The cards the view opens to decide or approve, as task-gpui's `opens_decision`. Any other one (Ready, In progress,
+// Done) it opens for a note only: its Goal and comments, and the view stays on it after the note.
+export const opensDecision = (status: string): boolean => decidable(status) || base(status) === 'Backlog'
+
+// The card to decide after the one at `current`, as task-gpui's `next_to_decide` (gpui/src/data.rs): the first one after
+// it, in the board's order, that `needs` a decision, going round to the top after the last. None when no other card
+// does. `current` is undefined when the card is not on the board any more: then the first one from the top.
+export const nextToDecide = (needs: boolean[], current: number | undefined): number | undefined => {
+  const start = current === undefined ? 0 : current + 1
+  return needs.map((_, i) => (start + i) % needs.length).find(i => needs[i] && i !== current)
+}
+// The same by id: `order` is the board as it was shown when the action began (the action moves its own card), `cards`
+// the board now; a card that came since is after those that were shown.
+export const nextCard = <C extends { id: string }>(order: string[], cards: C[], id: string, waits: (c: C) => boolean): string | undefined => {
+  const ids = [...order, ...cards.map(c => c.id).filter(x => !order.includes(x))]
+  const at = ids.indexOf(id)
+  const next = nextToDecide(ids.map(x => cards.some(c => c.id === x && waits(c))), at === -1 ? undefined : at)
+  return next === undefined ? undefined : ids[next]
+}
 
 // ---------- the Please review ticks: this machine only, per task, for its latest report ----------
 

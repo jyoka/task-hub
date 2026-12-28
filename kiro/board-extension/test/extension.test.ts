@@ -117,7 +117,7 @@ const fakeVscode = () => {
     createWebviewPanel: (viewType: string, title: string, column: unknown, options: any) => {
       const on = { message: [] as Array<(m: unknown) => void>, dispose: [] as Array<() => void> }
       const panel = {
-        viewType, title, column, options, revealed: 0, disposed: false, posted: [] as any[],
+        viewType, title, column, options, revealed: 0, disposed: false, visible: true, posted: [] as any[],
         webview: {
           html: '', cspSource: 'vscode-webview://x',
           asWebviewUri: (u: { path: string }) => ({ toString: () => `vscode-webview://x${u.path}` }),
@@ -129,7 +129,12 @@ const fakeVscode = () => {
         reveal() { this.revealed++ },
         onDidDispose: (l: () => void) => (on.dispose.push(l), { dispose() {} }),
         dispose() { if (!this.disposed) { this.disposed = true; for (const l of on.dispose) l() } },
-        send: (m: unknown) => { for (const l of on.message) l(m) },
+        // as media/decide.js: each message names the card of the page it comes from, a draft also how often it was sent
+        send: (m: any) => {
+          const card = panel.webview.html.match(/<body data-card="(\d+)"/)?.[1]
+          const sent = panel.webview.html.match(/data-sent="(\d+)"/)?.[1]
+          for (const l of on.message) l({ card, ...(m.type === 'draft' ? { sent } : {}), ...m })
+        },
       }
       seen.panels.push(panel)
       return panel
@@ -550,8 +555,8 @@ test('素の task を呼ぶコードがない: プロセスを起動するのは
     "taskCli(['show', id, '--json']", 'taskCli(argsOf(action, given)', 'taskCli(argsOf(action, t.id)'])
   const report = createRequire(import.meta.url)(join(dir, 'report.js'))
   assert.deepEqual([...report.ACTIONS, ...report.ROW_ACTIONS].map((a: string) => report.argsOf(a, '12')),
-    [['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-'], ['start', '12'], ['done', '12'], ['start', '12'],
-      ['done', '12']])
+    [['start', '12'], ['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-'], ['start', '12'], ['done', '12'],
+      ['start', '12'], ['done', '12']])
   assert.deepEqual(calls.filter(c => /^execFile\('git', \[\.\.\.SAFE, '-C', wt, \.\.\.args\], \{$/.test(c)).length, 2)
   for (const f of sources) {
     const text = readFileSync(f, 'utf8')
@@ -1000,7 +1005,13 @@ test('カードの行に Goal・変更・ログの操作が出て、PR の行は
       Array(2).fill('view == taskHub.board && viewItem =~ /^taskHub\\.card\\.(backlog|decide\\.blocked)$/'))
     assert.deepEqual(p.contributes.menus.commandPalette.filter((m: any) => m.when === 'false').map((m: any) => m.command),
       ['taskHub.task.start', 'taskHub.task.cancel'])
-    assert.equal(review[0].command, undefined) // the card's own row opens nothing by itself, as before
+    // a card's row, of any column, opens the decision view (a click, or Enter)
+    for (const group of ['要対応 2', '実行中 2', '待ち 2', 'Backlog 1', 'その他 1']) {
+      for (const row of b.view(group)) {
+        assert.deepEqual([row.command?.command, row.command?.arguments], ['taskHub.task.decide', [row.id.slice('card/'.length)]], row.label)
+      }
+    }
+    assert.ok(b.seen.commands.has('taskHub.task.decide'))
     const children = b.view('要対応 2', '#75 Test kiro automation workflow')
     assert.deepEqual(children.map((i: any) => i.contextValue), [undefined, undefined]) // verdict and PR rows: no actions
     assert.equal(children[1].command.command, 'taskHub.board.openPr')
@@ -1565,7 +1576,7 @@ test('判断の画面: Please review のチェックはこのマシンに残り�
   }
 })
 
-test('判断の画面: 承認は確かめてから task merge、やめたら動かさない。済んだらボードとレポートを読み直す', async () => {
+test('判断の画面: 承認は確かめてから task merge、やめたら動かさない。済んだらボードを読み直し、次のカードへ進む', async () => {
   const task = fakeTask(() => showOf('75', 'In review', '2026-11-03T00:00:00Z'))
   const fresh: boolean[] = []
   const b = start(async f => (fresh.push(f === true), { exitCode: 0, stdout: LIST, stderr: '' }), NO_FILES, memento(), task.exec)
@@ -1577,19 +1588,18 @@ test('判断の画面: 承認は確かめてから task merge、やめたら動�
     panel.send({ type: 'act', action: 'approve', text: '' })
     await eventually(() => panel.posted.length === 1)
     assert.deepEqual(b.seen.asked, [{ text: '#75 Test kiro automation workflow を承認しますか?', detail: 'task merge 75', choices: ['承認する'] }])
-    assert.deepEqual(panel.posted[0], { type: 'status', kind: 'notrun', label: '動かしていません', text: '承認: やめました', busy: false, clear: false })
+    assert.deepEqual(panel.posted[0], { type: 'status', card: '75', kind: 'notrun', label: '動かしていません', text: '承認: やめました', busy: false, clear: false })
     assert.equal(task.calls.length, 1)
     b.seen.answers.push('承認する')
     task.acted = { exitCode: 0, stdout: 'merge:\n  id: 75\n  position: 1\n', stderr: '' }
     panel.send({ type: 'act', action: 'approve', text: 'ignored' })
-    await eventually(() => task.calls.length === 3, 'read again')
+    await eventually(() => task.calls.length === 3 && fresh.length === 3, 'the next card read')
     assert.deepEqual(task.calls[1], { args: ['merge', '75'], ms: 300_000 }) // no text on stdin for an approval
+    assert.deepEqual(task.calls[2].args, ['show', '90', '--json'])
     assert.equal(panel.posted[1].kind, 'busy')
     assert.equal(panel.posted[1].busy, true)
-    assert.deepEqual(panel.posted[2], { type: 'status', kind: 'done', label: '済み', text: 'task merge 75\nmerge:\n  id: 75\n  position: 1',
-      busy: false, clear: false })
     assert.deepEqual(fresh, [false, true, false]) // the board again, without --max-age 0: that is the refresh button's only
-    assert.match(panel.webview.html, /class="result done"><span class="kind">済み<\/span><pre>task merge 75\nmerge:/)
+    assert.match(panel.webview.html, /✓ #75 承認: 済み</)
   } finally {
     b.stop()
   }
@@ -1611,28 +1621,28 @@ test('判断の画面: 差し戻しとメモは文を標準入力にそのまま
     task.acted = { exitCode: 0, stdout: 'send-back:\n  id: 75\n  from: In review\n', stderr: '' }
     panel.send({ type: 'draft', text })
     panel.send({ type: 'act', action: 'sendBack', text })
-    await eventually(() => task.calls.length === 3, 'read again')
+    await eventually(() => task.calls.length === 3 && panel.title === '#90 判断', 'the next card')
     assert.equal(b.seen.asked[0].detail, `task send-back 75 - < コメント欄\n\n${text}`)
     assert.deepEqual(task.calls[1], { args: ['send-back', '75', '-'], ms: 300_000, stdin: text })
-    assert.equal(panel.posted.at(-1).clear, true) // the box is emptied
-    assert.match(panel.webview.html, /<textarea[^>]*><\/textarea>/)
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    assert.match(panel.webview.html, /<textarea[^>]*><\/textarea>/) // the box is emptied
     // a note asks nothing; a failure shows what task printed and keeps the text
     task.acted = { exitCode: 1, stdout: 'error: HTTP 502: Bad Gateway\nhelp: try again\n', stderr: '' }
     panel.send({ type: 'act', action: 'note', text: 'メモ' })
-    await eventually(() => task.calls.length === 4 && panel.posted.at(-1).kind === 'failed')
+    await eventually(() => task.calls.length === 5 && panel.posted.at(-1).kind === 'failed')
     assert.equal(b.seen.asked.length, 1)
-    assert.deepEqual(task.calls[3], { args: ['comment', '75', '-'], ms: 300_000, stdin: 'メモ' })
-    assert.deepEqual(panel.posted.at(-1), { type: 'status', kind: 'failed', label: '失敗',
+    assert.deepEqual(task.calls[4], { args: ['comment', '75', '-'], ms: 300_000, stdin: 'メモ' })
+    assert.deepEqual(panel.posted.at(-1), { type: 'status', card: '75', kind: 'failed', label: '失敗',
       text: 'task comment 75 - < コメント欄\nerror: HTTP 502: Bad Gateway\nhelp: try again', busy: false, clear: false })
     await settle()
-    assert.equal(task.calls.length, 4) // not read again
+    assert.equal(task.calls.length, 5) // not read again
     panel.send({ type: 'command', name: 'reload' })
-    await eventually(() => task.calls.length === 5 && /<textarea[^>]*>メモ<\/textarea>/.test(panel.webview.html), 'the text kept')
+    await eventually(() => task.calls.length === 6 && /<textarea[^>]*>メモ<\/textarea>/.test(panel.webview.html), 'the text kept')
     // an action that does not apply to the column is not run, whatever the page sends
     task.acted = { exitCode: 0, stdout: '', stderr: '' }
     panel.send({ type: 'act', action: 'done', text: 'x' })
     await settle()
-    assert.equal(task.calls.length, 5)
+    assert.equal(task.calls.length, 6)
   } finally {
     b.stop()
   }
@@ -1871,12 +1881,13 @@ test('判断の画面: もう一度は Blocked に、完了にするは PR の�
     assert.equal(task.calls.length, 1) // only the show
     b.seen.answers.push('完了にする')
     panel.send({ type: 'act', action: 'finish', text: '' })
-    await eventually(() => task.calls.length === 3, 'read again')
+    await eventually(() => task.calls.length === 3 && panel.title === '#90 判断', 'the next card')
     assert.deepEqual(task.calls[1].args, ['done', '75'])
-    panel.send({ type: 'act', action: 'start', text: '' }) // the row's action: not taken by the view
-    panel.send({ type: 'act', action: 'cancel', text: '' })
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    panel.send({ type: 'act', action: 'start', text: '' }) // Backlog's
+    panel.send({ type: 'act', action: 'cancel', text: '' }) // the row's action: not taken by the view
     await settle()
-    assert.equal(task.calls.length, 3)
+    assert.deepEqual(task.calls.slice(3).map(c => c.args[0]), ['show'])
   } finally {
     b.stop()
   }
@@ -1892,12 +1903,11 @@ test('判断の画面: もう一度は task start を動かし、待っている
     b.seen.answers.push('もう一度動かす')
     task.acted = { exitCode: 0, stdout: 'task:\n  id: 110\n  status: Ready\n  waits_for: #109 (it starts by itself once they are done)\n', stderr: '' }
     panel.send({ type: 'act', action: 'retry', text: '' })
-    await eventually(() => task.calls.length === 3, 'read again')
+    await eventually(() => task.calls.length === 3 && panel.title === '#75 判断', 'the next card')
     assert.equal(b.seen.asked[0].text, '#110 Test kiro automation workflow をもう一度動かしますか?')
     assert.deepEqual(task.calls[1], { args: ['start', '110'], ms: 300_000 })
-    const done = panel.posted.find((m: any) => m.kind === 'done')
-    assert.match(done.text, /Ready にしました。まだ始まっていません\(待ち: #109\)$/)
-    assert.doesNotMatch(done.text, /始まりました/)
+    assert.match(panel.webview.html, /✓ #110 もう一度: 済み · Ready にしました。まだ始まっていません\(待ち: #109\)</)
+    assert.doesNotMatch(panel.webview.html, /始まりました/)
   } finally {
     b.stop()
   }
@@ -2135,28 +2145,29 @@ test('先読み: 読んでいる途中のカードを開くと、その答えを
 test('判断の画面: 読んでいる間に操作しても、操作より前に始めた読みの答えで上書きしない', async () => {
   const task = heldTask()
   const acts: string[][] = []
-  const b = start(async () => boardOf([['75', 'In review']]), NO_FILES, memento(), async (args, ms) =>
+  const b = start(async () => boardOf([['75', 'Ready']]), NO_FILES, memento(), async (args, ms) =>
     args[0] === 'show' ? task.exec(args, ms) : (acts.push(args), { exitCode: 0, stdout: 'ok\n', stderr: '' }))
   try {
-    await eventually(() => task.asked.length === 1)
-    task.asked[0].answer(answered('75'))
     await b.refresh()
     void b.seen.commands.get('taskHub.task.decide')!('75')
+    await eventually(() => task.asked.length === 1)
+    task.asked[0].answer(answered('75', 'Ready'))
+    await settle()
+    void b.seen.commands.get('taskHub.task.decide')!('75')
     await eventually(() => task.asked.length === 2 && READING.test(b.seen.panels[0]?.webview.html ?? ''))
-    b.seen.answers.push('承認する')
-    b.seen.panels[0].send({ type: 'act', action: 'approve', text: '' })
+    b.seen.panels[0].send({ type: 'act', action: 'note', text: 'x' })
     await eventually(() => task.asked.length === 3, 'read again after the action, not the read from before it')
-    assert.deepEqual(acts, [['merge', '75']])
-    task.asked[2].answer(answered('75', 'wait for merge'))
-    await eventually(() => /<span class="status">wait for merge</.test(b.seen.panels[0]?.webview.html ?? ''))
-    task.asked[1].answer(answered('75', 'In review')) // late
+    assert.deepEqual(acts, [['comment', '75', '-']])
+    task.asked[2].answer(answered('75', 'In progress'))
+    await eventually(() => /<span class="status">In progress</.test(b.seen.panels[0]?.webview.html ?? ''))
+    task.asked[1].answer(answered('75', 'Ready')) // late
     await settle()
     await settle()
-    assert.match(b.seen.panels[0].webview.html, /<span class="status">wait for merge</)
+    assert.match(b.seen.panels[0].webview.html, /<span class="status">In progress</)
     b.seen.panels[0].dispose()
     void b.seen.commands.get('taskHub.task.decide')!('75')
     await eventually(() => READING.test(b.seen.panels[1]?.webview.html ?? ''))
-    assert.match(b.seen.panels[1].webview.html, /<span class="status">wait for merge</) // nor in the copy
+    assert.match(b.seen.panels[1].webview.html, /<span class="status">In progress</) // nor in the copy
   } finally {
     b.stop()
   }
@@ -2165,7 +2176,9 @@ test('判断の画面: 読んでいる間に操作しても、操作より前に
 // media/decide.js run on the page the extension wrote, with just the DOM it uses. `state` stands for what VS Code keeps
 // for the tab (setState) while its html is replaced: it is given to the next page of the same tab.
 const unesc = (s: string) => s.replace(/&(lt|gt|quot|#39|amp);/g, (_, n) => ({ lt: '<', gt: '>', quot: '"', '#39': "'", amp: '&' })[n as string]!)
-const openPage = (html: string, tab: { state?: any }) => {
+// `y`: where the page before it was scrolled to. As VS Code and Kiro do (webview/browser/pre/index.html), a new page still at 0 is
+// scrolled there, before the page's own `load` listeners run. `max`: how far the page can scroll as its script runs.
+const openPage = (html: string, tab: { state?: any; y?: number }, max = Infinity) => {
   const on: Record<string, Array<(e: any) => void>> = {}
   const listen = (type: string, l: (e: any) => void) => { (on[type] ??= []).push(l) }
   const fire = (type: string, e: any = {}) => { for (const l of on[type] ?? []) l(e) }
@@ -2175,18 +2188,27 @@ const openPage = (html: string, tab: { state?: any }) => {
     dataset: { sent: area[1].match(/data-sent="(\d+)"/)?.[1] }, selectionStart: 0, selectionEnd: 0,
     setSelectionRange(a: number, z: number) { this.selectionStart = a; this.selectionEnd = z },
     focus() { document.activeElement = this }, addEventListener: listen }
-  const folds = [...html.matchAll(/<details data-fold="(\w+)"/g)].map(m => ({ dataset: { fold: m[1] }, open: false }))
+  const folds = [...html.matchAll(/<details data-fold="(\w+)"( open)?/g)].map(m => ({ dataset: { fold: m[1] }, open: Boolean(m[2]) }))
   document.body = { dataset: { card: html.match(/<body data-card="(\d+)"/)?.[1] } }
-  document.getElementById = (id: string) => id === 'box' ? box : { append() {} }
+  const line = (id: string) => {
+    const m = html.match(new RegExp(`<p id="${id}"[^>]*?(?: data-ms="(\\d+)")?>([^<]*)</p>`))
+    return m ? { dataset: { ms: m[1] }, textContent: unesc(m[2]) } : null
+  }
+  const lines: Record<string, any> = { flash: line('flash'), left: line('left') }
+  const buttons = [...html.matchAll(/data-act="(\w+)" data-off="(\d?)"( disabled)?/g)].map(m => ({ dataset: { act: m[1], off: m[2] }, disabled: Boolean(m[3]) }))
+  document.getElementById = (id: string) => id === 'box' ? box : id in lines ? lines[id] : { append() {} }
   document.createElement = () => ({})
-  document.querySelectorAll = (q: string) => q.startsWith('details') ? folds : []
+  document.querySelectorAll = (q: string) => q.startsWith('details') ? folds : q.startsWith('button') ? buttons : []
   const posted: any[] = []
-  const window: any = { scrollY: 0, scrollTo: (_: number, y: number) => { window.scrollY = y }, addEventListener: listen }
+  const window: any = { scrollY: 0, scrollTo: (_: number, y: number) => { window.scrollY = Math.min(y, max) }, addEventListener: listen }
+  const later: Array<{ fn: () => void; ms: number }> = [] // what waits a second or more; the rest runs at once
   runInNewContext(readFileSync(join(ROOT, 'media', 'decide.js'), 'utf8'), { document, window, clearTimeout: () => {},
-    setTimeout: (fn: () => void) => (fn(), 1), Element: class {}, HTMLInputElement: class {},
+    setTimeout: (fn: () => void, ms: number) => (ms >= 1000 ? later.push({ fn, ms }) : fn(), 1), Element: class {}, HTMLInputElement: class {},
     acquireVsCodeApi: () => ({ postMessage: (m: unknown) => posted.push(m), getState: () => tab.state,
       setState: (s: unknown) => { tab.state = JSON.parse(JSON.stringify(s)) } }) })
-  return { box, folds, window, document, posted, fire,
+  if (window.scrollY === 0) window.scrollY = tab.y ?? 0
+  fire('load')
+  return { box, folds, window, document, posted, fire, lines, buttons, later,
     type(text: string, at = text.length) {
       box.focus()
       box.value = text
@@ -2197,11 +2219,11 @@ const openPage = (html: string, tab: { state?: any }) => {
 }
 
 test('判断の画面: 描き直しても、同じカードなら文、カーソル、位置、開いた節が残り、別のカードには混ざらない。送った文は戻らない', async () => {
-  const task = fakeTask(id => showOf(id, 'In review', '2026-11-03T00:00:00Z'))
+  const task = fakeTask(id => showOf(id, id === '111' ? 'Ready' : 'In review', '2026-11-03T00:00:00Z'))
   const b = start(listRun, NO_FILES, memento(), task.exec)
   try {
     await b.refresh()
-    await b.seen.commands.get('taskHub.task.decide')!('75')
+    await b.seen.commands.get('taskHub.task.decide')!('111') // a card that stays in the tab after a note
     const panel = b.seen.panels[0]
     const tab: { state?: any } = {}
     const one = openPage(panel.webview.html, tab)
@@ -2223,21 +2245,481 @@ test('判断の画面: 描き直しても、同じカードなら文、カーソ
     assert.deepEqual(two.posted.filter(m => m.type === 'draft').map(m => m.text), ['書きかけの文 <b>']) // the extension has it too
     // another card's page, with what this tab kept
     await b.seen.commands.get('taskHub.task.decide')!('110')
-    const other = openPage(b.seen.panels[1].webview.html, { state: structuredClone(tab.state) })
+    const other = openPage(panel.webview.html, { state: structuredClone(tab.state) })
     assert.equal(other.box.value, '')
-    assert.equal(other.window.scrollY, 0)
+    assert.ok(other.window.scrollY <= 1)
     assert.equal(other.document.activeElement, null)
     assert.deepEqual(other.folds.filter(f => f.open), [])
+    await b.seen.commands.get('taskHub.task.decide')!('111')
     // sent: the page drawn next has an empty box, even when it is drawn before this page kept that
     const before = structuredClone(tab.state)
     panel.send({ type: 'act', action: 'note', text: two.box.value })
-    await eventually(() => panel.posted.at(-1)?.kind === 'done' && /に読んだ</.test(panel.webview.html))
+    const done = () => panel.posted.find((m: any) => m.kind === 'done')
+    await eventually(() => done() && /に読んだ</.test(panel.webview.html))
+    assert.equal(done().clear, true)
     assert.equal(openPage(panel.webview.html, { state: before }).box.value, '')
     // and what is typed after it was sent stays
-    two.fire('message', { data: panel.posted.at(-1) })
+    two.fire('message', { data: done() })
     assert.equal(two.box.value, '')
     two.type('次のメモ')
     assert.equal(openPage(panel.webview.html, tab).box.value, '次のメモ')
+  } finally {
+    b.stop()
+  }
+})
+
+// ---------- one tab, the next card, Backlog, a note on any card ----------
+
+// A board whose cards can change (`cards`), and a `task` whose `show` says each card's status now. `acted` answers the actions.
+const boardAndTask = (cards: Array<[string, string]>) => {
+  const live = { cards }
+  const task = fakeTask(id => showOf(id, live.cards.find(c => c[0] === id)?.[1] ?? 'Done', '2026-11-03T00:00:00Z').replaceAll('Test kiro automation workflow', `カード ${id}`))
+  const b = start(async () => boardOf(live.cards), NO_FILES, memento(), task.exec)
+  const waiting = cards.filter(([, s]) => /^(In review|wait for merge|Blocked)$/.test(s)).length
+  return { live, task, b, decide: (id: string) => b.seen.commands.get('taskHub.task.decide')!(id) as Promise<void>,
+    acts: () => task.calls.filter(c => c.args[0] !== 'show').map(c => c.args),
+    shows: (id: string) => task.calls.filter(c => c.args[0] === 'show' && c.args[1] === id).length,
+    async ready() {
+      await b.refresh()
+      await eventually(() => task.calls.length === waiting, 'read ahead')
+      await settle()
+    } }
+}
+
+test('次のカード: 承認が済むと、同じタブが次の判断を待つカードになり、「✓ 済み」を 8 秒出す。残りの数も出す', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review'], ['3', 'In review'], ['4', 'Backlog']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    assert.equal(panel.title, '#1 判断')
+    assert.match(panel.webview.html, /<p id="left"[^>]*>2 more to decide<\/p>/)
+    assert.doesNotMatch(panel.webview.html, /✓/)
+    t.b.seen.answers.push('承認する')
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.title === '#2 判断' && /に読んだ</.test(panel.webview.html), 'the next card')
+    assert.deepEqual(t.acts(), [['merge', '1']])
+    assert.equal(t.b.seen.panels.length, 1)
+    assert.equal(panel.disposed, false)
+    assert.match(panel.webview.html, /<h1>#2 カード 2<\/h1>/)
+    const page = openPage(panel.webview.html, {})
+    assert.equal(page.lines.flash.textContent, '✓ #1 承認: 済み')
+    const [gone] = page.later
+    assert.ok(gone.ms > 7000 && gone.ms <= 8000, `${gone.ms}`)
+    gone.fn()
+    assert.equal(page.lines.flash.textContent, '')
+    assert.deepEqual(t.b.seen.messages, []) // told in the page
+    // the last card goes round to the first; behind another tab, where the line would pass unseen, it is a notification too
+    await t.decide('3')
+    panel.visible = false
+    t.b.seen.answers.push('差し戻しする')
+    panel.send({ type: 'act', action: 'sendBack', text: '直す' })
+    await eventually(() => panel.title === '#1 判断', 'round to the top')
+    assert.match(panel.webview.html, /✓ #3 差し戻し: 済み/)
+    assert.doesNotMatch(panel.webview.html, /✓ #1/)
+    assert.deepEqual(t.b.seen.messages, ['✓ #3 差し戻し: 済み'])
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('次のカード: ほかに判断するカードがなければ、タブを閉じてボードに戻り、同じ 1 行を通知で出す', async () => {
+  const t = boardAndTask([['1', 'In review'], ['4', 'Backlog'], ['5', 'Ready']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    assert.match(panel.webview.html, />no other card to decide</)
+    t.b.seen.answers.push('承認する')
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.disposed, 'closed')
+    await settle()
+    assert.deepEqual(t.b.seen.messages, ['✓ #1 承認: 済み'])
+    assert.ok(t.b.seen.executed.some(e => e[0] === 'taskHub.board.show'))
+    assert.equal(t.b.seen.panels.length, 1)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('次のカード: 失敗したら同じカードのまま、task の出力を出し、文を残す', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    t.task.acted = { exitCode: 1, stdout: 'error: HTTP 502: Bad Gateway\n', stderr: '' }
+    t.b.seen.answers.push('差し戻しする')
+    panel.send({ type: 'act', action: 'sendBack', text: '大文字に' })
+    await eventually(() => panel.posted.at(-1)?.kind === 'failed')
+    await settle()
+    assert.equal(panel.title, '#1 判断')
+    assert.match(panel.posted.at(-1).text, /error: HTTP 502: Bad Gateway/)
+    assert.equal(panel.posted.at(-1).clear, false)
+    // the text and what task printed are there again after another card was in the tab
+    await t.decide('2')
+    assert.doesNotMatch(panel.webview.html, /大文字に|HTTP 502/)
+    await t.decide('1')
+    assert.match(panel.webview.html, /<textarea[^>]*>大文字に<\/textarea>/)
+    assert.match(panel.webview.html, /class="result failed">[\s\S]*HTTP 502/)
+    assert.deepEqual(t.b.seen.messages, [])
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('次のカード: 控えがなくても、結果の 1 行と「読んでいます」を先に出す', async () => {
+  const task = heldTask()
+  const b = start(async () => boardOf([['1', 'In review'], ['2', 'In review']]), NO_FILES, memento(), async (args, ms) =>
+    args[0] === 'show' ? task.exec(args, ms) : { exitCode: 0, stdout: 'ok\n', stderr: '' })
+  try {
+    await eventually(() => task.asked.length === 1)
+    task.asked[0].answer(answered('1'))
+    await eventually(() => task.asked.length === 2) // 2 is being read ahead: no answer yet
+    void b.seen.commands.get('taskHub.task.decide')!('1')
+    await eventually(() => /挨拶を足した/.test(b.seen.panels[0]?.webview.html ?? ''))
+    b.seen.answers.push('承認する')
+    b.seen.panels[0].send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => b.seen.panels[0].title === '#2 判断')
+    assert.match(b.seen.panels[0].webview.html, /✓ #1 承認: 済み/)
+    assert.match(b.seen.panels[0].webview.html, /<h1>#2 カード 2<\/h1>[\s\S]*読んでいます/)
+  } finally {
+    b.stop()
+  }
+})
+
+test('次のカード: 動かしたばかりのカードには、ボードを読み直すまで戻らず、数にも入れない。読み直すと数が変わる', async () => {
+  const cards: Array<[string, string]> = [['1', 'In review'], ['2', 'In review'], ['3', 'In review']]
+  const task = fakeTask(id => showOf(id, 'In review', '2026-11-03T00:00:00Z'))
+  let hold: Promise<void> | undefined
+  let let_go = () => {}
+  let live = cards
+  const b = start(async () => { await hold; return boardOf(live) }, NO_FILES, memento(), task.exec)
+  try {
+    await b.refresh()
+    await eventually(() => task.calls.length === 3)
+    await b.seen.commands.get('taskHub.task.decide')!('2')
+    const [panel] = b.seen.panels
+    hold = new Promise<void>(r => { let_go = r }) // `task list` does not answer from here on
+    const back = async (next: string) => {
+      b.seen.answers.push('差し戻しする')
+      panel.send({ type: 'act', action: 'sendBack', text: 'x' })
+      await eventually(() => panel.title === next && /に読んだ</.test(panel.webview.html), next)
+    }
+    await back('#3 判断')
+    assert.match(panel.webview.html, />1 more to decide</)
+    await back('#1 判断')
+    assert.match(panel.webview.html, />no other card to decide</) // 2 and 3 are moved, whatever the board as last read says
+    live = [['1', 'In review'], ['2', 'Ready'], ['3', 'In review'], ['9', 'Blocked']]
+    let_go()
+    await eventually(() => panel.posted.some((m: any) => m.type === 'left' && m.text === '2 more to decide'), 'the count follows the board')
+    const page = openPage(panel.webview.html, {})
+    page.fire('message', { data: { type: 'left', card: '1', text: '2 more to decide' } })
+    assert.equal(page.lines.left.textContent, '2 more to decide')
+  } finally {
+    b.stop()
+  }
+})
+
+test('次のカード: 操作のあとの task list が失敗しても、済んだカードには戻らず、数にも入れない。次に読めたら今のボードに合わせる', async () => {
+  const task = fakeTask(id => showOf(id, 'In review', '2026-11-03T00:00:00Z'))
+  let board: unknown = boardOf([['1', 'In review'], ['2', 'In review'], ['3', 'In review']])
+  const b = start(async () => board, NO_FILES, memento(), task.exec)
+  try {
+    await b.refresh()
+    await eventually(() => task.calls.length === 3)
+    await b.seen.commands.get('taskHub.task.decide')!('1')
+    const [panel] = b.seen.panels
+    board = { exitCode: 1, stdout: 'error: HTTP 502\n', stderr: '' }
+    for (const next of ['#2 判断', '#3 判断']) {
+      b.seen.answers.push('承認する')
+      panel.send({ type: 'act', action: 'approve', text: '' })
+      await eventually(() => panel.title === next && /に読んだ</.test(panel.webview.html), next)
+      for (let i = 0; i < 20; i++) await settle() // the board's read has failed by now
+    }
+    const page = openPage(panel.webview.html, {})
+    for (const m of panel.posted) page.fire('message', { data: m })
+    assert.equal(page.lines.left.textContent, 'no other card to decide')
+    board = boardOf([['1', 'wait for merge'], ['2', 'Ready'], ['3', 'In review']])
+    await b.refresh()
+    assert.equal(panel.posted.at(-1).text, '1 more to decide')
+  } finally {
+    b.stop()
+  }
+})
+
+test('次のカード: ほかの操作が動いているカードへは進まない。行の操作が動いているカードの画面のボタンは、動かさずにそう出す', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review'], ['3', 'In review'], ['4', 'Backlog']])
+  try {
+    await t.ready()
+    let finish = (_: unknown) => {}
+    t.task.acted = new Promise(resolve => { finish = resolve })
+    await t.decide('2')
+    const [panel] = t.b.seen.panels
+    t.b.seen.answers.push('差し戻しする')
+    panel.send({ type: 'act', action: 'sendBack', text: 'x' })
+    await eventually(() => t.acts().length === 1)
+    await t.decide('1')
+    assert.match(panel.webview.html, />1 more to decide</)
+    t.task.acted = { exitCode: 0, stdout: 'ok\n', stderr: '' }
+    t.b.seen.answers.push('承認する')
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.title === '#3 判断', 'not the one still running')
+    finish({ reason: '300 秒で終わらなかったので止めました' })
+    await eventually(() => t.b.seen.warnings.length === 1)
+    assert.deepEqual(t.b.seen.warnings, ['#2 差し戻し: 失敗。300 秒で終わらなかったので止めました'])
+    // the row's Start runs, and its card is opened
+    t.task.acted = new Promise(resolve => { finish = resolve })
+    t.b.seen.answers.push('始める')
+    const row = t.b.seen.commands.get('taskHub.task.start')!('4')
+    await eventually(() => t.acts().length === 3)
+    await t.decide('4')
+    panel.send({ type: 'act', action: 'note', text: 'メモ' })
+    await settle()
+    assert.equal(t.acts().length, 3)
+    assert.deepEqual([panel.posted.at(-1).kind, /ボードの行からの操作が動いています/.test(panel.posted.at(-1).text)], ['notrun', true])
+    finish({ exitCode: 0, stdout: 'task:\n  status: In progress\n', stderr: '' })
+    await row
+    assert.match(panel.webview.html, /<textarea[^>]*>メモ<\/textarea>/)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('次のカード: タブが後ろにあるうちに最後のカードが済むと、通知だけを出し、フォーカスをボードに移さない', async () => {
+  const t = boardAndTask([['1', 'In review']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    t.b.seen.answers.push('承認する')
+    panel.visible = false
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.disposed)
+    await settle()
+    assert.deepEqual(t.b.seen.messages, ['✓ #1 承認: 済み'])
+    assert.ok(!t.b.seen.executed.some(e => e[0] === 'taskHub.board.show'))
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('Backlog: 行を押すと Goal を先頭に出し、「承認(Ready)」は確かめたあとだけ task start を動かす。やめると動かない', async () => {
+  const t = boardAndTask([['1', 'In review'], ['4', 'Backlog']])
+  try {
+    await t.ready()
+    const row = t.b.view('Backlog 1')[0]
+    await t.b.seen.commands.get(row.command.command)!(...row.command.arguments)
+    const [panel] = t.b.seen.panels
+    assert.equal(panel.title, '#4 判断')
+    const html = panel.webview.html
+    assert.match(html, /<main>\s*<section class=""><h2>Goal<\/h2><div class="md"><pre>Goal<\/pre>/)
+    assert.deepEqual(buttonsOf(html), ['start', 'note'])
+    assert.match(html, /data-act="start"[^>]*>承認\(Ready\)<\/button>/)
+    assert.match(html, />1 more to decide</)
+    t.b.seen.answers.push(undefined)
+    panel.send({ type: 'act', action: 'start', text: '' })
+    await eventually(() => panel.posted.at(-1)?.kind === 'notrun')
+    assert.deepEqual(t.b.seen.asked, [{ text: '#4 カード 4 を始めますか?', detail: 'task start 4', choices: ['始める'] }]) // as the row's button asks
+    assert.deepEqual(t.acts(), [])
+    t.b.seen.answers.push('始める')
+    t.task.acted = { exitCode: 0, stdout: 'task:\n  id: 4\n  status: Ready\n  waits_for: #3 (it starts by itself once they are done)\n', stderr: '' }
+    panel.send({ type: 'act', action: 'start', text: '' })
+    await eventually(() => panel.title === '#1 判断', 'the next card to decide')
+    assert.deepEqual(t.acts(), [['start', '4']])
+    assert.match(panel.webview.html, /✓ #4 承認\(Ready\): 済み · Ready にしました。まだ始まっていません\(待ち: #3\)/)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('Ready と In progress: 本文とコメントを開いて出し、ボタンはメモだけ。メモのあとも同じカードにとどまり、読み直す', async () => {
+  for (const [status, group] of [['Ready', '待ち 1'], ['In progress', '実行中 1'], ['In progress › review', '実行中 1']]) {
+    const t = boardAndTask([['1', 'In review'], ['5', status]])
+    try {
+      await t.ready()
+      const row = t.b.view(group)[0]
+      await t.b.seen.commands.get(row.command.command)!(...row.command.arguments)
+      const [panel] = t.b.seen.panels
+      const html = panel.webview.html
+      assert.deepEqual(buttonsOf(html), ['note'], status)
+      assert.match(html, /<main>\s*<section class=""><h2>Goal<\/h2>/)
+      assert.match(html, /<details data-fold="comments" open>/)
+      assert.match(html, /Please add the key\./)
+      assert.match(html, /<summary>コメント 2 件<\/summary>/) // the last run's report is one of them
+      assert.doesNotMatch(html, /<h2>Summary|more to decide|自動レビュー/)
+      panel.send({ type: 'act', action: 'approve', text: '' })
+      panel.send({ type: 'act', action: 'start', text: '' })
+      await settle()
+      assert.deepEqual([t.acts(), t.b.seen.asked], [[], []])
+      const shows = t.shows('5')
+      panel.send({ type: 'act', action: 'note', text: '次はここを見て' })
+      await eventually(() => t.shows('5') === shows + 1 && /に読んだ</.test(panel.webview.html), 'read again')
+      await settle()
+      assert.deepEqual(t.acts(), [['comment', '5', '-']])
+      assert.equal(panel.title, '#5 判断')
+      assert.match(panel.webview.html, /class="result done"/)
+      assert.match(panel.webview.html, /<textarea[^>]*><\/textarea>/)
+      // a second note, at once: not dropped while the first one's reads go on
+      panel.send({ type: 'act', action: 'note', text: 'もう 1 つ' })
+      await eventually(() => t.acts().length === 2, 'the second note')
+    } finally {
+      t.b.stop()
+    }
+  }
+})
+
+test('1 つのタブ: 別の行を押すと中身が替わり、書きかけの文はカードごとに残る。前のページからの遅れた知らせは、今のカードに効かない', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    const tab: { state?: any } = {}
+    const one = openPage(panel.webview.html, tab)
+    one.type('1 への文')
+    await t.decide('2') // before the page told the text
+    assert.equal(t.b.seen.panels.length, 1)
+    assert.equal(panel.revealed, 1)
+    assert.equal(panel.title, '#2 判断')
+    const two = openPage(panel.webview.html, tab)
+    assert.equal(two.box.value, '')
+    for (const m of two.posted) panel.send(m) // the new page hands over what the old one had
+    panel.send({ type: 'act', card: '1', action: 'note', text: '1 への文' }) // a late press on the page of 1
+    panel.send({ type: 'tick', card: '1', item: 0, on: true })
+    await settle()
+    assert.deepEqual(t.acts(), [])
+    assert.deepEqual(t.b.globalState.writes, [])
+    panel.send({ type: 'draft', text: '2 への文' })
+    await t.decide('1')
+    assert.match(panel.webview.html, /<textarea[^>]*>1 への文<\/textarea>/)
+    panel.dispose() // the texts outlive the tab
+    await t.decide('2')
+    assert.equal(t.b.seen.panels.length, 2)
+    assert.match(t.b.seen.panels[1].webview.html, /<textarea[^>]*>2 への文<\/textarea>/)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('1 つのタブ: 操作の途中で別のカードに替えると、操作は最後まで動き、結果を通知で出し、開いているカードは動かさない', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review'], ['3', 'In review']])
+  try {
+    await t.ready()
+    const run = async (id: string, end: unknown) => {
+      let finish = (_: unknown) => {}
+      t.task.acted = new Promise(resolve => { finish = resolve })
+      await t.decide(id)
+      const n = t.acts().length
+      t.b.seen.answers.push('差し戻しする')
+      t.b.seen.panels[0].send({ type: 'act', action: 'sendBack', text: `${id} を直す` })
+      await eventually(() => t.acts().length === n + 1)
+      await t.decide('3')
+      finish(end)
+      await settle()
+      await settle()
+    }
+    const [failed, ok] = [{ exitCode: 1, stdout: 'error: HTTP 502\n', stderr: '' }, { exitCode: 0, stdout: 'ok\n', stderr: '' }]
+    await run('1', failed)
+    assert.deepEqual(t.b.seen.warnings, ['#1 差し戻し: 失敗。error: HTTP 502'])
+    await run('2', ok)
+    assert.deepEqual(t.b.seen.messages, ['✓ #2 差し戻し: 済み'])
+    const [panel] = t.b.seen.panels
+    assert.equal(panel.title, '#3 判断')
+    assert.doesNotMatch(panel.webview.html, /✓|HTTP 502/)
+    await t.decide('1')
+    assert.match(panel.webview.html, /<textarea[^>]*>1 を直す<\/textarea>/)
+    assert.match(panel.webview.html, /class="result failed">[\s\S]*HTTP 502/)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('1 つのタブ: 別のカードに替わると先頭から見せ、同じカードの描き直しでは位置が残る', async () => {
+  const t = boardAndTask([['1', 'In review'], ['2', 'In review']])
+  try {
+    await t.ready()
+    await t.decide('1')
+    const [panel] = t.b.seen.panels
+    const tab: { state?: any; y?: number } = {}
+    const one = openPage(panel.webview.html, tab)
+    one.window.scrollY = tab.y = 420
+    one.fire('scroll')
+    assert.equal(openPage(panel.webview.html, tab).window.scrollY, 420) // drawn again
+    const kept = structuredClone(tab)
+    await t.decide('2')
+    const top = (y: number) => assert.ok(y <= 1, `at the top, not at ${y}`) // 1: so that the IDE does not move it
+    top(openPage(panel.webview.html, tab).window.scrollY)
+    top(openPage(panel.webview.html, tab).window.scrollY) // drawn again before the page of 1 was gone (y is still its)
+    top(openPage(panel.webview.html, structuredClone(kept), 0).window.scrollY) // too short to scroll as its script ran
+    // the line shown while a card is read for the first time, and the card after it
+    const html = '<body data-card="2">\n<p class="notice">読んでいます</p>'
+    const waiting = structuredClone(kept)
+    top(openPage(html, waiting).window.scrollY)
+    top(openPage(panel.webview.html, waiting).window.scrollY)
+  } finally {
+    t.b.stop()
+  }
+})
+
+test('判断の画面: 操作より前に始めた task show が操作のあとに答えても、開き直したときに「読んだ」として出さず、読み直す', async () => {
+  const task = heldTask()
+  const b = start(async () => boardOf([['1', 'In review'], ['2', 'In review']]), NO_FILES, memento(), async (args, ms) =>
+    args[0] === 'show' ? task.exec(args, ms) : { exitCode: 0, stdout: 'ok\n', stderr: '' })
+  const old = () => ({ exitCode: 0, stderr: '', stdout: showOf('1', 'In review', '2026-11-03T00:00:00Z').replaceAll('挨拶を足した', '操作の前') })
+  const open = (id: string) => b.seen.commands.get('taskHub.task.decide')!(id) as Promise<void>
+  try {
+    for (const i of [0, 1]) {
+      await eventually(() => task.asked.length === i + 1)
+      task.asked[i].answer(answered(task.asked[i].id))
+    }
+    await settle()
+    void open('1')
+    await eventually(() => task.asked.length === 3 && READING.test(b.seen.panels[0]?.webview.html ?? ''))
+    b.seen.answers.push('差し戻しする')
+    b.seen.panels[0].send({ type: 'act', action: 'sendBack', text: 'x' })
+    await eventually(() => b.seen.panels[0].title === '#2 判断' && task.asked.length === 4)
+    void open('1') // the read from before the action has not answered: another one begins
+    await eventually(() => task.asked.length === 5)
+    assert.equal(task.asked[4].id, '1')
+    task.asked[2].answer(old())
+    await settle()
+    await settle()
+    const page = b.seen.panels[0]
+    assert.match(page.webview.html, READING)
+    assert.doesNotMatch(page.webview.html, /操作の前/)
+    void open('2')
+    await settle()
+    void open('1') // opened again after that answer: neither as read, nor as the copy
+    await eventually(() => page.title === '#1 判断' && READING.test(page.webview.html))
+    assert.doesNotMatch(page.webview.html, /操作の前/)
+    task.asked[4].answer(answered('1', 'Ready'))
+    await eventually(() => /<span class="status">Ready</.test(page.webview.html) && /に読んだ</.test(page.webview.html), 'what it is after the action')
+  } finally {
+    b.stop()
+  }
+})
+
+test('判断の画面: 失敗した操作より前に始めた読みの答えも使わず、開いているカードを読み直す', async () => {
+  const task = heldTask()
+  const b = start(async () => boardOf([['1', 'In review']]), NO_FILES, memento(), async (args, ms) =>
+    args[0] === 'show' ? task.exec(args, ms) : { exitCode: 1, stdout: 'error: stopped after it commented\n', stderr: '' })
+  try {
+    await eventually(() => task.asked.length === 1)
+    task.asked[0].answer(answered('1'))
+    await settle()
+    void b.seen.commands.get('taskHub.task.decide')!('1')
+    await eventually(() => task.asked.length === 2 && READING.test(b.seen.panels[0]?.webview.html ?? ''))
+    const [panel] = b.seen.panels
+    panel.send({ type: 'act', action: 'note', text: 'x' })
+    await eventually(() => panel.posted.at(-1)?.kind === 'failed')
+    assert.equal(task.asked.length, 2)
+    task.asked[1].answer(answered('1'))
+    await eventually(() => task.asked.length === 3, 'read again')
+    assert.match(panel.webview.html, READING)
+    task.asked[2].answer(answered('1'))
+    await eventually(() => /に読んだ</.test(panel.webview.html))
+    assert.match(panel.webview.html, /class="result failed"/)
   } finally {
     b.stop()
   }

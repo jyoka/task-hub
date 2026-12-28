@@ -75,7 +75,7 @@ flowchart LR
     <td width="50%" valign="top">
       <a href="docs/kiro-ide.md#10-ボードをサイドバーとステータスバーに出す拡張"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/kiro-board-dark.png"><img width="400" alt="The board in the Kiro sidebar, in Japanese: #14 Blocked with its reason, #12 In review with the verdict pass and PR #1 to click, and #13 running. The status bar reads 1 running, 1 waiting for review, 1 stopped." src="assets/media/kiro-board-light.png"></picture></a><br>
       <b>Board at your side</b><br>
-      See the board in a Claude Code pane, the Kiro sidebar, or <code>task list --watch</code>. In the Kiro sidebar you can also start, approve, and send back.
+      See the board in a Claude Code pane, the Kiro sidebar, or <code>task list --watch</code>. In the Kiro sidebar, press a card to read its Goal or report and approve it, send it back, or leave a note.
     </td>
     <td width="50%" valign="top">
       <a href="docs/usage.md#見え方と手元に残るもの"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/media/list-dark.png"><img width="400" alt="task list in a terminal: #12 Add a search box to the notes list is In review with the verdict pass, #13 is In progress with its agent, #14 is Blocked, and #15 waits in Backlog. All four are for you/notes-app." src="assets/media/list-light.png"></picture></a><br>
