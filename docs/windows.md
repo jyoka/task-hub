@@ -591,5 +591,5 @@ py -3 -m unittest tests.test_windows -v
 
 ### Windows に対応していないもの
 
-- herdr(作業ごとのタブ)
+- herdr と Rex のタブ(作業ごとのタブ)
 - Claude Code の task-board mod
