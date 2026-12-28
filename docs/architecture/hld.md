@@ -304,6 +304,8 @@ flowchart LR
     mark -- "最後の確認の時刻、止まっていそうか" --> panes
     panes["mod、Kiro の拡張<br/>1 分ごとに task list"] -- "90 秒以内なら" --> cache
     panes -- "古いときは 1 つの窓だけ" --> gh
+    show["task show<br/>(開いているカード)"] -- "90 秒以内なら" --> cache
+    show -- "Issue。開いていないカードなら全部のカードも" --> gh
     change["task-hub の変更<br/>set_status、task new など"] -- "印を付ける" --> stale[("board-cache.stale")]
     stale -. "これより前に読んだボードは使わない" .-> cache
 ```
