@@ -1,6 +1,7 @@
 // The task-hub board in Kiro IDE (or VS Code): a view in its own activity bar container, and a status bar entry.
 // No LLM: it runs `task list` (read only) when task-hub's own files change, and every minute, and shows what it printed,
 // with what those files (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
+// The cards waiting on you are read ahead with `task show` (src/decide.ts), so their decision view opens at once.
 // A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card waiting on you opens in the
 // decision view (src/decide.ts), whose buttons run `task merge`, `task send-back` and `task comment` when you press them.
 import * as vscode from 'vscode'
@@ -241,9 +242,11 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     void vscode.window.showInformationMessage(message)
   }
 
-  // One run at a time: the refresh button during a run waits for that run.
+  // One run at a time. What comes during a run is one more run after it, however often: the files changed (`again`), or
+  // the refresh button was pressed (`pressed`: that one asks GitHub, which reads what the files say too).
   let running: Promise<void> | undefined
-  let again = false // the files changed during the run: one more after it, however many changes
+  let again = false
+  let pressed = false
   let closed = false
   const refresh = (fresh = false): Promise<void> => running ??= Promise.resolve()
     .then(() => run(fresh))
@@ -256,16 +259,25 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
       try { more = detailsOf(board, files, now) } catch { /* the cards show without the details */ }
       await judge(files.metrics).catch(() => {})
       show(board, more)
+      if (board.error === '' && !closed) boardRead()
     })
     .finally(() => {
       running = undefined
-      if (!again || closed) return
-      again = false
-      void refresh()
+      if (closed || !(again || pressed)) return
+      const button = pressed
+      again = pressed = false
+      void refresh(button)
     })
   const changed = (): void => {
     if (running) again = true
     else void refresh()
+  }
+  // The refresh button: always a read of GitHub that starts after the press, and done when that read is.
+  const press = async (): Promise<void> => {
+    if (!running) return refresh(true)
+    pressed = true
+    await running
+    await running // the one after it, started as the first ended
   }
 
   show(null)
@@ -273,12 +285,12 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
   const unwatch = watchFiles(watchMs, changed)
   const timer = setInterval(() => void refresh(), EVERY_MS)
   const frames = setInterval(() => ship.tick(), FRAME_MS)
-  context.subscriptions.push(provider, view, bar, vscode.commands.registerCommand(REFRESH, () => refresh(true)),
+  context.subscriptions.push(provider, view, bar, vscode.commands.registerCommand(REFRESH, press),
     vscode.commands.registerCommand(OPEN, (url: string) => vscode.env.openExternal(vscode.Uri.parse(url))),
     vscode.window.registerWebviewViewProvider(SHIP, ship),
     { dispose: () => { closed = true; unwatch(); clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
-  registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(),
+  const boardRead = registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(),
     async () => (await read()).events, exec)
   void refresh()
 }

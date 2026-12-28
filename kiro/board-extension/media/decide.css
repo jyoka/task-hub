@@ -12,7 +12,8 @@ pre { white-space: pre-wrap; word-break: break-word; }
 .md pre, .md code { background: var(--vscode-textCodeBlock-background); }
 .md pre { padding: 6px 8px; }
 .md img { max-width: 100%; }
-.meta, .who, .notice { color: var(--vscode-descriptionForeground); margin: 2px 0; }
+.meta, .who, .notice, .read { color: var(--vscode-descriptionForeground); margin: 2px 0; }
+.read.failed { color: var(--vscode-errorForeground); }
 .status { color: var(--vscode-foreground); font-weight: 600; }
 .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; }
 .tools { margin-left: auto; display: flex; gap: 4px; }
