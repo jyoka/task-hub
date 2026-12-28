@@ -1,6 +1,6 @@
 //! The reader's decision view (View::Decide): what a person needs to decide on a card, in the order and the look of
 //! task-gpui's (gpui/src/main.rs, `decision_view`), as close as a terminal's 16 colors allow. The design is
-//! docs/architecture/designs/task-rs-decision-view.md. Read only: the ticks are kept in task-rs's own file, and the
+//! docs/architecture/designs/task-rs-decision-view.md. Its actions are in actions.rs. Read only here: the ticks are kept in task-rs's own file, and the
 //! only GitHub call from here is `gh pr view` (super::fetch_pr_diff).
 //!
 //! Every row is made here at the width of the screen (frames and the cursor's bar need it), so a line is a row. Each
