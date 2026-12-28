@@ -1105,6 +1105,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | Issue のコメント(task-rs の `COMMENTS_QUERY`、`comments(last: 100)`) | GraphQL(query だけ) | 1 前後(推測) | 人が `task-rs tui` で判断の画面か Issue を開いたとき 1 回、そこで `f` を押したとき |
 | PR の大きさ(task-rs の `fetch_pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個まで | 人が `task-rs tui` で PR のあるカードの判断の画面を開いたとき 1 回、レポートが別の PR を指したとき、そこで `f` を押したとき。別のスレッドで読み、画面は待たない |
 | `task merge <id>`、`task start <id>`、`task send-back <id> -`、`task comment <id> -`(task-rs の判断の画面。`comment` は Issue の表示からも。`rust/src/actions.rs` の `run`) | 子プロセス。自分のプロセスグループで動かすので、ターミナルを閉じても最後まで動く。標準入力は、差し戻しとメモでは文、ほかは空。文と出力は、名前を消した一時ファイル(読めるのは本人だけ)で受け渡す。5 分で止める(グループに TERM、2 秒後に KILL)。動かす `task` は `TASK_RS_TASK`、なければ PATH の `task` | それぞれのコマンドと同じ。成功したらボードの読み直し(task-rs の `fetch`: `ITEMS_QUERY` と、1 時間より古ければ `PROJECT_QUERY`)を 1 回。失敗したときとメモのあとは Issue のコメントを 1 回 | 人が `a`、`s`、`m` を押し、`y` で確かめたときだけ。一度に 1 つ |
+| `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない |
 | `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
 | `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ(`issue()` の `gh issue view` 1 回とボードの読み) | 人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
 | `task merge <id>`、`task send-back <id> -`、`task comment <id> -`、`task start <id>`、`task done <id>`(Kiro の拡張の判断の画面とボードの行) | 同じ子プロセス。文は標準入力。5 分で止める | それぞれのコマンドと同じ。済んだらボードの読み直し(`task list --max-age 0`)と `task show --json` を 1 回ずつ | 人がボタンを押して確かめたときだけ |
@@ -1455,7 +1456,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   自分のプロセスグループで 60 秒の長いテストを始めて待ち続け、再開ではその長いテストが残っているかを書いてから `ok` と同じに終わります(約束 17)
 - `tests/test_task.py`、`bench.py`、`durable_bench.py`、`live_board.py`、`media.py` は、環境から `REX_*`、`OSC7577_TOKEN`、`HERDR_*` を
   外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない。`TASK_REX` を
-  読む表示役はまだありません)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます
+  読むのは今は task-rs だけで、`bin/task` の表示役はまだ読みません)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます。
+  `tests/test_task_rs.py` も同じで、`OutsideDisplayTest` が確かめます
 - `tests/test_task.py` の `test_durable_runner_*`: B の実行役を `[agents] durable` と `[resume] durable` で動かす。モデルは
   pi-ai の faux provider(`durable/test/faux-agent.ts`。会話の記録だけから答えるので、kill -9 のあとの起動も同じに続く)。
   K1(エージェントのグループだけ)と K2(`task _run` ごと)で kill -9 して、In review まで続くことを確かめる。`durable/` を

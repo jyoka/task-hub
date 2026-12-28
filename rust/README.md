@@ -286,7 +286,8 @@ columns the details go under the board. The decision view is not in the `task-rs
   ```
 
   It runs the `task-rs` on your login shell's `PATH` (`--env PATH=...` did not change which one). `q` quits it and
-  closes the pane. This is not the [Rex block](../rex/README.md), a separate plugin.
+  closes the pane. An agent working in a Rex pane can run just `task-rs tui`: with no terminal of its own, it
+  [opens beside the agent](#the-tui) by itself. This is not the [Rex block](../rex/README.md), a separate plugin.
 - **iPad**: connect to the Mac that runs task-hub with SSH or mosh (Blink, for example) and type `task-rs tui`. The
   browser that `b` opens is the Mac's: tap the PR's URL instead, if your terminal opens links.
 
@@ -376,7 +377,14 @@ config, are not changed. The example follows Lazygit's
 Started inside [herdr](https://herdr.dev) but not on a terminal (by an agent such as Claude Code or Kiro),
 `task-rs tui` opens a herdr pane to the right of the one it was started from and runs there. This includes output on a
 terminal with no keys to read: stdin is not a terminal and there is no `/dev/tty`. Typed in a pane, it runs in that
-pane. `TASK_HERDR=0` turns the new pane off. With no terminal and no herdr, it stops with an error.
+pane. `TASK_HERDR=0` turns the new pane off.
+
+Inside [Rex](https://superlogical.com/rex) it does the same with a Rex block, in 40% of the width, and prints one line:
+`tui: opened in Rex <new block>, to the right of <block>`. In a herdr pane inside Rex, herdr is used. `TASK_REX=0` turns
+the new block off. If Rex does not open it, `task-rs tui` stops with Rex's error, and it never starts a Rex server.
+The `task-rs-v0.3.0` binary does not do this yet: [build from source](#build-from-source) for it.
+
+With no terminal and neither herdr nor Rex, it stops with an error.
 
 ## Install the binary (no Rust needed)
 
