@@ -2111,7 +2111,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
 
 pub fn run() {
     board_config(); // a missing config stops here, before the screen is taken over
-    if open_in_herdr_pane() {
+    if open_in_herdr_pane() || open_in_rex_block() {
         return;
     }
     if let Some(why) = no_terminal() {
@@ -2167,10 +2167,36 @@ fn open_in_herdr_pane() -> bool {
         .and_then(|v| v["result"]["pane"]["pane_id"].as_str().map(String::from))
         .unwrap_or_else(|| fail(&format!("herdr pane split gave no pane id: {}", split.trim()), "", 1));
     // the pane's shell has the herdr server's PATH, not ours: run this same binary by its path
-    let exe = env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "task-rs".into());
-    herdr_out(&["pane", "run", &new, &format!("'{}' tui", exe.replace('\'', "'\\''"))]);
+    herdr_out(&["pane", "run", &new, &format!("'{}' tui", this_binary().replace('\'', "'\\''"))]);
     super::out(&[format!("tui: opened in herdr pane {new}, to the right of {pane}")]);
     true
+}
+
+/// The same inside a Rex block: a new block to the right, in 40% of the width. herdr is asked first: a herdr pane inside
+/// Rex has both variables, and herdr is what the person sees. TASK_REX=0 turns this off. It never starts a Rex server,
+/// and `rex` itself gives up on one that does not answer (10 seconds).
+fn open_in_rex_block() -> bool {
+    let Some(block) = env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()) else { return false };
+    if env::var("TASK_REX").as_deref() == Ok("0") || no_terminal().is_none() {
+        return false;
+    }
+    // with no REX_BIN_DIR, the `rex` on PATH
+    let rex = Path::new(&env::var("REX_BIN_DIR").unwrap_or_default()).join("rex");
+    let split = Command::new(&rex)
+        .args(["--autostart=false", "split", "-b", &block, "--ratio", "40", "--", &this_binary(), "tui"])
+        .stdin(Stdio::null()).output();
+    let new = match split {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => fail(&format!("rex split failed: {}", String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("Error: ")), "", 1),
+        Err(e) => fail(&format!("could not run {}: {e}", rex.display()), "", 1),
+    };
+    super::out(&[format!("tui: opened in Rex {new}, to the right of {block}")]);
+    true
+}
+
+/// The path of this binary, to run the same one in a new pane.
+fn this_binary() -> String {
+    env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "task-rs".into())
 }
 
 #[cfg(test)]

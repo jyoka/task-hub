@@ -7,6 +7,8 @@ local board, runs/<id>.json, logs and real git worktrees. `lazygit` on PATH is a
 person through the terminal, and can change the board or exit with a code meanwhile. `gh` (TASK_GH) notes any call:
 the reader may ask it for an Issue's comments and a PR's size only, and the fake of IssueCommentsTest and
 DecisionViewTest answers that. `task` (TASK_RS_TASK) is missing, or the fake of ActionsTest, which notes how it ran.
+What herdr and Rex set in their panes is taken out of the environment, and TASK_REX=0 is set: run inside either, the
+tests never open a pane in the real one.
 Skipped without cargo, and on Windows (no PTY).
 """
 import calendar
@@ -23,6 +25,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -170,6 +173,11 @@ def snapshot(root):
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo to build task-rs")
 class TuiCase(unittest.TestCase):
     def setUp(self):
+        outside = unittest.mock.patch.dict(os.environ, {"TASK_REX": "0"})
+        outside.start()
+        self.addCleanup(outside.stop)
+        for name in [k for k in os.environ if k.startswith(test_task.OUTSIDE_DISPLAY)]:
+            del os.environ[name]
         self.binary = build()
         self.tmp = Path(tempfile.mkdtemp(prefix="task-rs-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -255,7 +263,7 @@ class TuiCase(unittest.TestCase):
     def env(self):
         return {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
                 "TASK_GH": str(self.tmp / "gh"), "TASK_RS_TASK": str(self.tmp / "task"), "LANG": "en_US.UTF-8",
-                "TMPDIR": str(self.tmp)}
+                "TMPDIR": str(self.tmp), "TASK_REX": "0"}
 
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
         """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
@@ -1886,13 +1894,43 @@ class SendBackEndToEndTest(TuiCase):
         self.assertEqual(self.quit(), 0)
 
 
-class HerdrPaneTest(TuiCase):
-    """`task-rs tui` started inside herdr with no terminal (by an agent): it opens a herdr pane to the right and runs
-    there. `herdr` (HERDR_BIN_PATH) is a fake that notes each call and answers `pane split` with a new pane's id."""
+class NoTerminalCase(TuiCase):
+    """`task-rs tui` started with no terminal, as an agent does. Rex is off (TASK_REX=0) unless a test turns it on."""
 
     def setUp(self):
         super().setUp()
         self.write_board(item(1, "one", "Ready"))
+
+    def env(self):
+        return {"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"), "TASK_REX": "0"}
+
+    def tui(self, **env):
+        return subprocess.run([str(self.binary), "tui"], cwd=self.repo, capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL, env={**self.env(), **env})
+
+    def tui_on_pty_without_tty(self, **env):
+        """stdout on a PTY but no terminal to read keys from: stdin not one and, in a new session, no /dev/tty, as when
+        an agent runs `task-rs tui` with its output on a pane. Returns (exit code, stdout, stderr)."""
+        master, slave = os.openpty()
+        p = subprocess.Popen([str(self.binary), "tui"], cwd=self.repo, stdin=subprocess.DEVNULL, stdout=slave,
+                             stderr=subprocess.PIPE, start_new_session=True, env={**self.env(), **env})
+        try:
+            out = read_pty_until_exit(master, p, 30)
+        finally:
+            os.close(slave)
+            os.close(master)
+        code = p.wait(timeout=30)
+        err = p.stderr.read().decode()
+        p.stderr.close()
+        return code, out.decode().replace("\r\n", "\n"), err
+
+
+class HerdrPaneTest(NoTerminalCase):
+    """Inside herdr: it opens a herdr pane to the right and runs there. `herdr` (HERDR_BIN_PATH) is a fake that notes
+    each call and answers `pane split` with a new pane's id."""
+
+    def setUp(self):
+        super().setUp()
         self.herdr_calls = self.tmp / "herdr-calls"
         herdr = self.tmp / "herdr"
         herdr.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{self.herdr_calls}"\n'
@@ -1903,29 +1941,8 @@ class HerdrPaneTest(TuiCase):
         herdr.chmod(0o755)
         self.herdr = herdr
 
-    def tui(self, **env):
-        return subprocess.run([str(self.binary), "tui"], cwd=self.repo, capture_output=True, text=True, timeout=30,
-                              stdin=subprocess.DEVNULL,
-                              env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                   "HERDR_BIN_PATH": str(self.herdr), **env})
-
-    def tui_on_pty_without_tty(self, **env):
-        """stdout on a PTY but no terminal to read keys from: stdin not one and, in a new session, no /dev/tty, as when
-        an agent runs `task-rs tui` with its output on a pane. Returns (exit code, stdout, stderr)."""
-        master, slave = os.openpty()
-        p = subprocess.Popen([str(self.binary), "tui"], cwd=self.repo, stdin=subprocess.DEVNULL, stdout=slave,
-                             stderr=subprocess.PIPE, start_new_session=True,
-                             env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                  "HERDR_BIN_PATH": str(self.herdr), **env})
-        try:
-            out = read_pty_until_exit(master, p, 30)
-        finally:
-            os.close(slave)
-            os.close(master)
-        code = p.wait(timeout=30)
-        err = p.stderr.read().decode()
-        p.stderr.close()
-        return code, out.decode().replace("\r\n", "\n"), err
+    def env(self):
+        return {**super().env(), "HERDR_BIN_PATH": str(self.herdr)}
 
     def calls(self):
         return self.herdr_calls.read_text().splitlines() if self.herdr_calls.exists() else []
@@ -1970,6 +1987,94 @@ class HerdrPaneTest(TuiCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: herdr pane split failed: no such pane", r.stdout)  # task-rs says errors on stdout
         self.assertEqual(len(self.calls()), 1)
+
+
+class RexPaneTest(NoTerminalCase):
+    """Inside Rex: it opens a Rex block to the right and runs there. `rex` (in REX_BIN_DIR) is a fake that notes each
+    argument of a call and answers `split` with the new block's id, as Rex Server 1.1 does."""
+
+    def setUp(self):
+        super().setUp()
+        self.rex_calls = self.tmp / "rex-calls"
+        bin_dir = self.tmp / "rex bin"
+        bin_dir.mkdir()
+        rex = bin_dir / "rex"
+        rex.write_text(f'#!/bin/sh\n{{ printf "[%s]" "$@"; echo; }} >> "{self.rex_calls}"\n'
+                       '[ -n "$REX_FAIL" ] && { echo "Error: block target \\"b1\\" not found" >&2; exit 3; }\n'
+                       'echo block:b9\n')
+        rex.chmod(0o755)
+        self.pane = {"REX_BLOCK": "b1", "REX_BIN_DIR": str(bin_dir), "TASK_REX": "1"}
+        self.split = f"[--autostart=false][split][-b][b1][--ratio][40][--][{self.binary}][tui]"
+
+    def calls(self):
+        return self.rex_calls.read_text().splitlines() if self.rex_calls.exists() else []
+
+    def test_with_no_terminal_it_opens_a_block_to_the_right_and_runs_the_same_binary_there(self):
+        r = self.tui(**self.pane)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "tui: opened in Rex block:b9, to the right of b1\n")
+        self.assertEqual(self.calls(), [self.split])
+        self.assertFalse(self.gh_calls.exists())
+
+    def test_with_output_on_a_pty_but_no_terminal_to_read_it_opens_a_block_too(self):
+        code, out, err = self.tui_on_pty_without_tty(**self.pane)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out, "tui: opened in Rex block:b9, to the right of b1\n")
+        self.assertEqual(self.calls(), [self.split])
+
+    def test_task_rex_0_and_no_rex_block_leave_rex_alone(self):
+        for env in ({"TASK_REX": "0"}, {"REX_BLOCK": ""}):
+            with self.subTest(env):
+                r = self.tui(**{**self.pane, **env})
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("error: the TUI needs a terminal, and stdout is not one", r.stdout)
+                self.assertNotIn("panicked", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_a_failing_rex_is_an_error_not_a_hang(self):
+        r = self.tui(**self.pane, REX_FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('error: rex split failed: block target "b1" not found', r.stdout)
+        self.assertEqual(self.calls(), [self.split])  # once: no second try
+
+    def test_a_rex_that_is_not_there_is_an_error(self):
+        r = self.tui(**{**self.pane, "REX_BIN_DIR": str(self.tmp / "gone")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"error: could not run {self.tmp}/gone/rex: ", r.stdout)
+
+    def test_on_a_terminal_it_runs_there(self):
+        with unittest.mock.patch.object(self, "env", lambda: {**TuiCase.env(self), **self.pane}):
+            self.start()
+        self.assertEqual(self.quit(), 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_in_herdr_inside_rex_it_opens_a_herdr_pane_unless_that_is_off(self):
+        herdr = self.tmp / "herdr"
+        herdr.write_text('#!/bin/sh\necho \'{"result":{"pane":{"pane_id":"p9"}}}\'\n')
+        herdr.chmod(0o755)
+        both = {**self.pane, "HERDR_PANE_ID": "p1", "HERDR_BIN_PATH": str(herdr)}
+        self.assertEqual(self.tui(**both).stdout, "tui: opened in herdr pane p9, to the right of p1\n")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.tui(**both, TASK_HERDR="0").stdout, "tui: opened in Rex block:b9, to the right of b1\n")
+
+
+@unittest.skipIf(WINDOWS, "needs a PTY")
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo to build task-rs")
+class OutsideDisplayTest(unittest.TestCase):
+    def test_no_environment_here_has_what_rex_or_herdr_set_in_their_panes(self):
+        pane = {"REX_BLOCK": "b1", "REX_SERVER": "unix:///tmp/rex.sock", "REX_BIN_DIR": "/opt/rex",
+                "OSC7577_TOKEN": "token", "HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}
+        for case in (TuiCase, NoTerminalCase, SendBackEndToEndTest):
+            with self.subTest(case.__name__), unittest.mock.patch.dict(os.environ, pane):
+                os.environ.pop("TASK_REX", None)
+                test = case()
+                self.addCleanup(test.doCleanups)
+                test.setUp()
+                for env in (test.env(), dict(os.environ)):
+                    self.assertEqual([k for k in env if k.startswith(test_task.OUTSIDE_DISPLAY)], [])
+                    self.assertEqual(env.get("TASK_REX"), "0")
+                test.doCleanups()
+                self.assertEqual(os.environ["REX_BLOCK"], "b1")  # back for the others
 
 
 class DetailsGateTest(TuiCase):
@@ -2077,7 +2182,7 @@ class ClosedPipeTest(TuiCase):
         try:
             return subprocess.run([str(self.binary), *args], cwd=self.tmp, timeout=30, stdin=subprocess.DEVNULL,
                                   env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                       "TASK_WATCH_ONCE": "1"}, **pipes)
+                                       "TASK_REX": "0", "TASK_WATCH_ONCE": "1"}, **pipes)
         finally:
             os.close(w)
 
