@@ -10,7 +10,7 @@ of task-hub and is not installed by `task update`.
 | `task-rs fetch` | Copies the open cards from GitHub to the local board, once. Reads only |
 | `task-rs list --fetch` | `fetch`, then `list`. If the fetch fails, it shows the local board |
 | `task-rs events [--only "In review,Blocked"]` | The last 20 events, like `task events` |
-| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter, `d` and `l` read a task's Issue, diff or log full screen. `g` opens Lazygit in a task's worktree |
+| `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
 
 `task-rs list` leaves out three things `task list` can show: when `task watch` last checked the board, usage limits
 (the `limit:` line and the cards they hold back), and the notice of a newer task-hub.
@@ -18,8 +18,8 @@ of task-hub and is not installed by `task update`.
 The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/task` also reads and writes. So:
 
 - `task-rs list` shows it at any age, and prints its age on stderr.
-- GitHub is read only when you ask: `task-rs fetch` or `list --fetch`, and in the TUI `f` or opening an Issue (for its
-  comments). All of them only read. (`sync`, the 0.1 name, still works.)
+- GitHub is read only when you ask: `task-rs fetch` or `list --fetch`, and in the TUI `f` or opening a card (for its
+  Issue's comments and its PR's size). All of them only read. (`sync`, the 0.1 name, still works.)
 - Nothing syncs to GitHub, and nothing needs to: the local board is only a copy. Change the board on GitHub or with
   `task new`, `task start` and `task done`.
 - `task list` (when its copy is old) and `task` also refresh it, and a running `task watch` refreshes it every minute.
@@ -31,8 +31,8 @@ The local board is `~/.local/state/task-hub/board-cache.json`, the file `bin/tas
 
 - **The board**, for choosing a task: the cards with what needs you first, the selected card's details, and the
   newest events.
-- **The reader**, for reading one task: its Issue (the Goal and the comments), its diff, or its agent's log, over the
-  whole terminal.
+- **The reader**, for reading one task: its decision view (the report, to decide from), its Issue (the Goal and the
+  comments), its diff, or its agent's log, over the whole terminal.
   Only a one-line header (the view, the task, where you are) and the keys at the bottom stay.
 
 Both redraw when the local files change. The board is read only. `g` hands the terminal to Lazygit, which is not
@@ -43,7 +43,8 @@ read only (see below).
 | Key | What it does |
 |---|---|
 | ↑ ↓ (or j k) | Move between cards |
-| Enter | Read the Issue: its Goal from the local copy, then its comments from GitHub |
+| Enter | On an In review, Blocked, wait for merge or Backlog card: the decision view (below). On any other card: the Issue |
+| i | Read the Issue: its Goal from the local copy, then its comments from GitHub |
 | d | Read the diff: all the task changed in its worktree since its base branch, committed or not (while the worktree exists) |
 | l | Read the run's log |
 | PgUp, PgDn (or Space) | Scroll the details |
@@ -97,13 +98,14 @@ The reader stays on the task you opened it on. No key in it selects another card
 | PgUp, PgDn (or Space) | Scroll one screen |
 | Home, End | The beginning, the end |
 | ← → | Scroll the diff sideways. Its lines are not wrapped or cut: the header shows the column |
-| Enter, d, l | Switch to the Issue, the diff, the log. Each keeps its place while the reader is open |
+| i, d, l | Switch to the Issue, the diff, the log. Each keeps its place while the reader is open |
+| Enter | On the diff or the log: the decision view, or the Issue of a card that has none, as on the board |
 | n, p | On the Issue: the next, the previous heading: a comment's, or a section's in an open comment. A comment's rule or a section's heading goes to the top, and the heading gets the cursor |
 | Enter, o | On the Issue, with the cursor on a comment's or a section's heading: open or close that comment or section. With no heading on screen, Enter does nothing and `o` is `task open` as on the board |
 | a | On the Issue: open all the sections of the open comments, or close them all when all are open. The heading under the cursor stays where it is on screen |
 | g | Lazygit in this task's worktree, as on the board. Quitting it brings back the same view at the same place |
-| b, o, f | As on the board, for this task (`o` on a heading opens or closes it instead). On the Issue, `f` also reads its comments again |
-| Esc | Back to the board, on the same card |
+| b, o, f | As on the board, for this task (`o` on a heading opens or closes it instead). On the Issue, `f` also reads its comments again, and on the decision view also the PR's size |
+| Esc | Back to the decision view when you came from it, else to the board, on the same card |
 | q | Quit task-rs, as on the board |
 
 The Issue and the log wrap long lines, and every row of a long line can be scrolled to. The header shows the rows on
@@ -126,10 +128,43 @@ wider than the Issue has its widest columns cut (`…`); a table with too many c
 The reader turns on the terminal's mouse reports so that the wheel scrolls. To select text with the mouse there, hold
 Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the mouse to the terminal.
 
+### The decision view
+
+Enter on an In review, Blocked, wait for merge or Backlog card opens what you need to decide on it, in the order and
+the look of task-gpui's decision view. It only reads: approve, send back or comment with `task merge`, `task start`,
+`task send-back` and `task comment`.
+
+From the top:
+
+- the card's status, how many other cards wait for a decision (In review, Blocked, wait for merge), the automated
+  review's verdict with its counts, the PR, and the PR's size (`3 files, +120 −40`)
+- the PR's changed files (folded)
+- on a Backlog card, its Goal: there is no report yet
+- `## Blocked` in a red frame, the Summary, How to check it yourself in a cyan frame
+- Please review as a checklist
+- Details with the automated review, the Learning route, and the comments, oldest first (all folded)
+
+| Key | What it does |
+|---|---|
+| n, p | The next, the previous checklist item or folded section. A cyan `▌` marks the one the keys act on |
+| x | Tick or untick the checklist item |
+| Enter, o | Open or close the folded section. On a checklist item, Enter does nothing and `o` is `task open` |
+| i, d, l | The Issue, the diff, the log. Esc comes back to the decision view |
+| b | Open the PR this view names |
+| f | Fetch the board, and read the comments and the PR's size again |
+
+The ticks are for you, on this machine: they are kept in `~/.local/state/task-hub/task-rs/checks.json` and sent
+nowhere. They belong to one report, so a newer report starts with none. task-gpui keeps its own ticks.
+
+Opening the view reads GitHub twice at most, in the background: the Issue's comments (as on the Issue, below) and one
+`gh pr view` for the PR's size. When the report names another PR than the run on this machine did, that PR's size is
+read too. The PR's size is not kept: without GitHub, the view says so in one line and shows the rest from the copy of
+the comments.
+
 ### Live updates in the reader
 
 The reader reads its task again when the local files change, as the board does. It calls GitHub only for the Issue's
-comments (below). Your place stays where it is: a reload does not move it.
+comments (below) and the PR's size (above). Your place stays where it is: a reload does not move it.
 
 - **The log** opens at its end and follows new output while you are at the bottom (the header says `following`).
   Scroll up and it stops following (`paused, End follows`): new output is added below without moving what you read.
@@ -150,8 +185,8 @@ The comments are not on the local board: `board-cache.json` is shared with `bin/
 minute, and comments would make that read heavier. task-rs reads them itself, from GitHub, with one call that only
 reads (the newest 100):
 
-- when the reader shows the Issue for the first time (Enter on the board, or Enter in the reader), and
-- when you press `f` on the Issue.
+- when the reader shows the Issue or the decision view for the first time, and
+- when you press `f` on either.
 
 Reloads and other keys do not read them again. The read runs in the background: the reader stays usable, and the
 comments appear when it is done.

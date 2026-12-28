@@ -1,9 +1,10 @@
 //! `task-rs tui`: a live, read-only view of the local board, the runs on this machine, and the events.
-//! Two screens: the board, to choose a task, and the reader, its Issue, diff or log over the whole terminal.
-//! It reads only local files and redraws when they change. GitHub is read only when the user presses `f`, and for the
-//! comments of an Issue opened in the reader.
+//! Two screens: the board, to choose a task, and the reader, its decision view (decision.rs), Issue, diff or log over
+//! the whole terminal. It reads only local files and redraws when they change. GitHub is read only when the user
+//! presses `f`, and for the comments of a card opened in the reader and the size of its PR.
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
 
+use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
 use super::markdown::{heading_line, markdown_lines, QUOTE};
 use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
@@ -37,7 +38,7 @@ const WHEEL: isize = 3; // rows per notch of the mouse wheel
 const SIDEWAYS: usize = 8; // columns per ← or → in the diff
 const TEXT_MAX: u16 = 100; // the Issue's widest rows, so that its lines stay easy to read in a wide terminal
 
-fn color(status: &str) -> Color {
+pub(super) fn color(status: &str) -> Color {
     match status {
         "In review" => Color::Green,
         "Blocked" => Color::Red,
@@ -89,7 +90,7 @@ fn local_time(stamp: &str, offset: i64) -> String {
 }
 
 /// Seconds since 1970 in local time: "13:09" today and "10-09 13:09" before, or, with `year`, "2026-10-09 13:09".
-fn local_at(at: f64, offset: i64, year: bool) -> String {
+pub(super) fn local_at(at: f64, offset: i64, year: bool) -> String {
     let local = |t: f64| t as i64 + offset;
     let (day, today) = (local(at).div_euclid(86400), local(now()).div_euclid(86400));
     let secs = local(at).rem_euclid(86400);
@@ -183,6 +184,7 @@ enum View {
     Issue,
     Diff,
     Log,
+    Decide,
 }
 
 impl View {
@@ -191,7 +193,13 @@ impl View {
             View::Issue => "Issue",
             View::Diff => "Diff",
             View::Log => "Log",
+            View::Decide => "Decide",
         }
+    }
+
+    /// Made of the Issue's comments, in lines at most TEXT_MAX wide.
+    fn has_comments(self) -> bool {
+        matches!(self, View::Issue | View::Decide)
     }
 
     /// The diff keeps its columns (←→ scroll it); the Issue and the log wrap.
@@ -234,7 +242,7 @@ fn hang(text: &str) -> usize {
 /// words of letters and digits only at a space, unless one is wider than a row. No row starts with "、", "。" or a
 /// closing bracket. The rows after the first start under the text: past the line's indent and list mark. A quote's
 /// bar is on every row.
-fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width {
         return vec![line.clone()];
     }
@@ -519,10 +527,22 @@ fn handoff_lines(t: &Target, title: &str) -> Vec<Line<'static>> {
 
 /// An Issue's comments in the reader: the copy read last, and the read from GitHub under way or why it failed.
 #[derive(Default)]
-struct Comments {
-    saved: Value, // {"fetched_at", "total", "comments"}, from GitHub or task-rs's own file; Null: none yet
-    reading: Option<Receiver<Result<Value, String>>>,
-    error: String,
+pub(super) struct Comments {
+    pub(super) saved: Value, // {"fetched_at", "total", "comments"}, from GitHub or task-rs's own file; Null: none yet
+    pub(super) reading: Option<Receiver<Result<Value, String>>>,
+    pub(super) error: String,
+}
+
+/// Where the comments shown came from, or why there are none, and whether that is a failure.
+pub(super) fn comments_note(c: &Comments, offset: i64) -> (String, bool) {
+    let at = c.saved["fetched_at"].as_f64().map(|at| local_at(at, offset, false));
+    match (c.reading.is_some(), c.error.as_str(), at) {
+        (true, _, None) => ("reading them from GitHub…".into(), false),
+        (true, _, Some(at)) => (format!("reading them from GitHub…; meanwhile the copy read at {at}"), false),
+        (_, "", Some(at)) => (format!("read from GitHub at {at}; f reads them again"), false),
+        (_, e, None) => (format!("could not read the comments: {e}"), true),
+        (_, e, Some(at)) => (format!("could not read the comments: {e}; the copy read at {at}"), true),
+    }
 }
 
 /// A heading the reader's Issue opens and closes, a comment's or a section's in one: its line, the key that keeps it
@@ -554,17 +574,12 @@ fn issue_lines(t: &Task, age: f64, comments: Option<&Comments>, offset: i64, wid
     let Some(c) = comments else { return (lines, heads, folds) };
     let list = c.saved["comments"].as_array().map_or(&[][..], Vec::as_slice);
     let total = c.saved["total"].as_u64().map_or(list.len(), |n| n as usize);
-    let at = c.saved["fetched_at"].as_f64().map(|at| local_at(at, offset, false));
+    let read = c.saved["fetched_at"].is_f64();
     lines.push(Line::default());
-    lines.push(Line::from(if at.is_some() { format!("Comments ({total})") } else { "Comments".into() }).bold().underlined());
-    lines.push(match (c.reading.is_some(), c.error.as_str(), at.as_deref()) {
-        (true, _, None) => Line::from("reading them from GitHub…").dim(),
-        (true, _, Some(at)) => Line::from(format!("reading them from GitHub…; meanwhile the copy read at {at}")).dim(),
-        (_, "", Some(at)) => Line::from(format!("read from GitHub at {at}; f reads them again")).dim(),
-        (_, e, None) => Line::from(format!("could not read the comments: {e}")).yellow(),
-        (_, e, Some(at)) => Line::from(format!("could not read the comments: {e}; the copy read at {at}")).yellow(),
-    });
-    if at.is_some() && total == 0 {
+    lines.push(Line::from(if read { format!("Comments ({total})") } else { "Comments".into() }).bold().underlined());
+    let (note, failed) = comments_note(c, offset);
+    lines.push(if failed { Line::from(note).yellow() } else { Line::from(note).dim() });
+    if read && total == 0 {
         lines.push(Line::from("no comments").dim());
     }
     if total > list.len() {
@@ -697,7 +712,7 @@ pub(super) fn cols(s: &str) -> usize {
 }
 
 /// The text cut to `max` columns, with "…" where it was cut.
-fn clip(s: &str, max: usize) -> String {
+pub(super) fn clip(s: &str, max: usize) -> String {
     if cols(s) <= max {
         return s.to_string();
     }
@@ -773,13 +788,14 @@ fn untitled<'a>(markdown: &'a str, kind: &str) -> &'a str {
     }
 }
 
-/// The full-screen reader: one task's Issue, diff or log. It stays on the task it opened on, by id: the arrows scroll
+/// The full-screen reader: one task's decision view, Issue, diff or log.
+/// It stays on the task it opened on, by id: the arrows scroll
 /// it, and a task that leaves the local board stays shown from its last copy, never replaced by another.
 struct Reader {
     task: Task, // as last seen on the local board
     gone: bool, // the task is no longer on the local board
     view: View,
-    pos: [Pos; 3], // each view's place, kept when switching between them, on reloads and across Lazygit
+    pos: [Pos; 4], // each view's place, kept when switching between them, on reloads and across Lazygit
     lines: Vec<Line<'static>>,
     rows: Option<(u16, Vec<usize>, usize)>, // screen rows of each line at a width, and the widest line
     stale: bool,                            // the lines changed since: rows are of the ones before
@@ -790,23 +806,26 @@ struct Reader {
     bottom: usize, // the last top row that still fills the body, at the last draw
     right: usize,  // the last first column (the diff), at the last draw
     size: (u16, u16), // the body's width and height at the last draw
-    comments: Option<Comments>, // the Issue's comments; None until the Issue is first shown
+    comments: Option<Comments>, // the Issue's comments; None until the Issue or the decision view is first shown
     offset: i64,
     age: f64,                       // the local board's age at the last fill
     heads: Vec<Head>,               // the Issue's comment and section headings, in its lines
     folds: Vec<(String, bool)>,     // every section of the open comments, and whether it is open: `a` acts on them
     cursor: Option<usize>,          // the heading on screen that Enter and `o` open or close, as an index in heads
     opened: HashMap<String, bool>,  // comments and sections opened or closed by hand, kept while the reader is open
-    issue_width: u16,               // the width the Issue's lines were made for
+    issue_width: u16,               // the width the Issue's or the decision view's lines were made for
+    decide: Decide,                 // the decision view's PR size, ticks, cursor and place
+    decided: bool,                  // the decision view was shown: Esc goes back to it from the other views
+    problem: Option<String>,        // for the status line
 }
 
 impl Reader {
     fn new(task: Task, view: View, offset: i64) -> Self {
         let log = Pos { follow: true, ..Pos::default() }; // the log opens at its end
-        Reader { task, gone: false, view, pos: [Pos::default(), Pos::default(), log], lines: vec![], rows: None, stale: true,
-                 log_path: String::new(), log_from: 0, log_seen: None, page: 1, bottom: 0, right: 0, size: (0, 0),
+        Reader { task, gone: false, view, pos: [Pos::default(), Pos::default(), log, Pos::default()],
+                 lines: vec![], rows: None, stale: true, log_path: String::new(), log_from: 0, log_seen: None, page: 1, bottom: 0, right: 0, size: (0, 0),
                  comments: None, offset, age: 0.0, heads: vec![], folds: vec![], cursor: None, opened: HashMap::new(),
-                 issue_width: TEXT_MAX }
+                 issue_width: TEXT_MAX, decide: Decide::default(), decided: false, problem: None }
     }
 
     /// Reads the Issue's comments from GitHub in the background (one call), showing the copy read last meanwhile.
@@ -815,7 +834,13 @@ impl Reader {
         if c.reading.is_some() {
             return;
         }
-        let (issues, number) = (board_config().2, self.task.num);
+        // an Err, not an end (board_config): that would leave the terminal in raw mode
+        let issues = match try_board_config() {
+            Ok((_, _, issues)) => issues,
+            Err(e) => return c.error = e,
+        };
+        self.decide.issues = issues.clone();
+        let number = self.task.num;
         if c.saved.is_null() {
             c.saved = saved_comments(&issues, number);
         }
@@ -843,11 +868,12 @@ impl Reader {
     }
 
     /// Makes the view's lines again from the task as it is now: the local Issue and its comments, the worktree, the
-    /// log file. The Issue's comments are read from GitHub the first time it is shown, and only then.
+    /// log file. The Issue's comments are read from GitHub the first time it or the decision view is shown, and only then.
     fn fill(&mut self, age: f64) {
-        if self.view == View::Issue && self.comments.is_none() {
+        if self.view.has_comments() && self.comments.is_none() {
             self.read_comments();
         }
+        self.decide.leave(self.pos[View::Decide as usize].top);
         self.age = age;
         self.heads.clear();
         self.folds.clear();
@@ -857,6 +883,14 @@ impl Reader {
                 let (lines, heads, folds) = issue_lines(t, age, self.comments.as_ref(), self.offset,
                                                         self.issue_width as usize, &self.opened);
                 (self.heads, self.folds) = (heads, folds);
+                lines
+            }
+            View::Decide => {
+                self.decided = true;
+                let lines = self.decide.lines(t, self.comments.as_ref(), self.offset, self.issue_width as usize);
+                if let Some(top) = self.decide.back() {
+                    self.pos[View::Decide as usize].top = top;
+                }
                 lines
             }
             View::Diff => diff_lines(t),
@@ -892,14 +926,39 @@ impl Reader {
         p.follow = log && p.top >= bottom;
     }
 
-    /// The Issue's comment heading under the cursor, if one is on screen.
+    /// Enter and `o` have something to open or close: the cursor is on a heading of the Issue, or on a folded
+    /// section of the decision view.
     fn on_head(&self) -> bool {
-        self.view == View::Issue && self.cursor.is_some_and(|i| i < self.heads.len())
+        match self.view {
+            View::Issue => self.cursor.is_some_and(|i| i < self.heads.len()),
+            View::Decide => self.decide.on_fold(),
+            _ => false,
+        }
+    }
+
+    /// Where Enter goes, on the board and from the diff or the log.
+    fn first_view(task: &Task) -> View {
+        if opens_decision(&task.status) { View::Decide } else { View::Issue }
+    }
+
+    /// Ticks or unticks the checklist item under the cursor.
+    fn tick(&mut self) {
+        if self.view != View::Decide {
+            return;
+        }
+        if let Some(saved) = self.decide.tick(&self.task.id) {
+            self.problem = saved.err();
+            self.fill(self.age);
+        }
     }
 
     /// Opens or closes the comment or section under the cursor. Nothing above it changes, so it stays where it is on
     /// screen.
     fn toggle(&mut self) {
+        if self.view == View::Decide {
+            self.decide.toggle();
+            return self.fill(self.age);
+        }
         let Some(h) = self.cursor.and_then(|i| self.heads.get(i)).filter(|_| self.view == View::Issue) else { return };
         self.opened.insert(h.key.clone(), !h.open);
         self.fill(self.age);
@@ -936,6 +995,11 @@ impl Reader {
     /// comment's rule, a section's heading itself. With no cursor, to the first heading below the top row (or the last
     /// one above it).
     fn jump(&mut self, forward: bool) {
+        if self.view == View::Decide {
+            let top = &mut self.pos[View::Decide as usize].top;
+            *top = self.decide.jump(forward, *top, self.page);
+            return;
+        }
         let Some((_, rows, _)) = self.rows.as_ref().filter(|_| self.view == View::Issue) else { return };
         let row = |line: usize| rows.iter().take(line).sum::<usize>();
         let top = self.pos[View::Issue as usize].top;
@@ -973,7 +1037,10 @@ impl Reader {
             KeyCode::Right => self.sideways(SIDEWAYS as isize),
             KeyCode::Left => self.sideways(-(SIDEWAYS as isize)),
             KeyCode::Enter if self.on_head() => self.toggle(),
-            KeyCode::Enter => self.switch(View::Issue, age),
+            KeyCode::Enter if self.view.has_comments() => {}
+            KeyCode::Enter => self.switch(Self::first_view(&self.task), age),
+            KeyCode::Char('i') => self.switch(View::Issue, age),
+            KeyCode::Char('x') => self.tick(),
             KeyCode::Char('n') => self.jump(true),
             KeyCode::Char('p') => self.jump(false),
             KeyCode::Char('a') => self.toggle_all(),
@@ -984,20 +1051,20 @@ impl Reader {
     }
 
     fn draw(&mut self, f: &mut Frame, head: Rect, body: Rect) {
-        // the Issue is at most TEXT_MAX wide; its rules and tables are made for the width it has
-        let body = if self.view == View::Issue { Rect { width: body.width.min(TEXT_MAX), ..body } } else { body };
-        if self.view == View::Issue && self.issue_width != body.width {
+        // the Issue and the decision view are at most TEXT_MAX wide; their rules and tables are made for that width
+        let body = if self.view.has_comments() { Rect { width: body.width.min(TEXT_MAX), ..body } } else { body };
+        // a new size keeps the reader at the end when it was there, else on the line it showed at the top
+        let resized = (body.width, body.height) != self.size;
+        let at_end = resized && self.bottom > 0 && self.pos[self.view as usize].top >= self.bottom;
+        if self.view.has_comments() && self.issue_width != body.width {
             self.issue_width = body.width;
             self.fill(self.age);
         }
         let (width, height, wrap) = (body.width, body.height as usize, self.view.wraps());
         let p = &mut self.pos[self.view as usize];
-        // a new size keeps the reader at the end when it was there, else on the line it showed at the top
-        let resized = (width, body.height) != self.size;
-        let at_end = resized && self.bottom > 0 && p.top >= self.bottom;
         if self.stale || self.rows.as_ref().map_or(true, |(w, _, _)| *w != width) {
             let rows = screen_rows(&self.lines, width, wrap);
-            if p.width != 0 && p.width != width {
+            if p.width != 0 && p.width != width && self.view != View::Decide { // it keeps its place itself: fill()
                 // its rows at the width it was last shown at: kept, or counted again after a switch
                 p.top = match &self.rows {
                     Some((w, old, _)) if *w == p.width => same_place(old, &rows, p.top),
@@ -1039,12 +1106,30 @@ impl Reader {
         if self.right > 0 {
             right.push(format!(" col {} of {} ", p.left + 1, widest).dim());
         }
+        let title = format!(" #{} {}", self.task.id, self.task.title);
+        if let Some(c) = self.comments.as_ref().filter(|_| self.view == View::Decide) {
+            // in the room the title leaves, or half the row; a failure is said in full in the text
+            let (note, failed) = comments_note(c, self.offset);
+            let taken = self.view.name().len() + 4 + right.iter().map(Span::width).sum::<usize>();
+            let room = (head.width as usize).saturating_sub(taken + cols(&title).min(head.width as usize / 2));
+            let note = clip(if failed { "could not read the comments" } else { &note }, room);
+            if room >= 20 {
+                right.insert(0, if failed { format!(" {note} ").yellow() } else { format!(" {note} ").dim() });
+            }
+        }
         let right = Line::from(right);
         let [left, right_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)])
             .areas(head);
-        let title = format!(" #{} {}", self.task.id, self.task.title);
-        f.render_widget(Line::from(vec![format!(" {} ", self.view.name()).bold().reversed(), title.bold()]), left);
+        let name = format!(" {} ", self.view.name()).bold().reversed();
         f.render_widget(right, right_area);
+        if self.view == View::Decide {
+            f.render_widget(Line::from(vec![name.clone(), clip(&title, left.width as usize - name.width().min(left.width as usize))
+                .bold().cyan()]), left);
+            self.decide.look(p.top, height);
+            f.render_widget(Paragraph::new(self.decide.rows(&self.lines, p.top, height)), body);
+            return;
+        }
+        f.render_widget(Line::from(vec![name, title.bold()]), left);
         draw_rows(f, body, &self.lines, rows, wrap, p.top, p.left, mark);
     }
 }
@@ -1111,13 +1196,21 @@ impl App {
         self.selected.select(at.map(|i| i.min(self.board.len().saturating_sub(1))));
         self.seen = Self::files();
         self.loaded_at = now();
-        if let Some(r) = &mut self.reader {
+        if let Some(mut r) = self.reader.take() {
             match self.board.iter().find(|t| t.id == r.task.id) {
                 Some(t) => (r.task, r.gone) = (t.clone(), false),
                 None => r.gone = true,
             }
+            self.tell(&mut r);
             r.fill(self.age); // made again, from the worktree and the log as they are now
+            self.reader = Some(r);
         }
+    }
+
+    /// What the decision view shows of the rest of the board: how many other cards wait, and the PR of the run here.
+    fn tell(&self, r: &mut Reader) {
+        r.decide.left = self.board.iter().filter(|t| decides(&t.status) && t.id != r.task.id).count();
+        r.decide.run_pr = self.pr_of(&r.task).unwrap_or_default();
     }
 
     fn current(&self) -> Option<&Task> {
@@ -1152,9 +1245,10 @@ impl App {
         if Self::files() != self.seen || now() - self.loaded_at >= 15.0 {
             self.reload();
         }
-        // the log on screen, as soon as it grows; the Issue's comments, once read
+        // the log on screen, as soon as it grows; the Issue's comments and the PR's size, once read
         if let Some(r) = &mut self.reader {
-            if r.comments_read() && r.view == View::Issue {
+            let (comments, size) = (r.comments_read(), r.decide.size_read());
+            if (comments && r.view.has_comments()) || (size && r.view == View::Decide) {
                 r.fill(self.age);
             }
             if r.view == View::Log && !r.task.log.is_empty() && log_stamp(&r.task.log) != r.log_seen {
@@ -1169,6 +1263,7 @@ impl App {
             return self.warn("no card selected".into());
         };
         let mut r = Reader::new(t, view, self.offset);
+        self.tell(&mut r);
         r.fill(self.age);
         self.reader = Some(r);
     }
@@ -1198,9 +1293,14 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Esc => self.close(),
+            KeyCode::Esc => match self.reader.as_mut().filter(|r| r.decided && r.view != View::Decide) {
+                Some(r) => r.switch(View::Decide, self.age),
+                None => self.close(),
+            },
             KeyCode::Char('b') => {
-                let url = self.focused().map(|t| self.pr_of(t).unwrap_or_else(|| t.url.clone())).unwrap_or_default();
+                // the decision view opens the PR it names
+                let shown = self.reader.as_ref().filter(|r| r.view == View::Decide).and_then(|r| r.decide.pr());
+                let url = shown.or_else(|| self.focused().map(|t| self.pr_of(t).unwrap_or_else(|| t.url.clone()))).unwrap_or_default();
                 self.status = open_url(&url);
             }
             // on a comment's heading in the reader's Issue, `o` opens or closes it (as Enter does)
@@ -1232,9 +1332,12 @@ impl App {
                 });
                 self.fetching = Some(rx);
                 self.status = "fetching from GitHub (read only)…".into();
-                // in the reader on an Issue, its comments too
-                if let Some(r) = self.reader.as_mut().filter(|r| r.view == View::Issue) {
+                // in the reader on an Issue, its comments too; on the decision view, also the PR's size
+                if let Some(r) = self.reader.as_mut().filter(|r| r.view.has_comments()) {
                     r.read_comments();
+                    if r.view == View::Decide {
+                        r.decide.read_size();
+                    }
                     r.fill(self.age);
                 }
             }
@@ -1243,6 +1346,9 @@ impl App {
                 let age = self.age;
                 if let Some(r) = &mut self.reader {
                     r.key(code, age);
+                    if let Some(problem) = r.problem.take() {
+                        self.warn(problem);
+                    }
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -1255,7 +1361,8 @@ impl App {
             }
             KeyCode::PageDown | KeyCode::Char(' ') => self.details = self.details.saturating_add(self.details_page),
             KeyCode::PageUp => self.details = self.details.saturating_sub(self.details_page),
-            KeyCode::Enter => self.read(View::Issue),
+            KeyCode::Enter => self.read(self.current().map_or(View::Issue, Reader::first_view)),
+            KeyCode::Char('i') => self.read(View::Issue),
             KeyCode::Char('d') => self.read(View::Diff),
             KeyCode::Char('l') => self.read(View::Log),
             _ => {}
@@ -1285,11 +1392,18 @@ impl App {
     fn draw(&mut self, f: &mut Frame) {
         let status = if self.error.is_empty() { self.status.clone() } else { format!("error: {}", self.error) };
         let keys = match &self.reader {
+            // Enter on a card to decide opens the decision view
+            None if self.current().is_some_and(|t| opens_decision(&t.status)) => KEYS.replace("⏎ issue", "⏎ decide  i issue"),
             None => KEYS.to_string(),
             Some(r) => {
                 let sideways = if r.view == View::Diff { "←→ sideways  " } else { "" };
-                let issue = if r.view == View::Issue { "n p comment/section  ⏎ o open/close  a all sections" } else { "⏎ issue" };
-                format!("↑↓ jk scroll  {sideways}PgUp/PgDn/Space page  Home/End  {issue}  d diff  l log  g lazygit  \
+                let own = match r.view {
+                    View::Issue => "n p comment/section  ⏎ o open/close  a all sections",
+                    View::Decide => "n p item/section  x check  ⏎ o open/close  i issue",
+                    _ if Reader::first_view(&r.task) == View::Decide => "⏎ decide  i issue",
+                    _ => "i issue",
+                };
+                format!("↑↓ jk scroll  {sideways}PgUp/PgDn/Space page  Home/End  {own}  d diff  l log  g lazygit  \
                          b browser  Esc back  q quit")
             }
         };
@@ -1969,5 +2083,58 @@ mod tests {
         let (_, body) = shows(&mut r, &mut term);
         assert!(body[1].starts_with("▸ Report") && !body.iter().any(|l| l.contains("確かめたこと")), "{body:#?}");
         assert!(r.heads.len() == 5 && r.folds.is_empty());
+    }
+
+    /// A reader on the decision view of a card with this report, its comments read already and no PR (no gh).
+    fn decision(status: &str, report: &str) -> Reader {
+        let mut r = Reader::new(Task { status: status.into(), ..task("goal") }, View::Decide, 0);
+        let mut c = comments(&["PERSON-TEXT", report]);
+        c.saved["key"] = serde_json::json!(["o/r", 5]);
+        (r.comments, r.decide.issues) = (Some(c), "o/r".into());
+        r.fill(0.0);
+        r
+    }
+
+    #[test]
+    fn the_decision_view_keeps_its_place_across_a_resize_a_reload_and_another_view() {
+        let long = "日本語の長い文が行の幅いっぱいまで埋まってから折り返される。".repeat(4);
+        let summary: Vec<String> = (1..=20).map(|n| format!("- line {n:02} {long}")).collect();
+        let report = format!("<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n{}\n\n## Please review\n\n- item A\n- item B\n",
+                             summary.join("\n"));
+        let mut r = decision("In review", &report);
+        let mut term = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let (header, body) = draw(&mut r, &mut term);
+        assert!(header.starts_with(" Decide  #5 Alpha") && header.contains("read from GitHub at"), "{header}");
+        assert!(body[0].starts_with("   In review   no other card to decide  no PR"), "{body:#?}");
+        while !draw(&mut r, &mut term).1[0].contains("line 07") {
+            r.key(KeyCode::Down, 0.0);
+        }
+        // the same line at the top: at another width, after a reload, and back from the diff
+        let mut wide = Terminal::new(TestBackend::new(90, 14)).unwrap();
+        assert!(draw(&mut r, &mut wide).1[0].contains("line 07"));
+        r.fill(0.0);
+        assert!(draw(&mut r, &mut wide).1[0].contains("line 07"));
+        r.key(KeyCode::Char('d'), 0.0);
+        draw(&mut r, &mut term);
+        r.key(KeyCode::Enter, 0.0); // a card to decide: Enter goes to the decision view, not to the Issue
+        assert!(r.view == View::Decide && draw(&mut r, &mut term).1[0].contains("line 07"));
+        // n brings the first item on screen with the cursor on it, p from there has nowhere to go
+        r.key(KeyCode::Char('n'), 0.0);
+        let (_, body) = draw(&mut r, &mut term);
+        assert!(body.last().unwrap().starts_with("▌ ☐ item A"), "{body:#?}");
+        r.key(KeyCode::Char('p'), 0.0);
+        assert_eq!(draw(&mut r, &mut term).1, body);
+        r.key(KeyCode::End, 0.0);
+        let (_, end) = draw(&mut r, &mut term);
+        assert!(end.last().unwrap().starts_with("  ────"), "{end:#?}");
+        assert!(draw(&mut r, &mut wide).1.last().unwrap().starts_with("  ────"), "it stays at the end");
+    }
+
+    #[test]
+    fn enter_opens_the_decision_view_of_the_cards_to_decide_only() {
+        for (status, view) in [("In review", View::Decide), ("Blocked", View::Decide), ("wait for merge", View::Decide),
+                               ("Backlog", View::Decide), ("Ready", View::Issue), ("In progress", View::Issue), ("Done", View::Issue)] {
+            assert!(Reader::first_view(&Task { status: status.into(), ..task("") }) == view, "{status}");
+        }
     }
 }
