@@ -66,6 +66,8 @@ Rex のペインで `task new`(エージェントの `/task`、`/chief` も同�
 | ボードを Rex の block で開く | `rex block new jyoka.task-hub.board` | 承認、差し戻し、メモを、その場でできるため |
 
 - task-rs は別に入れます([rust/README.md](../rust/README.md#install-the-binary-no-rust-needed))
+- Rex の中のエージェントには「`task-rs tui` を動かして」と頼めます。端末のないところから起動すると、エージェントの block の右に自分で開きます。
+  開かせないときは `TASK_REX=0` を付けます。`task-rs-v0.3.0` のバイナリにはまだないので、ソースからビルドします
 - block は試作で、Rex Server 1.1(今はプレビュー版だけ)が要ります。入れ方、キー、外し方は [rex/README.md](../rex/README.md) にあります
 
 ### 実行を止める

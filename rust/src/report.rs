@@ -5,7 +5,6 @@
 //! Copied from task-gpui's gpui/src/report.rs, with its tests, so that both split a report the same way: change them
 //! together. The ticks alone differ: task-rs's own file, with the board's key. The report format is
 //! docs/task-format.md's; bin/task_hub.py's digest() reads the same parts. Nothing here calls GitHub.
-#![allow(dead_code)] // no screen uses these yet: remove with the decision view (View::Decide)
 
 use super::{read_json, state};
 use serde_json::{json, Value};

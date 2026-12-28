@@ -1,20 +1,25 @@
 //! task-rs: a local-first Rust copy of `task list`, `task list --watch` and `task events`, for comparing speed and
 //! memory with bin/task. It reads the same local files (config.ini, board-cache.json, runs/, events.jsonl, and for the
-//! TUI's details readiness.json) and prints the same lines. It calls GitHub only when the user asks (`task-rs fetch`, `list --fetch`, an Issue opened
-//! in the TUI for its comments), and then only reads. Experimental: not part of task-hub, see rust/README.md.
+//! TUI's details readiness.json) and prints the same lines. It calls GitHub only when the user asks (`task-rs fetch`, `list --fetch`, a card opened
+//! in the TUI for its comments and its PR's size), and then only reads. Experimental: not part of task-hub, see rust/README.md.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::io::{self, Write};
 use std::{env, fs, thread};
 
+mod actions;
 mod art;
 mod decide;
+mod decision;
 mod gate;
+mod markdown;
 mod report;
+mod text_box;
 mod tui;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION"); // task-rs's own version, not task-hub's
@@ -224,20 +229,31 @@ fn load_local() -> Result<(Vec<Value>, f64, bool), String> {
 
 // ---------- fetch: the only GitHub calls, and only when asked ----------
 
-fn graphql(query: &str, vars: &[(&str, &str, bool)]) -> Result<Value, String> {
+/// What `gh` prints, or the last line of its error. Every GitHub call of task-rs goes through here.
+fn gh<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<u8>, String> {
     let gh = env::var("TASK_GH").unwrap_or_else(|_| "gh".into());
-    let mut cmd = Command::new(gh);
-    cmd.args(["api", "graphql", "-f", &format!("query={query}")]);
-    for (k, v, number) in vars { // -F sends an int as a number (an Int! variable)
-        cmd.args([if *number { "-F" } else { "-f" }, &format!("{k}={v}")]);
-    }
-    let o = cmd.output().map_err(|e| format!("cannot run gh: {e}"))?;
+    let o = Command::new(gh).args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run gh: {e}"))?;
     if !o.status.success() {
         let err = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).to_string();
         return Err(err.trim().lines().last().unwrap_or("gh failed").to_string());
     }
-    let v: Value = serde_json::from_slice(&o.stdout).map_err(|e| format!("gh printed no JSON: {e}"))?;
+    Ok(o.stdout)
+}
+
+fn graphql(query: &str, vars: &[(&str, &str, bool)]) -> Result<Value, String> {
+    let mut args: Vec<String> = ["api", "graphql", "-f"].map(String::from).into();
+    args.push(format!("query={query}"));
+    for (k, v, number) in vars { // -F sends an int as a number (an Int! variable)
+        args.extend([if *number { "-F" } else { "-f" }.to_string(), format!("{k}={v}")]);
+    }
+    let v: Value = serde_json::from_slice(&gh(&args)?).map_err(|e| format!("gh printed no JSON: {e}"))?;
     Ok(v["data"].clone())
+}
+
+/// Reads a PR's changed files and line counts from GitHub (one call, reads only). `pr` is its URL: no repository
+/// needs to be checked out here.
+fn fetch_pr_diff(pr: &str) -> Result<report::PrDiff, String> {
+    report::parse_pr_diff(&gh(&["pr", "view", pr, "--json", "files,additions,deletions,changedFiles"])?)
 }
 
 /// The Project's id and the field names as spelled on the board: from board-meta.json (bin/task's), else GitHub.

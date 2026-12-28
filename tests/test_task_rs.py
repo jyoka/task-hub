@@ -1,14 +1,18 @@
 """task-rs tui, driven the way a person does, in a real terminal (a PTY): `g` (Lazygit in the selected task's worktree)
-and the full-screen reader (Enter, d, l).
+and the full-screen reader (Enter, i, d, l).
 
 Each test builds task-rs (cargo, debug) once, then runs `task-rs tui` in a PTY with a temporary HOME: a config, a
 local board, runs/<id>.json, logs and real git worktrees. `lazygit` on PATH is a fake that records where and how it ran
 (working directory, arguments, whether its stdin and stdout are a terminal, the terminal's mode), talks to the
 person through the terminal, and can change the board or exit with a code meanwhile. `gh` (TASK_GH) notes any call:
-the reader may ask it for an Issue's comments only, and IssueCommentsTest's fake answers that.
+the reader may ask it for an Issue's comments and a PR's size only, and the fake of IssueCommentsTest and
+DecisionViewTest answers that. `task` (TASK_RS_TASK) is missing, or the fake of ActionsTest, which notes how it ran.
+What herdr and Rex set in their panes is taken out of the environment, and TASK_REX=0 is set: run inside either, the
+tests never open a pane in the real one.
 Skipped without cargo, and on Windows (no PTY).
 """
 import calendar
+import codecs
 import hashlib
 import json
 import os
@@ -21,6 +25,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +36,8 @@ if not WINDOWS:
     import pty
     import struct
     import termios
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_task  # its fakes; the module, not the class, so that its tests do not run here again
 
 ENTER_ALT, LEAVE_ALT, SHOW_CURSOR = "\x1b[?1049h", "\x1b[?1049l", "\x1b[?25h"
 ROWS, COLS = 40, 140
@@ -166,6 +173,11 @@ def snapshot(root):
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo to build task-rs")
 class TuiCase(unittest.TestCase):
     def setUp(self):
+        outside = unittest.mock.patch.dict(os.environ, {"TASK_REX": "0"})
+        outside.start()
+        self.addCleanup(outside.stop)
+        for name in [k for k in os.environ if k.startswith(test_task.OUTSIDE_DISPLAY)]:
+            del os.environ[name]
         self.binary = build()
         self.tmp = Path(tempfile.mkdtemp(prefix="task-rs-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -248,10 +260,14 @@ class TuiCase(unittest.TestCase):
 
     # ---------- the terminal ----------
 
+    def env(self):
+        return {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
+                "TASK_GH": str(self.tmp / "gh"), "TASK_RS_TASK": str(self.tmp / "task"), "LANG": "en_US.UTF-8",
+                "TMPDIR": str(self.tmp), "TASK_REX": "0"}
+
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
         """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
-        env = {"HOME": str(self.home), "PATH": self.path, "TERM": "xterm-256color", "LG": str(self.lg),
-               "TASK_GH": str(self.tmp / "gh"), "LANG": "en_US.UTF-8", "TMPDIR": str(self.tmp)}
+        env = self.env()
         argv = [str(self.binary), "tui"]
         if then_stty:
             argv = ["/bin/sh", "-c", f'"$0" tui; echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
@@ -264,6 +280,7 @@ class TuiCase(unittest.TestCase):
             finally:
                 os._exit(127)
         self.pid, self.fd, self.screen = pid, fd, Screen(rows, cols)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.wait_screen("needs you")
 
     def read(self, seconds):
@@ -278,7 +295,7 @@ class TuiCase(unittest.TestCase):
                 break
             if not chunk:
                 break
-            text = chunk.decode("utf-8", "replace")
+            text = self.decoder.decode(chunk)  # a character cut by the read waits for its other bytes
             self.out += text
             self.screen.feed(text)
             return True
@@ -317,6 +334,15 @@ class TuiCase(unittest.TestCase):
         """The confirmation's text and its border's titles, its wrapped lines joined again."""
         text = re.sub(r"[│─┌┐└┘]", " ", self.screen.text(rows=POPUP[:2], cols=POPUP[2:]))
         return re.sub(r"\s+", " ", text).strip()
+
+    def click(self, text):
+        """Clicks where text starts on the screen (each cell of the grid is a column; "" is a wide one's second)."""
+        for row, cells in enumerate(self.screen.grid):
+            at = "".join(cells).find(text)
+            if at >= 0:
+                starts = [len("".join(cells[:col])) for col in range(len(cells))]
+                return self.press(click(row, starts.index(at)))
+        self.fail(f"{text!r} is not on the screen:\n{self.screen.text()}")
 
     def settle(self, seconds=1.0):
         end = time.time() + seconds
@@ -582,13 +608,18 @@ UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
 PGUP, PGDN, HOME, END = "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"
 
 
+def click(row, col):
+    """A left click on this cell (from 0): the button's press and release, as SGR reports count from 1."""
+    return f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m"
+
+
 def with_body(it, body):
     it["content"]["body"] = body
     return it
 
 
 class ReaderTest(TuiCase):
-    """The full-screen reader in a small terminal: Enter, d and l open the selected task's Issue, diff and log over
+    """The full-screen reader in a small terminal: i, d and l open the selected task's Issue, diff and log over
     the whole screen; arrows, pages, Home, End and the wheel scroll it and never change the task; Esc goes back."""
 
     SMALL = (20, 80)
@@ -638,7 +669,7 @@ class ReaderTest(TuiCase):
 
     def test_issue_opens_full_screen_and_every_wrapped_word_is_reachable(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         self.settle(0.5)  # the whole screen drawn
         self.assertIn("#5 Alpha", self.header())
@@ -664,7 +695,7 @@ class ReaderTest(TuiCase):
 
     def test_arrows_and_jk_scroll_the_reader_and_never_change_the_task(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         for key in (DOWN, "j") * 3:  # past the title, the link and the heading above it
             self.press(key)
@@ -693,7 +724,7 @@ class ReaderTest(TuiCase):
         self.wait_screen(" Board ")
         self.assertIn("\x1b[?1000l", self.out[self.mark:])  # the board leaves the mouse to the terminal again
         self.assertIn("▶ #5", self.screen.text())
-        self.assertIn("⏎ issue", self.status())
+        self.assertIn("i issue", self.status())
         self.assertEqual(self.quit(), 0)
 
     def test_the_diff_shows_all_lines_and_scrolls_sideways_to_the_end_of_a_wide_line(self):
@@ -785,7 +816,7 @@ class ReaderTest(TuiCase):
 
     def test_a_view_resized_away_comes_back_at_the_same_words(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(PGDN)
         self.press(PGDN)
@@ -794,7 +825,7 @@ class ReaderTest(TuiCase):
         self.press("l")
         self.wait_screen("Log", self.header)
         self.resize(20, 120)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         now = int(self.body().split()[0][1:])
         # within a long line the place is kept in proportion: up to 2 rows (40 words at 120 columns) off
@@ -823,7 +854,7 @@ class ReaderTest(TuiCase):
     def test_enter_d_l_switch_the_reader_and_keep_each_position(self):
         self.log.write_text("".join(f"log line {n:03}\n" for n in range(1, 301)))
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(END)
         self.wait_screen("last line of the Issue")
@@ -831,7 +862,7 @@ class ReaderTest(TuiCase):
         self.wait_screen("log line 300")
         self.press("d")
         self.wait_screen("Diff", self.header)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("Issue", self.header)
         self.wait_screen("last line of the Issue")  # where it was
         self.assertIn("#5 Alpha", self.header())
@@ -839,7 +870,7 @@ class ReaderTest(TuiCase):
 
     def test_resize_and_shrinking_content_keep_a_valid_position(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.press(END)
         self.wait_screen("last line of the Issue")
         self.resize(30, 120)
@@ -862,7 +893,7 @@ class ReaderTest(TuiCase):
 
     def test_a_task_that_leaves_the_board_is_not_replaced_by_another(self):
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.write_board(item(6, "Beta", "Blocked"))  # #5 is Done
         self.wait_screen("no longer on the local board", timeout=5)
@@ -892,7 +923,7 @@ class ReaderTest(TuiCase):
         self.wait_screen(" Board ")
         self.assertIn("▶ #6", self.screen.text())
         self.press("k")  # #5 has a worktree, but there is no lazygit on PATH
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press("gg")
         self.wait_screen("lazygit is not on PATH", self.status)
@@ -905,7 +936,7 @@ class ReaderTest(TuiCase):
     def test_g_from_the_reader_comes_back_to_the_same_view_and_position(self):
         self.install_fake()
         self.start(rows=self.SMALL[0], cols=self.SMALL[1])
-        self.press("\r")
+        self.press("i")
         self.wait_screen("first line of the Issue")
         self.press(PGDN)
         self.settle(0.3)
@@ -972,17 +1003,18 @@ def local(stamp_or_epoch, year=True):
 
 
 FAKE_GH = r"""#!/bin/sh
-# a fake gh: notes each call, answers the comments query from $GH/comments.json, or fails as $GH/fail says
+# a fake gh: notes each call, answers the comments query from $GH/comments.json, or fails as $GH/fail says; answers
+# `pr view` from $GH/pr.json, or fails without it
 echo "$@" >> "$GH/calls"
+case "$1 $2" in "pr view") if [ -f "$GH/pr.json" ]; then cat "$GH/pr.json"; exit 0; fi; echo "no such PR" >&2; exit 1 ;; esac
 case "$*" in *"comments(last: 100)"*) ;; *) echo "not this one" >&2; exit 1 ;; esac
 if [ -f "$GH/fail" ]; then cat "$GH/fail" >&2; exit 1; fi
 cat "$GH/comments.json"
 """
 
 
-class IssueCommentsTest(TuiCase):
-    """The reader's Issue shows the Issue's comments under its Goal. They are read from GitHub (one call) when the
-    Issue opens and when f is pressed on it, and kept in task-rs's own file, never in the shared board-cache.json."""
+class CommentsCase(TuiCase):
+    """A board with one card and a fake gh that answers its Issue's comments."""
 
     HUMAN = {"author": {"login": "alice"}, "createdAt": "2026-10-09T04:09:00Z", "body": "HUMAN-COMMENT please check"}
     REPORT = {"author": {"login": "jyoka"}, "createdAt": "2026-10-10T05:30:00Z",
@@ -1006,11 +1038,16 @@ class IssueCommentsTest(TuiCase):
     def body(self):
         return self.screen.text(rows=(1, self.screen.rows - 3))
 
+
+class IssueCommentsTest(CommentsCase):
+    """The reader's Issue shows the Issue's comments under its Goal. They are read from GitHub (one call) when the
+    Issue opens and when f is pressed on it, and kept in task-rs's own file, never in the shared board-cache.json."""
+
     def test_comments_follow_the_goal_oldest_first_with_author_time_and_the_report_marked(self):
         self.answer(self.HUMAN, self.REPORT)
         board_before = (self.state / "board-cache.json").read_bytes()
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         shown = self.body()
         human = f"▸ Comment · alice · {local(self.HUMAN['createdAt'])}"  # closed: one line, the start of its body
@@ -1049,7 +1086,7 @@ class IssueCommentsTest(TuiCase):
                  "body": "HUMAN-FIRST " + "y " * 80 + "\n\nHUMAN-END"}
         self.answer(old, human, self.REPORT)
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         old_head, human_head = f"Report · jyoka · {local(old['createdAt'])}", f"Comment · alice · {local(human['createdAt'])}"
         # the older Report and the person's comment are one line each: their heading and the start of their body
@@ -1102,7 +1139,7 @@ class IssueCommentsTest(TuiCase):
     def test_a_reports_sections_open_with_enter_or_o_and_all_at_once_with_a(self):
         self.answer(self.REPORT)
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("▸ Please review")
         self.assertNotIn("• a file", self.body())
         self.assertIn("a all sections", self.status())
@@ -1129,7 +1166,7 @@ class IssueCommentsTest(TuiCase):
                   "body": "<!-- task-hub report -->\n\n## Report\n\n" + "\n".join(f"report line {n:02}" for n in range(1, 41))}
         self.answer(*others, report)
         self.start(rows=20, cols=80)
-        self.press("\r")
+        self.press("i")
         self.wait_screen("C1-BODY")
 
         def top_heading():
@@ -1169,7 +1206,7 @@ class IssueCommentsTest(TuiCase):
         self.write_board(with_body(item(5, "Alpha", "In review"), goal))
         self.answer(self.REPORT)
         self.start(rows=70)  # 140 columns
-        self.press("\r")
+        self.press("i")
         self.wait_screen("REPORT-TEXT done")
         shown = self.body()
         rows = [r.rstrip() for r in shown.split("\n")]
@@ -1205,7 +1242,7 @@ class IssueCommentsTest(TuiCase):
         self.cache.write_text(json.dumps(saved))
         (self.gh / "fail").write_text("error connecting to api.github.com\n")
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen(f"could not read the comments: error connecting to api.github.com; the copy read at "
                          f"{local(read_at, year=False)}")
         self.assertIn("HUMAN-COMMENT please check", self.body())
@@ -1216,7 +1253,7 @@ class IssueCommentsTest(TuiCase):
     def test_unreachable_github_and_no_copy_shows_the_goal_and_why(self):
         (self.gh / "fail").write_text("error connecting to api.github.com\n")
         self.start()
-        self.press("\r")
+        self.press("i")
         self.wait_screen("could not read the comments: error connecting to api.github.com")
         self.assertIn("GOAL-LINE", self.body())
         self.assertNotIn("──", self.body())
@@ -1226,13 +1263,674 @@ class IssueCommentsTest(TuiCase):
         self.assertEqual(self.quit(), 0)
 
 
-class HerdrPaneTest(TuiCase):
-    """`task-rs tui` started inside herdr with no terminal (by an agent): it opens a herdr pane to the right and runs
-    there. `herdr` (HERDR_BIN_PATH) is a fake that notes each call and answers `pane split` with a new pane's id."""
+class DecisionViewCase(CommentsCase):
+    """A board with a card in each of four statuses, a report, and its PR's size."""
+
+    PR = "https://github.com/someone/app/pull/41"
+    BODY = ("<!-- task-hub report -->\n\n## Report\n\n### Summary\n\n- SUMMARY-TEXT\n\n### How to check it yourself\n\n"
+            "1. CHECK-TEXT\n\n### Details\n\nDETAILS-TEXT\n\n## Please review\n\n- first item\n- second item\n\n"
+            "- Learning route:\n  - Question: ROUTE-TEXT\n\n## Automated review\n\n"
+            '<!-- task-hub review: {"verdict": "pass", "blocking": 0, "minor": 1} -->\nVerdict: pass\n\nPR: ' + PR + "\n")
+
+    def setUp(self):
+        super().setUp()
+        self.write_board(with_body(item(5, "Alpha", "In review"), "GOAL-LINE"), item(6, "Beta", "Blocked"),
+                         with_body(item(7, "Gamma", "Ready"), "READY-GOAL"),
+                         with_body(item(8, "Delta", "Backlog"), "BACKLOG-GOAL"))
+        self.checks = self.state / "task-rs" / "checks.json"
+        self.answer(self.HUMAN, self.report())
+        self.pr_json(120, 40)
+
+    def report(self, at="2026-10-10T05:30:00Z", body=BODY):
+        return {"author": {"login": "jyoka"}, "createdAt": at, "body": body}
+
+    def pr_json(self, added, deleted):
+        (self.gh / "pr.json").write_text(json.dumps({"additions": added, "deletions": deleted, "changedFiles": 3, "files": [
+            {"path": "src/a.py", "additions": added, "deletions": 0}, {"path": "b.py", "additions": 0, "deletions": deleted},
+            {"path": "c.py", "additions": 0, "deletions": 0}]}))
+
+    def calls(self):
+        return self.gh_calls.read_text().splitlines() if self.gh_calls.exists() else []
+
+    def close(self):
+        self.assertEqual(self.quit(), 0)
+        os.close(self.fd)
+        self.fd = None
+
+
+class DecisionViewTest(DecisionViewCase):
+    """Enter on a card to decide opens the decision view: the report's parts in the order to decide from, the PR's
+    size, and the Please review checklist, whose ticks are kept in state/task-rs/checks.json."""
+
+    def test_enter_shows_the_report_and_the_prs_size_and_the_ticks_are_kept_until_a_newer_report(self):
+        runs = snapshot(self.state / "runs")
+        self.start()
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+        self.wait_screen("☐ second item")
+        self.assertIn("Decide", self.header())
+        self.assertIn("#5 Alpha", self.header())
+        shown = self.body()
+        order = [shown.find(s) for s in ("In review", "1 more to decide", "review: pass", "0 blocking · 1 minor", self.PR,
+                                         "3 files, +120 −40", "▸ Files changed (3)", "SUMMARY", "SUMMARY-TEXT",
+                                         "How to check it yourself", "CHECK-TEXT", "PLEASE REVIEW · 0/2 checked",
+                                         "☐ first item", "☐ second item", "▸ Details", "▸ Learning route",
+                                         "▸ Comments (2), oldest first")]
+        self.assertNotIn(-1, order, shown)
+        self.assertEqual(order, sorted(order), shown)
+        for hidden in ("DETAILS-TEXT", "ROUTE-TEXT", "GOAL-LINE", "HUMAN-COMMENT"):
+            self.assertNotIn(hidden, shown)
+        self.assertEqual([r[:3] for r in shown.split("\n") if "first item" in r], ["▌ ☐"])  # the cursor
+        # n to the second item, x ticks it
+        self.press("nx")
+        self.wait_screen("☑ second item")
+        self.assertIn("PLEASE REVIEW · 1/2 checked", self.body())
+        self.assertIn("☐ first item", self.body())
+        self.assertEqual(json.loads(self.checks.read_text()), {"key": "someone/tasks", "cards": {
+            "5": {"report": "2026-10-10T05:30:00Z", "checked": ["second item"]}}})
+        # the only calls: the comments' query and the PR's size, once each; nothing is written
+        calls = "\n".join(self.calls())
+        self.assertEqual((calls.count("api graphql"), calls.count("comments(last: 100)")), (1, 1), calls)
+        self.assertEqual([c for c in self.calls() if c.startswith("pr ")],
+                         [f"pr view {self.PR} --json files,additions,deletions,changedFiles"])
+        self.assertEqual(sum(c.startswith(("api ", "pr ")) for c in self.calls()), 2, calls)
+        self.assertNotIn("mutation", calls)
+        self.close()
+        # started again: the tick is still there
+        self.start()
+        self.press("\r")
+        self.wait_screen("☑ second item")
+        self.assertIn("☐ first item", self.body())
+        self.close()
+        # a newer report starts with none
+        self.answer(self.HUMAN, self.report(), self.report("2026-10-12T00:00:00Z"))
+        self.start()
+        self.press("\r")
+        self.wait_screen("▸ Comments (3)")
+        self.assertIn("PLEASE REVIEW · 0/2 checked", self.body())
+        self.assertIn("☐ second item", self.body())
+        self.assertEqual(snapshot(self.state / "runs"), runs)
+        self.assertEqual(self.quit(), 0)
+
+    def test_sections_open_and_esc_goes_back_through_the_decision_view(self):
+        self.start()
+        self.press("\r")
+        self.wait_screen("▸ Files changed (3)")
+        self.wait_screen("▌ ☐ first item")
+        self.press("p")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.press("\r")
+        self.wait_screen("src/a.py")
+        self.press("o")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.assertNotIn("src/a.py", self.body())
+        for _ in range(3):
+            self.press("n")
+        self.wait_screen("▌ ▸ Details")
+        self.press("\r")
+        self.wait_screen("DETAILS-TEXT")
+        # i, d and l show the other views; Esc comes back here from each, then goes to the board
+        for key, name in (("i", "Issue"), ("d", "Diff"), ("l", "Log")):
+            self.press(key)
+            self.wait_screen(f" {name} ", self.header)
+            self.press("\x1b")
+            self.wait_screen(" Decide ", self.header)
+            self.wait_screen("▾ Details")
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertIn("▶ #5", self.screen.text())
+        # opened with i on the board, Esc goes straight back to the board
+        self.press("i")
+        self.wait_screen("GOAL-LINE")
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertEqual(self.quit(), 0)
+
+    def test_f_reads_the_size_again_and_a_failed_read_leaves_the_rest(self):
+        (self.gh / "pr.json").unlink()
+        self.start()
+        self.press("\r")
+        self.wait_screen("could not read the PR's changes: no such PR")
+        self.wait_screen("☐ first item")
+        self.pr_json(7, 8)
+        self.press("f")
+        self.wait_screen("3 files, +7 −8")
+        self.assertNotIn("could not read the PR's changes", self.body())
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_backlog_card_shows_its_goal_and_a_ready_card_its_issue(self):
+        self.answer()
+        self.start()
+        self.press("jj\r")  # In review, Blocked, Ready, Backlog
+        self.wait_screen("READY-GOAL")
+        self.assertIn(" Issue ", self.header())
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("j\r")
+        self.wait_screen("▸ Comments (0)")
+        self.assertIn(" Decide ", self.header())
+        self.assertIn("BACKLOG-GOAL", self.body())
+        self.assertIn("no PR", self.body())
+        self.assertFalse([c for c in self.calls() if c.startswith("pr ")])  # no PR, nothing to ask
+        self.assertEqual(self.quit(), 0)
+
+
+FAKE_TASK = r"""#!/bin/sh
+# a fake task: notes its arguments, its stdin and its process group, waits while $T/wait is there, prints $T/out, exits with $T/code
+echo "$*" >> "$T/calls"
+echo "$$ $(ps -o pgid= -p $$)" > "$T/group"
+if [ -t 0 ]; then echo "stdin is the terminal" >> "$T/calls"; else cat > "$T/stdin"; fi
+while [ -f "$T/wait" ]; do sleep 0.1; done
+if [ -f "$T/board" ]; then cp "$T/board" "$T/../home/.local/state/task-hub/board-cache.json"; fi
+if [ -f "$T/out" ]; then cat "$T/out"; else echo "ok: $*"; fi || echo "could not print" >> "$T/calls"
+echo "$*" >> "$T/ended"
+if [ -f "$T/code" ]; then exit "$(cat "$T/code")"; fi
+"""
+PASTE = "\x1b[200~{}\x1b[201~"  # a bracketed paste, as a terminal sends it
+
+
+class ActionsTest(DecisionViewCase):
+    """`a` on the decision view approves its card through the `task` CLI, `s` sends it back with the text of the comment
+    box, and `m` leaves that text as a note: once, and only after a `y` that a person typed. Pasted text is never a
+    key: in the box it is text, elsewhere nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / "taskdir"
+        self.t.mkdir()
+        fake = self.tmp / "task"  # TASK_RS_TASK
+        fake.write_text(FAKE_TASK.replace("$T", str(self.t)))
+        fake.chmod(0o755)
+
+    def ran(self, file="calls"):
+        path = self.t / file
+        return path.read_text().splitlines() if path.exists() else []
+
+    def wait_ran(self, count, file="calls", timeout=15):
+        end = time.time() + timeout
+        while len(self.ran(file)) < count:
+            if time.time() > end:
+                self.fail(f"task ran {self.ran(file)}, not {count} time(s); the screen:\n{self.screen.text()}")
+            if self.fd is None:
+                time.sleep(0.1)
+            else:
+                self.read(0.1)
+        return self.ran(file)
+
+    def open_first(self):
+        self.start()
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+
+    def ask(self, command, key="a"):
+        """The key, the question for this command, and the quiet time after it."""
+        self.press(key)
+        self.wait_screen("y yes · n or Esc no")
+        self.assertIn(command, self.screen.text())
+        self.settle(0.5)
+
+    def test_nothing_runs_before_y_and_then_task_merge_runs_once_and_the_next_card_opens(self):
+        self.open_first()
+        self.wait_screen("a runs task merge 5")
+        self.ask("task merge 5")
+        self.assertIn("#5 Alpha", self.body())
+        for key in ("\r", "Y", "a", "q", " "):  # none of them is a yes
+            self.press(key)
+            self.settle(0.5)
+            self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.press("n")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertNotIn("y yes", self.screen.text())
+        self.ask("task merge 5")
+        self.press("\x1b")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertEqual(self.ran(), [])
+
+        (self.t / "out").write_text("merge:\n  id: 5\n  status: wait for merge\n  position: 1\n")
+        reads = sum("projectV2" in c for c in self.calls())
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)  # the next card that needs a decision, though the copy is old
+        self.wait_screen("task merge 5: done · status: wait for merge · position: 1")
+        self.assertIn("Decide", self.header())
+        self.assertIn("no other card to decide", self.body())  # #5 is decided
+        self.wait_screen("fetch failed", self.status)  # the fake gh has no board; it was asked for it, to read only
+        self.assertGreater(sum("projectV2" in c for c in self.calls()), reads)
+        self.assertEqual(self.ran(), ["merge 5"])
+        pid, group = self.ran("group")[0].split()
+        self.assertEqual(pid, group)
+
+        # the last one: back to the board, which says what happened
+        self.wait_screen("a runs task merge 6")
+        self.ask("task merge 6")
+        self.press("y")
+        self.wait_screen(" Board ")
+        self.wait_screen("task merge 6: done")
+        self.settle(1)
+        self.assertEqual(self.ran(), ["merge 5", "merge 6"])
+        self.assertNotIn("mutation", "\n".join(self.calls()))
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_backlog_card_is_started_and_one_that_waits_for_its_merge_is_left_alone(self):
+        self.write_board(item(8, "Delta", "Backlog"), item(9, "Echo", "wait for merge"))
+        self.start()  # wait for merge is above Backlog
+        self.press("\r")
+        self.wait_screen("#9 is wait for merge: approved already")
+        self.press("a")
+        self.wait_screen("#9 is wait for merge: approved already", self.status)
+        self.settle(0.5)
+        self.press("y")
+        self.settle(0.5)
+        self.assertNotIn("y yes", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("j\r")
+        self.wait_screen("a runs task start 8")
+        self.ask("task start 8")
+        self.assertIn("#8 Delta", self.body())
+        # as task start does, the fake writes the board: the card has moved
+        (self.t / "board").write_text(json.dumps(self.board(item(8, "Delta", "Ready"), item(9, "Echo", "wait for merge"))))
+        self.press("y")
+        self.wait_screen("task start 8: done")
+        self.wait_screen("#9 Echo", self.header)
+        self.assertEqual(self.ran(), ["start 8"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_click_ticks_opens_and_closes_and_never_runs_an_action(self):
+        for name in ("open", "xdg-open"):  # the browser
+            fake = self.bin / name
+            fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.tmp}/opened"\n')
+            fake.chmod(0o755)
+        self.start()
+        self.assertNotIn("\x1b[?1000h", self.out)  # the board leaves the mouse to the terminal
+        self.press(click(3, 5))  # and a report that comes all the same does nothing
+        self.settle(0.5)
+        self.assertIn(" Board ", self.screen.text())
+        self.press("\r")
+        self.wait_screen("3 files, +120 −40")
+        self.wait_screen("☐ second item")
+        self.assertIn("\x1b[?1000h", self.out)
+        # an item: ticked and kept, then not
+        self.click("☐ second item")
+        self.wait_screen("▌ ☑ second item")
+        self.assertIn("☐ first item", self.body())
+        self.assertEqual(json.loads(self.checks.read_text())["cards"]["5"]["checked"], ["second item"])
+        self.click("☑ second item")
+        self.wait_screen("▌ ☐ second item")
+        # a folded section, and the PR's size for its files
+        self.click("▸ Details")
+        self.wait_screen("DETAILS-TEXT")
+        self.click("▾ Details")
+        self.wait_screen("▌ ▸ Details")
+        self.assertNotIn("DETAILS-TEXT", self.body())
+        self.click("3 files, +120")
+        self.wait_screen("src/a.py")
+        self.click("3 files, +120")
+        self.wait_screen("▌ ▸ Files changed (3)")
+        self.assertNotIn("src/a.py", self.body())
+        self.click(self.PR)
+        self.wait_screen(f"opened {self.PR}", self.status)
+        end = time.time() + 10
+        while not (self.tmp / "opened").exists() and time.time() < end:
+            self.read(0.1)
+        self.assertEqual((self.tmp / "opened").read_text().split(), [self.PR])
+        # the actions and the comment box: no question, nothing runs, no text
+        for label in ("a Approve", "s Send back", "m Note", "a runs task merge 5", "Comment on #5"):
+            self.click(label)
+            self.settle(0.4)
+            self.assertNotIn("y yes · n or Esc no", self.screen.text(), label)
+            self.assertNotIn("Esc leaves the box", self.status(), label)
+        # nor is a click the answer to the question
+        self.ask("task merge 5")
+        self.click("y yes")
+        self.settle(0.5)
+        self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.press("n")
+        self.wait_screen("not done: task merge 5", self.status)
+        self.assertEqual(self.ran(), [])
+        # on the Issue, the comments and their sections
+        self.press("i")
+        self.wait_screen("▸ Please review")
+        self.click("▸ Please review")
+        self.wait_screen("• first item")
+        self.click("▸ Comment · alice")
+        self.wait_screen("▾ Comment · alice")
+        self.click("▾ Comment · alice")
+        self.wait_screen("▸ Comment · alice")
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen(" Decide ", self.header)
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.assertIn("\x1b[?1000l", self.out[self.mark:])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_paste_never_approves_and_never_opens_lazygit(self):
+        self.run_file(5, self.worktree(5))
+        self.install_fake()
+        self.start()
+        self.assertIn("\x1b[?2004h", self.out)
+        # on the board: marked by the terminal, then not marked
+        for text in ("g\r", "gg", "\rag\ry\r"):
+            self.press(PASTE.format(text))
+            self.wait_screen("paste ignored", self.status)
+            self.assertNotIn("Open Lazygit?", self.screen.text())
+            self.press("k")
+        self.press("g\r")
+        self.wait_screen("Lazygit not opened: Enter came right after g", self.status)
+        self.assertIn(" Board ", self.screen.text())
+        # on the decision view, where a asks
+        self.press("\r")
+        self.wait_screen("a runs task merge 5")
+        self.press(PASTE.format("a\ry\rg\r"))
+        self.wait_screen("paste ignored", self.status)
+        self.assertNotIn("y yes", self.screen.text())
+        self.press("a\ry\r")  # not marked: the question is up, and the rest is no answer
+        self.wait_screen("y yes · n or Esc no")
+        self.press("y")  # within the quiet time of what came before it
+        self.press("y\r")
+        self.settle(1)
+        self.assertIn("y yes · n or Esc no", self.screen.text())
+        for text in ("y", "y\r", "yes\ry"):  # while it asks, long after it came up
+            self.press(PASTE.format(text))
+            self.settle(0.5)
+            self.press(text + "\r")
+            self.settle(0.5)
+            self.assertIn("y yes · n or Esc no", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.assertFalse(self.fake_ran())
+        self.press("n")
+        self.wait_screen("not done", self.status)
+        # Lazygit still opens for a person, without task-rs's paste marks, and they are back after it
+        self.press("g")
+        self.wait_screen("Open Lazygit?")
+        self.settle(0.5)
+        self.press("\r")
+        self.assertIn("\x1b[?2004l", self.expect("FAKE-LAZYGIT ready"))
+        self.press("\r")
+        self.assertIn("\x1b[?2004h", self.expect("back from Lazygit in #5"))
+        self.press("q")
+        self.assertEqual(self.wait_exit(), 0)
+        self.assertIn("\x1b[?2004l", self.out[self.mark:])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_failure_shows_tasks_error_and_help_and_stays_on_the_card(self):
+        (self.t / "out").write_text("error: the merge queue is off\nhelp: set  [merge]  queue = on\n")
+        (self.t / "code").write_text("1")
+        self.open_first()
+        comments = sum("comments(last: 100)" in c for c in self.calls())
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("task merge 5 failed")
+        self.wait_screen("error: the merge queue is off")
+        self.wait_screen("help: set  [merge]  queue = on")
+        self.assertIn("#5 Alpha", self.header())
+        self.settle(1)
+        self.assertEqual(sum("comments(last: 100)" in c for c in self.calls()), comments + 1)  # it may have written one
+        self.assertFalse([c for c in self.calls() if "projectV2" in c])
+        self.assertEqual(self.ran(), ["merge 5"])
+        # and it can be tried again
+        (self.t / "code").unlink()
+        (self.t / "out").unlink()
+        self.ask("task merge 5")
+        self.assertNotIn("the merge queue is off", self.screen.text())
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)
+        self.assertEqual(self.ran(), ["merge 5", "merge 5"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_two_japanese_lines_and_a_paste_are_sent_back_as_they_were_written(self):
+        self.open_first()
+        self.press("s")
+        self.wait_screen("a send-back needs a text: press e", self.status)
+        self.press("e")
+        self.wait_screen("write here; nothing is sent before you confirm it")
+        # the letters of the actions are text here, and so is a paste with a y in it
+        self.press("挨拶を大文字に。\rasqy: 二行目")
+        self.wait_screen("│ asqy: 二行目")
+        at = self.screen.text().split("\n").index(next(r for r in self.screen.text().split("\n") if "asqy" in r))
+        self.assertEqual((self.screen.row, self.screen.col), (at, 2 + 6 + 6))  # the terminal's cursor, for an IME
+        self.assertTrue(self.out.rindex(SHOW_CURSOR) > self.out.rindex("\x1b[?25l"))
+        self.press(PASTE.format("\ry\r貼った「文」 'q' $HOME\r\ny\r"))
+        self.wait_screen("│ 貼った「文」 'q' $HOME")
+        self.settle(0.6)
+        self.press("y")
+        self.settle(0.6)
+        self.assertNotIn("y yes", self.screen.text())
+        self.assertEqual(self.ran(), [])
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.assertGreater(self.out.rindex("\x1b[?25l"), self.out.rindex(SHOW_CURSOR))
+        # outside the box, letters that come at once are no answer, though there is a text to send
+        self.press("s\ry\r")
+        self.wait_screen("y yes · n or Esc no")
+        self.press(PASTE.format("y"))
+        self.press("y")
+        self.settle(1)
+        self.assertEqual(self.ran(), [])
+        self.press("n")
+        self.wait_screen("not done: task send-back 5", self.status)
+
+        self.ask("task send-back 5", key="s")
+        self.assertIn("#5 Alpha", self.body())
+        self.assertIn("▎ 挨拶を大文字に。", self.body())
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)
+        self.wait_screen("task send-back 5: done")
+        self.assertEqual(self.ran(), ["send-back 5 -"])
+        self.assertEqual((self.t / "stdin").read_text(encoding="utf-8"),
+                         "挨拶を大文字に。\nasqy: 二行目\ny\n貼った「文」 'q' $HOME\ny\ny")
+        self.assertIn("e to write", self.body())  # the other card's box is empty
+        self.assertNotIn("mutation", "\n".join(self.calls()))
+        self.assertEqual(self.quit(), 0)  # the text was sent: nothing to lose
+
+    def test_a_note_asks_too_and_stays_on_the_card_and_on_a_ready_cards_issue(self):
+        self.open_first()
+        self.press("m")  # nothing written yet: the box
+        self.wait_screen("write the note, then Esc and m", self.status)
+        self.press("メモ")
+        self.wait_screen("│ メモ")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        comments = sum("comments(last: 100)" in c for c in self.calls())
+        self.ask("task comment 5", key="m")
+        self.assertEqual(self.ran(), [])
+        self.press("y")
+        self.wait_screen("task comment 5: done")
+        self.settle(1)
+        self.assertIn("#5 Alpha", self.header())
+        self.assertIn("1 more to decide", self.body())
+        self.assertIn("e to write", self.body())
+        self.assertEqual(sum("comments(last: 100)" in c for c in self.calls()), comments + 1)
+        self.assertEqual((self.ran(), (self.t / "stdin").read_text(encoding="utf-8")), (["comment 5 -"], "メモ"))
+        # on the Issue of a card with nothing to decide: no box until it is written in, and nothing to send back
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("jj\r")
+        self.wait_screen("READY-GOAL")
+        self.assertNotIn("Comment on #7", self.screen.text())
+        self.press("s")
+        self.press("m")
+        self.wait_screen("Comment on #7")
+        self.press("note")
+        self.wait_screen("│ note")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.ask("task comment 7", key="m")
+        self.press("y")
+        self.wait_screen("task comment 7: done")
+        self.assertIn(" Issue ", self.header())
+        self.assertIn("#7 Gamma", self.header())
+        self.assertNotIn("Comment on #7", self.screen.text())
+        self.assertEqual(self.ran(), ["comment 5 -", "comment 7 -"])
+        self.assertEqual(self.quit(), 0)
+
+    def test_a_failed_send_back_keeps_the_text_and_q_asks_before_it_is_lost(self):
+        (self.t / "out").write_text("error: task 5 is still running (agent)\nhelp: send it back once it has finished\n")
+        (self.t / "code").write_text("1")
+        self.open_first()
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("直して")
+        self.wait_screen("│ 直して")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.ask("task send-back 5", key="s")
+        self.press("y")
+        self.wait_screen("task send-back 5 failed")
+        self.wait_screen("help: send it back once it has finished")
+        self.assertIn("#5 Alpha", self.header())
+        self.assertIn("│ 直して", self.body())
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("q")
+        self.wait_screen("the text on #5 is not sent and would be lost: press q again to quit", self.status)
+        self.press("\r")
+        self.wait_screen("│ 直して")  # it is still there
+        self.press("q")
+        self.wait_screen("press q again to quit", self.status)
+        self.assertEqual(self.quit(), 0)
+        self.assertFalse([f for f in self.tmp.rglob("*") if f.is_file() and f.parent != self.t
+                          and "直して".encode() in f.read_bytes()], "the text is on the disk")
+
+    def test_without_task_it_says_how_to_find_it(self):
+        (self.tmp / "task").unlink()
+        self.open_first()
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_screen("error: cannot run")
+        self.wait_screen("help: put `task` on PATH, or set TASK_RS_TASK to its path")
+        self.assertEqual(self.quit(), 0)
+
+    def test_q_waits_for_a_running_action_and_a_closed_terminal_does_not_stop_it(self):
+        (self.t / "wait").write_text("")
+        self.open_first()
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_ran(1)
+        self.wait_screen("running: task merge 5")
+        for key in ("q", "a", "s", "m"):
+            self.press(key)
+            self.wait_screen("wait: task merge 5 is still running", self.status)
+            self.assertNotIn("y yes", self.screen.text())
+        self.press("d")  # the other keys go on
+        self.wait_screen(" Diff ", self.header)
+        # the terminal closes: task-rs ends, and task goes on to its end
+        os.close(self.fd)
+        self.fd = None
+        end = time.time() + 15
+        while os.waitpid(self.pid, os.WNOHANG)[0] == 0:
+            self.assertLess(time.time(), end, "task-rs outlived its terminal")
+            time.sleep(0.1)
+        self.pid = None
+        self.assertEqual(self.ran("ended"), [])
+        (self.t / "wait").unlink()
+        self.assertEqual(self.wait_ran(1, "ended"), ["merge 5"])
+        self.assertEqual(self.ran(), ["merge 5"])  # once, and it could still print
+
+
+COMMENTS_GH = """#!{python}
+# gh for the end-to-end test: task-rs's read of an Issue's comments, else the fake of tests/test_task.py
+import json, os, sys
+if "comments(last: 100)" in " ".join(sys.argv):
+    number = next(a for a in sys.argv if a.startswith("number=")).split("=")[1]
+    with open(os.environ["TASK_TEST_GH_DB"]) as f:
+        bodies = json.load(f)["issues"][number]["comments"]
+    nodes = [{{"author": {{"login": "jyoka"}}, "createdAt": f"2026-10-10T05:{{n:02}}:00Z",
+              "body": b if isinstance(b, str) else b["body"]}} for n, b in enumerate(bodies)]
+    print(json.dumps({{"data": {{"repository": {{"issue": {{"comments": {{"totalCount": len(nodes), "nodes": nodes}}}}}}}}}}))
+else:
+    os.execv("{gh}", ["{gh}", *sys.argv[1:]])
+"""
+
+
+class SendBackEndToEndTest(TuiCase):
+    """The real bin/task behind the TUI, with the fake GitHub and agent of tests/test_task.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub = test_task.TaskTest("task")  # its HOME, fake GitHub and helpers, not its tests
+        self.hub.setUp()
+        self.addCleanup(self.hub.tearDown)
+        self.gh = self.hub.root / "gh-with-comments"
+        self.gh.write_text(COMMENTS_GH.format(python=sys.executable, gh=self.hub.root / "gh"))
+        self.gh.chmod(0o755)
+
+    def env(self):
+        return {**self.hub.env, "TERM": "xterm-256color", "TASK_GH": str(self.gh), "TASK_RS_TASK": str(test_task.BIN)}
+
+    def test_a_send_back_from_the_tui_is_on_the_issue_as_written_and_the_agent_runs_again_with_it(self):
+        tid = self.hub.new("ok", "日本語の題名")
+        self.hub.task("start", tid)
+        self.assertEqual(self.hub.wait(tid), "In review")
+        self.hub.wait_ended(tid)
+        self.hub.task("list")  # the local board, as task-rs reads it
+        before = self.hub.comments(tid)
+        self.start()
+        self.press("\r")
+        self.wait_screen(f"a runs task merge {tid}")
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("挨拶を大文字に。\r\r- 二行目は \"引用\" と `code`")
+        self.wait_screen("│ - 二行目は")
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.press("s")
+        self.wait_screen("y yes · n or Esc no")
+        self.assertIn(f"task send-back {tid}", self.screen.text())
+        self.assertEqual(self.hub.comments(tid), before)
+        self.settle(0.5)
+        self.press("y")
+        self.wait_screen(f"task send-back {tid}: done", timeout=60)
+        text = "挨拶を大文字に。\n\n- 二行目は \"引用\" と `code`"
+        sent = self.hub.comments(tid)[len(before)]
+        self.assertEqual(sent.strip(), text)  # no mark of task-hub's: it is the person's
+        self.assertIn("Ready", [e["event"] for e in self.hub.events_of(tid)][-3:])
+        self.hub.wait_for(lambda: len(self.hub.agent_calls()) == 2)
+        self.assertIn("> 挨拶を大文字に。\n>", self.hub.agent_calls()[1]["prompt"])
+        self.assertEqual(self.hub.wait(tid), "In review")
+        self.hub.wait_ended(tid)
+        self.assertEqual(self.quit(), 0)
+
+
+class NoTerminalCase(TuiCase):
+    """`task-rs tui` started with no terminal, as an agent does. Rex is off (TASK_REX=0) unless a test turns it on."""
 
     def setUp(self):
         super().setUp()
         self.write_board(item(1, "one", "Ready"))
+
+    def env(self):
+        return {"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"), "TASK_REX": "0"}
+
+    def tui(self, **env):
+        return subprocess.run([str(self.binary), "tui"], cwd=self.repo, capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL, env={**self.env(), **env})
+
+    def tui_on_pty_without_tty(self, **env):
+        """stdout on a PTY but no terminal to read keys from: stdin not one and, in a new session, no /dev/tty, as when
+        an agent runs `task-rs tui` with its output on a pane. Returns (exit code, stdout, stderr)."""
+        master, slave = os.openpty()
+        p = subprocess.Popen([str(self.binary), "tui"], cwd=self.repo, stdin=subprocess.DEVNULL, stdout=slave,
+                             stderr=subprocess.PIPE, start_new_session=True, env={**self.env(), **env})
+        try:
+            out = read_pty_until_exit(master, p, 30)
+        finally:
+            os.close(slave)
+            os.close(master)
+        code = p.wait(timeout=30)
+        err = p.stderr.read().decode()
+        p.stderr.close()
+        return code, out.decode().replace("\r\n", "\n"), err
+
+
+class HerdrPaneTest(NoTerminalCase):
+    """Inside herdr: it opens a herdr pane to the right and runs there. `herdr` (HERDR_BIN_PATH) is a fake that notes
+    each call and answers `pane split` with a new pane's id."""
+
+    def setUp(self):
+        super().setUp()
         self.herdr_calls = self.tmp / "herdr-calls"
         herdr = self.tmp / "herdr"
         herdr.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{self.herdr_calls}"\n'
@@ -1243,29 +1941,8 @@ class HerdrPaneTest(TuiCase):
         herdr.chmod(0o755)
         self.herdr = herdr
 
-    def tui(self, **env):
-        return subprocess.run([str(self.binary), "tui"], cwd=self.repo, capture_output=True, text=True, timeout=30,
-                              stdin=subprocess.DEVNULL,
-                              env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                   "HERDR_BIN_PATH": str(self.herdr), **env})
-
-    def tui_on_pty_without_tty(self, **env):
-        """stdout on a PTY but no terminal to read keys from: stdin not one and, in a new session, no /dev/tty, as when
-        an agent runs `task-rs tui` with its output on a pane. Returns (exit code, stdout, stderr)."""
-        master, slave = os.openpty()
-        p = subprocess.Popen([str(self.binary), "tui"], cwd=self.repo, stdin=subprocess.DEVNULL, stdout=slave,
-                             stderr=subprocess.PIPE, start_new_session=True,
-                             env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                  "HERDR_BIN_PATH": str(self.herdr), **env})
-        try:
-            out = read_pty_until_exit(master, p, 30)
-        finally:
-            os.close(slave)
-            os.close(master)
-        code = p.wait(timeout=30)
-        err = p.stderr.read().decode()
-        p.stderr.close()
-        return code, out.decode().replace("\r\n", "\n"), err
+    def env(self):
+        return {**super().env(), "HERDR_BIN_PATH": str(self.herdr)}
 
     def calls(self):
         return self.herdr_calls.read_text().splitlines() if self.herdr_calls.exists() else []
@@ -1310,6 +1987,94 @@ class HerdrPaneTest(TuiCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: herdr pane split failed: no such pane", r.stdout)  # task-rs says errors on stdout
         self.assertEqual(len(self.calls()), 1)
+
+
+class RexPaneTest(NoTerminalCase):
+    """Inside Rex: it opens a Rex block to the right and runs there. `rex` (in REX_BIN_DIR) is a fake that notes each
+    argument of a call and answers `split` with the new block's id, as Rex Server 1.1 does."""
+
+    def setUp(self):
+        super().setUp()
+        self.rex_calls = self.tmp / "rex-calls"
+        bin_dir = self.tmp / "rex bin"
+        bin_dir.mkdir()
+        rex = bin_dir / "rex"
+        rex.write_text(f'#!/bin/sh\n{{ printf "[%s]" "$@"; echo; }} >> "{self.rex_calls}"\n'
+                       '[ -n "$REX_FAIL" ] && { echo "Error: block target \\"b1\\" not found" >&2; exit 3; }\n'
+                       'echo block:b9\n')
+        rex.chmod(0o755)
+        self.pane = {"REX_BLOCK": "b1", "REX_BIN_DIR": str(bin_dir), "TASK_REX": "1"}
+        self.split = f"[--autostart=false][split][-b][b1][--ratio][40][--][{self.binary}][tui]"
+
+    def calls(self):
+        return self.rex_calls.read_text().splitlines() if self.rex_calls.exists() else []
+
+    def test_with_no_terminal_it_opens_a_block_to_the_right_and_runs_the_same_binary_there(self):
+        r = self.tui(**self.pane)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "tui: opened in Rex block:b9, to the right of b1\n")
+        self.assertEqual(self.calls(), [self.split])
+        self.assertFalse(self.gh_calls.exists())
+
+    def test_with_output_on_a_pty_but_no_terminal_to_read_it_opens_a_block_too(self):
+        code, out, err = self.tui_on_pty_without_tty(**self.pane)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out, "tui: opened in Rex block:b9, to the right of b1\n")
+        self.assertEqual(self.calls(), [self.split])
+
+    def test_task_rex_0_and_no_rex_block_leave_rex_alone(self):
+        for env in ({"TASK_REX": "0"}, {"REX_BLOCK": ""}):
+            with self.subTest(env):
+                r = self.tui(**{**self.pane, **env})
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("error: the TUI needs a terminal, and stdout is not one", r.stdout)
+                self.assertNotIn("panicked", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_a_failing_rex_is_an_error_not_a_hang(self):
+        r = self.tui(**self.pane, REX_FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('error: rex split failed: block target "b1" not found', r.stdout)
+        self.assertEqual(self.calls(), [self.split])  # once: no second try
+
+    def test_a_rex_that_is_not_there_is_an_error(self):
+        r = self.tui(**{**self.pane, "REX_BIN_DIR": str(self.tmp / "gone")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"error: could not run {self.tmp}/gone/rex: ", r.stdout)
+
+    def test_on_a_terminal_it_runs_there(self):
+        with unittest.mock.patch.object(self, "env", lambda: {**TuiCase.env(self), **self.pane}):
+            self.start()
+        self.assertEqual(self.quit(), 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_in_herdr_inside_rex_it_opens_a_herdr_pane_unless_that_is_off(self):
+        herdr = self.tmp / "herdr"
+        herdr.write_text('#!/bin/sh\necho \'{"result":{"pane":{"pane_id":"p9"}}}\'\n')
+        herdr.chmod(0o755)
+        both = {**self.pane, "HERDR_PANE_ID": "p1", "HERDR_BIN_PATH": str(herdr)}
+        self.assertEqual(self.tui(**both).stdout, "tui: opened in herdr pane p9, to the right of p1\n")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.tui(**both, TASK_HERDR="0").stdout, "tui: opened in Rex block:b9, to the right of b1\n")
+
+
+@unittest.skipIf(WINDOWS, "needs a PTY")
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo to build task-rs")
+class OutsideDisplayTest(unittest.TestCase):
+    def test_no_environment_here_has_what_rex_or_herdr_set_in_their_panes(self):
+        pane = {"REX_BLOCK": "b1", "REX_SERVER": "unix:///tmp/rex.sock", "REX_BIN_DIR": "/opt/rex",
+                "OSC7577_TOKEN": "token", "HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1"}
+        for case in (TuiCase, NoTerminalCase, SendBackEndToEndTest):
+            with self.subTest(case.__name__), unittest.mock.patch.dict(os.environ, pane):
+                os.environ.pop("TASK_REX", None)
+                test = case()
+                self.addCleanup(test.doCleanups)
+                test.setUp()
+                for env in (test.env(), dict(os.environ)):
+                    self.assertEqual([k for k in env if k.startswith(test_task.OUTSIDE_DISPLAY)], [])
+                    self.assertEqual(env.get("TASK_REX"), "0")
+                test.doCleanups()
+                self.assertEqual(os.environ["REX_BLOCK"], "b1")  # back for the others
 
 
 class DetailsGateTest(TuiCase):
@@ -1417,7 +2182,7 @@ class ClosedPipeTest(TuiCase):
         try:
             return subprocess.run([str(self.binary), *args], cwd=self.tmp, timeout=30, stdin=subprocess.DEVNULL,
                                   env={"HOME": str(self.home), "PATH": self.path, "TASK_GH": str(self.tmp / "gh"),
-                                       "TASK_WATCH_ONCE": "1"}, **pipes)
+                                       "TASK_REX": "0", "TASK_WATCH_ONCE": "1"}, **pipes)
         finally:
             os.close(w)
 

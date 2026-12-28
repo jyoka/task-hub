@@ -951,6 +951,8 @@ sequenceDiagram
 | `state/runs/<id>.check.lock` | `cmd_check`(中身は空) | `cmd_check` | 同じカードの `task check` を 1 つにする |
 | `state/logs/<id>-check.log` | `cmd_check` | 人 | テキスト。Goldfish の出力(`Steps`)と段の行 |
 | `state/board-cache.json` | `fetch_items`(開いているカードを読んだとき) | `task list`、Kiro の拡張(Goal のタブ。`items[].content.body`) | `{key, fetched_at, items}` |
+| `state/task-rs/comments-<owner>_<repo>-<番号>.json` | `task-rs tui` だけ(`rust/src/main.rs` の `fetch_comments`。Issue のコメントを読めたとき) | `task-rs tui`(`saved_comments`。Issue の表示と判断の画面) | `{key: ["<owner>/<repo>", 番号], fetched_at, total, comments}`。`comments` は GitHub の返事のまま(新しい 100 件、古い順)。読めないときは、この控えと時刻を出す |
+| `state/task-rs/checks.json` | `task-rs tui` だけ(`rust/src/report.rs` の `save_checks`。判断の画面で `x` を押したか、チェックの箱の行をクリックしたとき。読んで 1 枚を変え、一時ファイルから置き換える) | `task-rs tui`(`load_checks`) | `{key: "<owner>/<repo>", cards: {id: {report, checked: [項目の文]}}}`。`report` はレポートのコメントの `createdAt`。`key` か `report` が今と違えばチェックなし。ロックはない。2 つの task-rs が同時に書くと片方のチェックが消えうる(見た目だけ)。どこにも送らない |
 | `state/board-cache.stale` | `gh()`(ボードを変える呼び出しのあと) | `cached_items` | UNIX 時刻 |
 | `state/board-meta.json` | `board()` | `task list`、task-rs の `list`(Review の列があるか)と `fetch`(id と欄の名前)、`rust/bench.py` は偽物を作る | `{key, at, board}` |
 | `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。Rex では `{display: "rex", workspace: セッションの id, label: セッションの名前, bin: rex のパス, server: サーバーの場所}`。`bin` と `server` は、launchd の `task watch` が Rex の環境変数も `PATH` もなしにタブを開くため。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
@@ -1124,6 +1126,10 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | revert: マージのあとの `gh pr view --json mergeCommit`、`gh run list --commit <sha>`(落ちたら直前のコミットにも 1 回)、`gh api repos/<repo>/actions/runs/<run id>/attempts/<n>/jobs`(`failure` の実行の attempt ごとに 1 回)、`gh run rerun --failed`(runner が付かなかったとき、run ごとに 3 回まで)、`gh run list --branch <base>`(止めたリポジトリ)、作るときだけ `gh pr list --head`、`git fetch`、`revert`、`push`(新しいブランチ)、`gh pr create`、`gh issue comment` | gh(REST)、git | マージごとに 1 + 見ている間 1 分に 1。止めたリポジトリごとに 1 分に 1 | `[merge] revert = on`(既定)のとき、マージのあと `ci_minutes` まで。`resume = ack` なら止めたリポジトリは読まない |
 | チームの `PROJECT_QUERY`、`gh issue create`、`gh issue comment`(task-hub のコメントの数)、`gh project item-add`、`item-edit`(Status と既定の欄の数)、個人の Issue へのコメント、開いている PR があれば `gh pr view` と `gh pr edit` | GraphQL、gh | 1 回あたり GraphQL 1 + 内容を作る要求が数回 | `task share` だけ。watch と実行の呼び出しは増えない |
 | つないだタスクの写し(4.6): `TEAM_CARD_QUERY`、列が変わるときだけ `item-edit`、`gh issue edit`、`gh issue comment`、`gh issue close` | GraphQL、gh | Status の変化 1 回につき GraphQL 1 + mutation 0〜1。開始ごとに `issue edit` 1、task-hub のコメントごとに 1、閉じるとき 1 | つないだタスクの Status が変わるとき、開始、コメント、閉じるときだけ。つなぎ先は読み直さない。つないでいないタスクと、動かないタスクの毎分の同期では呼ばない |
+| Issue のコメント(task-rs の `COMMENTS_QUERY`、`comments(last: 100)`) | GraphQL(query だけ) | 1 前後(推測) | 人が `task-rs tui` で判断の画面か Issue を開いたとき 1 回、そこで `f` を押したとき |
+| PR の大きさ(task-rs の `fetch_pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個まで | 人が `task-rs tui` で PR のあるカードの判断の画面を開いたとき 1 回、レポートが別の PR を指したとき、そこで `f` を押したとき。別のスレッドで読み、画面は待たない |
+| `task merge <id>`、`task start <id>`、`task send-back <id> -`、`task comment <id> -`(task-rs の判断の画面。`comment` は Issue の表示からも。`rust/src/actions.rs` の `run`) | 子プロセス。自分のプロセスグループで動かすので、ターミナルを閉じても最後まで動く。標準入力は、差し戻しとメモでは文、ほかは空。文と出力は、名前を消した一時ファイル(読めるのは本人だけ)で受け渡す。5 分で止める(グループに TERM、2 秒後に KILL)。動かす `task` は `TASK_RS_TASK`、なければ PATH の `task` | それぞれのコマンドと同じ。成功したらボードの読み直し(task-rs の `fetch`: `ITEMS_QUERY` と、1 時間より古ければ `PROJECT_QUERY`)を 1 回。失敗したときとメモのあとは Issue のコメントを 1 回 | 人が `a`、`s`、`m` を押し、`y` で確かめたときだけ。一度に 1 つ |
+| `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない |
 | `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
 | `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ(`issue()` の `gh issue view` 1 回とボードの読み) | 人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
 | `task merge <id>`、`task send-back <id> -`、`task comment <id> -`、`task start <id>`、`task done <id>`(Kiro の拡張の判断の画面とボードの行) | 同じ子プロセス。文は標準入力。5 分で止める | それぞれのコマンドと同じ。済んだらボードの読み直し(`task list --max-age 0`)と `task show --json` を 1 回ずつ | 人がボタンを押して確かめたときだけ |
@@ -1448,9 +1454,16 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     行は空白 2 つで始まらない(`test_list_begins_with_what_waits_for_a_decision_the_longest_wait_first`、
     `test_a_decision_fits_two_lines_of_80_columns_and_never_reads_as_a_card`、`test_next_step_matches_the_task_board_table`、
     `test_home_and_the_watched_list_begin_with_the_decisions_too_and_a_bad_event_line_costs_only_its_wait`)
-
-38 は、task-rs の判断の画面([designs/task-rs-decision-view.md](designs/task-rs-decision-view.md))のために空けてあります。
-
+38. task-rs が動かす `task` は `merge <id>`、`start <id>`、`send-back <id> -`、`comment <id> -`、`open <id>` だけ(`open` 以外の `<id>` は
+    数字だけ)。差し戻しとメモの文はいつも標準入力で、書いたまま(改行、日本語、引用符)渡す。空の文では動かない。`open` 以外は、番号と
+    タイトルを全部出した確かめに、0.3 秒の静かな時間のあとの `y` で答えたときだけ、1 回動く。動かすカード、操作、文は、確かめを出した
+    ときに決まる。クリックは操作にも確かめの答えにもならない(動かすのはチェック、畳んだ見出し、PR の URL だけ)。
+    貼り付けた文は操作にならず、Lazygit も開かない。コメント欄の中では文になり、欄の外では捨てる。欄にいる間は、Esc の
+    ほかのキーも操作にならない。書きかけの文はメモリだけに残り、残っている間の `q` は続けて 2 回で終わる。操作が失敗しても文は消えない。
+    ターミナルが貼り付けの印(bracketed paste)を通さないときは、静かな時間と、続けて届いたキーを断ることだけが
+    守る(Lazygit は `g` の直後の Enter を断る)。task-rs 自身が `gh` で呼ぶのは query と `pr view` だけで、GitHub に書かない
+    (`tests/test_task_rs.py` の `ActionsTest` と、本物の `bin/task` を使う `SendBackEndToEndTest`、`rust/src/actions.rs` の
+    `only_a_y_after_the_quiet_time_is_a_yes`、`the_text_reaches_stdin_as_it_was_written_and_never_the_command_line`)
 39. Rex のタブが開けなくても、Rex が動いていなくても、カードを Blocked にせず、バックグラウンドで動かす。warning は 1 行
     (`test_without_its_rex_the_run_goes_in_the_background_with_one_warning`)
 40. Rex の表示役は、実行を Rex のサーバーの中で動かさない。タブを閉じても、Rex のサーバーを止めても、実行は続く
@@ -1479,7 +1492,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   `MODE:longtest` は、Claude Code と同じく `CLAUDE_CODE_SHELL_PREFIX` を通して(`PISHELL` なら pi と同じく `group-shell -c` で)、
   自分のプロセスグループで 60 秒の長いテストを始めて待ち続け、再開ではその長いテストが残っているかを書いてから `ok` と同じに終わります(約束 17)
 - `tests/test_task.py`、`bench.py`、`durable_bench.py`、`live_board.py`、`media.py` は、環境から `REX_*`、`OSC7577_TOKEN`、`HERDR_*` を
-  外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます
+  外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます。
+  `tests/test_task_rs.py` も同じで、`OutsideDisplayTest` が確かめます
 - 偽物の `rex`(`FAKE_REX`、`use_rex`): セッション、窓、block と、受けた引数を 1 つの JSON に持ちます。本物と同じく `PATH` には
   置かず、`in_rex` が入れるペインの環境変数だけがたどり着きます。`TASK_TEST_REX_DOWN` で終了コード 4、`TASK_TEST_REX_FAIL` で
   `window new` の失敗、読めない返事、返らない返事をまねます

@@ -130,6 +130,10 @@ the tests' fake GitHub. It is skipped where there is no Rex 1.1, as on CI.
 
 ## Compared with task-gpui
 
+The decision view is in task-rs too, and it runs in an ordinary Rex pane, with no plugin: a comment of several lines,
+the checklist, the folded parts, and approving a Backlog card. `rex split --ratio 40 -- task-rs tui` opens it beside
+your terminal ([rust/README.md](../rust/README.md#open-it-beside-your-work)). This block stays as it is.
+
 The decision view of [task-gpui](../gpui/README.md) is still the better place to decide from. This block has the list,
 the report as plain text and the three actions, beside your terminal. It lacks:
 
