@@ -127,8 +127,9 @@ through, quotes dimmed behind a gray bar (`▎`), code blocks in a frame (`┌�
 columns lined up. `` `code` `` (paths, commands) is magenta, as in task-gpui; in a heading it keeps the heading's
 look. A link is blue and underlined with its URL dimmed after it, so that the terminal can open the URL. HTML comments
 are not shown. The Markdown is read as task-gpui reads it (`pulldown-cmark`, `src/markdown.rs`), except that line
-breaks stay where the text has them, and a line without indent right under a list item is not part of the item. A table
-wider than the Issue has its widest columns cut (`…`); a table with too many columns wraps.
+breaks stay where the text has them, emphasis right next to Japanese text needs no spaces around it (`**「引用」**です` is
+bold, which CommonMark's rules do not allow), and a line without indent right under a list item is not part of the
+item. A table wider than the Issue has its widest columns cut (`…`); a table with too many columns wraps.
 
 The reader turns on the terminal's mouse reports so that the wheel scrolls and clicks work. To select text with the mouse there, hold
 Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the mouse to the terminal.
