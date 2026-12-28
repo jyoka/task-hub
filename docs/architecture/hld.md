@@ -499,7 +499,7 @@ flowchart TB
 |---|---|---|
 | エージェント | `[agents]` にコマンドのひな形を足す。会話の ID を受けるなら `{session}` を書き、再開で会話を続けるコマンドがあれば `[resume]` に足す | [agents.md](../agents.md) |
 | コマンド | `COMMANDS` の表に 1 行と `cmd_*` 関数 | [lld.md](lld.md) の 3 章 |
-| 表示 | `task list` の出力と `events.jsonl` を読む(書かない)。タスクの中身は `runs/<番号>.json` から worktree とログをたどる。1 枚のカードの全部は `task show <番号> --json`。人の判断は `task merge`、`task send-back`、`task comment` を呼ぶ | [lld.md](lld.md) の 5 章、[designs/task-inspection.md](designs/task-inspection.md)、[designs/kiro-review-loop.md](designs/kiro-review-loop.md) |
+| 表示 | `task list` の出力と `events.jsonl` を読む(書かない)。タスクの中身は `runs/<番号>.json` から worktree とログをたどる。1 枚のカードの全部は `task show <番号> --json [--files]`(`--files` は PR の大きさと変えたファイルも)。人の判断は `task merge`、`task send-back`、`task comment` を呼ぶ | [lld.md](lld.md) の 5 章、[designs/task-inspection.md](designs/task-inspection.md)、[designs/kiro-review-loop.md](designs/kiro-review-loop.md) |
 | 表示役 | `Display` の関数を持つクラスを書き、`DISPLAYS` に並べる。実行の流れは変えない | [lld.md](lld.md) の 1 章 |
 | 出来事の種類 | `emit` を呼び、`[notify] events` と読む側のフィルタに足す | [lld.md](lld.md) の 6 章 |
 | Status の列 | `StatusLifecycle` と design.md の図を一緒に変える | [design.md](../design.md) |

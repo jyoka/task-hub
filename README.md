@@ -203,7 +203,7 @@ In Kiro or Claude Code, just say it in the chat ("make this a task", "start #12"
 | `task intake` | Turns messages you send from your phone through [ntfy](https://ntfy.sh) into Backlog cards, and handles the Merge and Reject buttons of In review notifications ([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
 | `task check <id> [--no-write]` | Checks the Goal before Ready: GO or NO-GO on the Issue and in the Project's Readiness field (`[runner] readiness`: by default `warn` says when a card starts without a GO; `require` keeps it from starting) |
 | `task review <id> --no-write --ref <commit>` | Tries the automated review on a card's code at a commit and prints the verdict, to compare `[runner] review_mode` and cheaper reviews on past cards. Writes nothing |
-| `task show <id> [--full \| --digest \| --json]` | Shows the Issue and the latest report (`--json` for programs such as the Kiro extension) |
+| `task show <id> [--full \| --digest \| --json [--files]]` | Shows the Issue and the latest report (`--json` for programs such as the Kiro extension; `--files` adds the size of the PR and the files it changes) |
 | `task log <id> [--full]` | Shows the output of the run on this machine |
 | `task stop <id>` | Stops the run on this machine, as Ctrl-C in its tab does: what it did so far is pushed and the card goes Blocked. Does nothing when the task is not running. Not on Windows |
 | `task open <id>` | Opens the worktree in your IDE (`[ide] open`) |

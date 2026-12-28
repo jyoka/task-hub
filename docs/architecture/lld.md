@@ -315,7 +315,7 @@ flowchart LR
 | `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review) | 読む、Status | merge-queue、events |
 | `task done <id>` | `cleanup`、`issue`、`set_status(Done)`、`delete_merged_branch`(In review、wait for merge、Blocked のカード)、`archive_overflow` | Issue を閉じる、Status、マージ済みの PR のブランチを消す、アーカイブ。つないだタスクはチームの Issue も閉じ、カードを Done に | runs を消す、events |
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
-| `task show` | `get(max_age=LIST_MAX_AGE)`(開いているカードは `shared_items` から。なければ `tasks(include_done=True)` で全部を読む)、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む) | 読むだけ。キャッシュが新しい開いているカードなら Issue だけ | board-cache(古いときだけ) |
+| `task show` | `get(max_age=LIST_MAX_AGE)`(開いているカードは `shared_items` から。なければ `tasks(include_done=True)` で全部を読む)、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む)。`--json --files` は `issue_and_pr_diff`(`issue` と `pr_diff` を同時に)で、PR の大きさと変えたファイルを `pr_files` の欄に足す | 読むだけ。キャッシュが新しい開いているカードなら Issue だけ(`--files` なら PR も) | board-cache(古いときだけ) |
 | `task log`、`task open` | `load_run`(手元の記録だけ) | なし | なし |
 | `task _view <id>`(内部。Rex のタブの中身) | `cmd_view`: `view_record`、`Followed`(ログと `events.jsonl`)、`alive`(2 秒ごと)、`program_status`。Windows ではエラー | なし | なし |
 | `task stop <id>` | `cmd_stop`: `load_run`、`alive`、`task _run`(か `_fix`)のプロセスだけに SIGINT。Windows では送らずにエラー | なし(カードを動かすのは、止められた実行か次の同期) | なし(`runs/<id>.json` を書くのは実行だけ) |
@@ -1168,6 +1168,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない |
 | `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ | 1 分ごと、更新ボタン |
 | `task show <id> --json`(Kiro の拡張の判断の画面) | 同じ子プロセス。60 秒で止める | `task show` と同じ。開いているカードで、キャッシュが新しければ `issue()` の `gh issue view` 1 回だけ。古ければ開いているカードの読み(`ITEMS_QUERY`)を足す。開いているカードになければ(Done など)Project と、Done を含む全部のカードも読む | 人が判断の画面を開いたとき、「読み直す」、操作が済んだあと |
+| PR の大きさ(`task show <id> --json --files` の `pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個までで、PR のファイルがそれより多ければ `truncated` が true | `--files` を付けたときだけ 1 回。PR はカードの `pr`(このマシンの実行の記録)、なければレポートの最後の `PR:` の行。カードの `pr` があれば、`gh issue view` と同時に別のスレッドで読む。なければ Issue を読んだあと。PR がなければ呼ばず、欄もない。まだ呼ぶ画面はない(Kiro の拡張の判断の画面が使う予定: [designs/board-extension-parity.md](designs/board-extension-parity.md) のカード 7) |
 | `task merge <id>`、`task send-back <id> -`、`task comment <id> -`、`task start <id>`、`task done <id>`(Kiro の拡張の判断の画面とボードの行) | 同じ子プロセス。文は標準入力。5 分で止める | それぞれのコマンドと同じ。済んだらボードの読み直し(`task list --max-age 0`)と `task show --json` を 1 回ずつ | 人がボタンを押して確かめたときだけ |
 | ボードの拡張の更新と、かんたんセットアップでの追加(`kiro_extension_run`): IDE の CLI の `--list-extensions --show-versions`、古ければ(`--install-missing` では、記録がなく拡張のない Kiro も) `gh release download <tag> -p task-hub-board-<版>.vsix` と `--install-extension <vsix> --force` | 子プロセス(`ide_clis` が PATH の `kiro`、`code` と、Mac のアプリの中、Windows の `%LOCALAPPDATA%\Programs` から IDE ごとに 1 つ)。1 回 120 秒で止める | GitHub はリリースのファイルの読み 1 回(gh。拡張が古い IDE があるときだけ)。API の点数は使わない | `task update`、インストーラの 9 の段階 |
 | `git merge-base`、`diff`、`ls-files`、`cat-file` など(読むだけ) | git(Kiro の拡張。`src/inspect.ts` の `READ_ONLY` だけ、index の写しで) | - | 人が変更のタブを開いたとき |
@@ -1281,6 +1282,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   出力の管を閉じ、`NetTimeout`(`RuntimeError`)を出します。孫が出力を開いたままでも待ちません
 - Ctrl-C(`KeyboardInterrupt`)でも、同じように `kill_call` で止めてから、そのまま上に投げます。子は別のセッションにいて、
   端末の Ctrl-C が届かないためです。止めた書き込みは、時間切れと同じく、もう GitHub に届いているかもしれません。
+  `task show --json --files` の `gh pr view` だけは別のスレッドで動くので止めません(読むだけなので、残っても何も変えません)。
   `task _run` が git や GitHub の呼び出しの途中で受けた SIGHUP と SIGTERM は、今までどおりその場で終わり、呼び出しは止めません
 - `[sandbox] mode = user` の git は `sudo` の先の専用ユーザーで動くので、こちらの SIGKILL は届きません(`sudo` も SIGKILL を
   中継できない)。`kill_call` は、専用ユーザーの `kill` でもグループを止めます(`kill_as_agent`)。起動した直後で `sudo` が
@@ -1440,9 +1442,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     印のない Issue のコメントになり、次の実行のプロンプトに入る。`task comment` はほかを何も変えない。`task send-back` は
     In review、wait for merge、Blocked のカードだけを Ready に戻し、同じ PR を更新する(新しい PR を作らない)。キューにある PR は
     先にキューから出す。ほかの列と空の文は、何も書かずに断る
-27. Kiro の拡張が動かす `task` は、`list [--max-age 0]`、`show <id> --json`、`merge <id>`、`send-back <id> -`、`comment <id> -`、
-    `start <id>`、`done <id>` だけ(`<id>` は数字だけ)。コメントの文はいつも標準入力で、引数にもシェルにも入らない。メモ以外は
-    人が確かめたときだけ動き(「やめる」なら `task` は 1 回も動かない)、使えない列では動かない。同じカードの操作は 1 つずつ。
+27. Kiro の拡張が動かす `task` は、`list [--max-age 0]`、`show <id> --json [--files]`、`merge <id>`、`send-back <id> -`、
+    `comment <id> -`、`start <id>`、`done <id>` だけ(`<id>` は数字だけ。`--files` は使ってよいが、
+    まだ使っていない)。コメントの文はいつも標準入力で、引数にもシェルにも入らない。メモ以外は人が確かめたときだけ動き(「やめる」なら `task` は 1 回も動かない)、使えない列では動かない。同じカードの操作は 1 つずつ。
     `task start` が始めなかったとき(待ち先がある、枠がない)は、始まったと出さない。チェックは最新のレポートの分だけが残る
 28. `task update` は、ボードの拡張が入っていて版が古い IDE にだけ、そのリリースの VSIX を入れる。拡張のない IDE には
     何もしない。拡張のない Kiro に入れるのは、かんたんセットアップ(`task _kiro-extension --install-missing`)だけで、
@@ -1519,10 +1521,12 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_the_mac_notification_is_left_out_only_when_the_rex_app_shows_one`、`test_what_counts_as_told_by_rex`)。
     Done では省かない(`test_a_blocked_card_that_becomes_done_is_notified_on_this_mac`)
 45. 読むだけの `task show` は、開いているカードを、90 秒以内でボードの変更より後の `board-cache.json` から読む。そのとき GitHub に
-    聞くのは Issue だけで、出力は開いているカードを GitHub から読むときと同じ。キャッシュが使えなければ GitHub から読み、
-    開いているカードになければ Done を含む全部を読む。書くコマンドは、いつも GitHub から読む
+    聞くのは Issue(と `--files` の PR)だけで、出力は開いているカードを GitHub から読むときと同じ。
+    キャッシュが使えなければ GitHub から読み、開いているカードになければ Done を含む全部を読む。書くコマンドは、いつも GitHub から読む
     (`test_show_of_an_open_card_asks_github_for_its_issue_only_while_the_cache_is_fresh`、
-    `test_show_reads_github_for_a_done_card_and_after_a_board_change`)
+    `test_show_reads_github_for_a_done_card_and_after_a_board_change`)。`--files` の PR が読めなくても `task show` は
+    成功し、理由を `pr_files.error` に入れる
+    (`test_show_files_says_why_the_pr_could_not_be_read_and_still_shows_the_card`)
 
 ## 10. テストの仕組み
 
