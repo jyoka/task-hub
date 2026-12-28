@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync,
   utimesSync, writeFileSync,
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
@@ -269,12 +269,13 @@ const NO_FILES = async () => ({ events: '', metrics: '', ini: '' })
 
 type Exec = (args: string[], timeoutMs: number, stdin?: string) => Promise<unknown>
 const NO_EXEC: Exec = async args => { throw new Error(`task ${args.join(' ')} was not expected`) }
+// `watchMs`: how often it looks at task-hub's files. By default never within a test: HOME may be the real one there.
 const start = (run: (fresh?: boolean) => Promise<unknown>, read: () => Promise<unknown> = NO_FILES, globalState = memento(),
-  exec: Exec = NO_EXEC) => {
+  exec: Exec = NO_EXEC, watchMs = 3_600_000) => {
   const { vscode, seen, close } = fakeVscode()
   const ext = load(vscode)
   const context = fakeContext(globalState)
-  ext.activate(context, run, read, exec)
+  ext.activate(context, run, read, exec, watchMs)
   const provider = () => seen.trees[0].provider
   // The top level, or the children of the node `path` names (labels, from the top).
   const view = (...path: string[]) => {
@@ -805,6 +806,165 @@ const cardNode = (b: ReturnType<typeof start>, id: string) => {
   const groups = b.provider().getChildren()
   return groups.flatMap((gr: any) => b.provider().getChildren(gr)).find((n: any) => n.task === id)
 }
+
+// task-hub's folder in a HOME of its own, with the files the extension looks at: every 20 ms here, every second in Kiro.
+const WATCH_MS = 20
+const watched = async (body: (state: string) => Promise<void>, files = true) => withHome(null, async home => {
+  const state = join(home, '.local', 'state', 'task-hub')
+  if (files) {
+    mkdirSync(join(state, 'runs'), { recursive: true })
+    for (const f of ['board-cache.json', 'board-cache.stale', 'events.jsonl']) writeFileSync(join(state, f), '')
+  }
+  await body(state)
+})
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+let later = 0
+// A new modification time, as a write gives it; each one differs from those before.
+const touch = (path: string) => utimesSync(path, new Date(), new Date(Date.now() + ++later * 1000))
+
+test('手元のファイル: どれか 1 つの更新時刻が変わると、見張りの 3 回以内に task list を呼ぶ(--max-age 0 なし)', async () => {
+  for (const name of ['board-cache.json', 'board-cache.stale', 'events.jsonl', 'runs']) {
+    await watched(async state => {
+      // The looks are counted, not timed: a CI machine may be slow. setInterval is the extension's only use of WATCH_MS.
+      let looks = 0
+      const set = globalThis.setInterval
+      const spy = mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) =>
+        set(ms === WATCH_MS ? () => { looks++; fn() } : fn, ms))
+      const fresh: Array<[boolean, number]> = []
+      const b = start(async f => (fresh.push([f === true, looks]), listRun()), NO_FILES, memento(), NO_EXEC, WATCH_MS)
+      try {
+        await until(() => fresh.length === 1 && looks >= 2)
+        const before = looks
+        touch(join(state, name))
+        await until(() => fresh.length === 2)
+        assert.equal(fresh[1][0], false, name)
+        assert.ok(fresh[1][1] - before <= 3, `${name}: ${fresh[1][1] - before} looks`)
+        await sleep(WATCH_MS * 8)
+        assert.equal(fresh.length, 2, `${name}: once for one change`)
+      } finally {
+        b.stop()
+        spy.mock.restore()
+      }
+    })
+  }
+})
+
+test('手元のファイル: runs/ の中のファイルが置き換わっても(task の書き方)task list を呼ぶ', async () => {
+  await watched(async state => {
+    writeFileSync(join(state, 'runs', '900.json'), '{"stage": "agent"}')
+    let runs = 0
+    const b = start(async () => (runs++, listRun()), NO_FILES, memento(), NO_EXEC, WATCH_MS)
+    try {
+      await sleep(WATCH_MS * 4)
+      assert.equal(runs, 1)
+      writeFileSync(join(state, 'runs', '.900.json.1.tmp'), '{"stage": "review"}') // write_atomic in bin/task_hub.py
+      renameSync(join(state, 'runs', '.900.json.1.tmp'), join(state, 'runs', '900.json'))
+      await until(() => runs >= 2)
+    } finally {
+      b.stop()
+    }
+  })
+})
+
+test('手元のファイル: 何も変わらなければ task list を呼ばない。ファイルもフォルダもなければ変化なし、できたら呼ぶ', async () => {
+  await watched(async () => {
+    let runs = 0
+    const b = start(async () => (runs++, listRun()), NO_FILES, memento(), NO_EXEC, WATCH_MS)
+    try {
+      await sleep(WATCH_MS * 15)
+      assert.equal(runs, 1) // only the one when it starts
+    } finally {
+      b.stop()
+    }
+  })
+  await watched(async state => {
+    let runs = 0
+    const b = start(async () => (runs++, listRun()), NO_FILES, memento(), NO_EXEC, WATCH_MS)
+    try {
+      await sleep(WATCH_MS * 15)
+      assert.equal(runs, 1)
+      mkdirSync(state, { recursive: true })
+      writeFileSync(join(state, 'board-cache.json'), '{}')
+      await until(() => runs === 2)
+      rmSync(join(state, 'board-cache.json')) // gone: no change
+      await sleep(WATCH_MS * 8)
+      assert.equal(runs, 2)
+    } finally {
+      b.stop()
+    }
+  }, false)
+})
+
+test('手元のファイル: task list が動いている間の変化は何度でも、終わったあとの 1 回にまとまる。同時に 2 つ動かない', async () => {
+  await watched(async state => {
+    let runs = 0
+    let now = 0
+    let most = 0
+    const ends: Array<() => void> = []
+    const b = start(async () => {
+      runs++
+      most = Math.max(most, ++now)
+      await new Promise<void>(r => ends.push(r))
+      now--
+      return listRun()
+    }, NO_FILES, memento(), NO_EXEC, WATCH_MS)
+    try {
+      await until(() => runs === 1)
+      await sleep(WATCH_MS * 3)
+      for (const f of ['board-cache.stale', 'events.jsonl', 'board-cache.json', 'runs']) {
+        touch(join(state, f))
+        await sleep(WATCH_MS * 3)
+      }
+      assert.equal(runs, 1) // it waits for the one that runs
+      ends[0]()
+      await until(() => runs === 2)
+      await sleep(WATCH_MS * 3)
+      ends[1]()
+      await sleep(WATCH_MS * 8)
+      assert.equal(runs, 2)
+      assert.equal(most, 1)
+    } finally {
+      b.stop()
+      for (const end of ends) end()
+    }
+  })
+})
+
+test('手元のファイル: 拡張を閉じると見るのをやめ、タイマーが残らない。待っていた読み直しもしない', async () => {
+  await watched(async state => {
+    const on = new Set<unknown>()
+    const [set, clear] = [globalThis.setInterval, globalThis.clearInterval]
+    const spies = [mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+      const t = set(fn, ms)
+      on.add(t)
+      return t
+    }), mock.method(globalThis, 'clearInterval', (t: any) => { on.delete(t); clear(t) })]
+    let runs = 0
+    let end = () => {}
+    const b = start(async () => {
+      runs++
+      await new Promise<void>(r => { end = r })
+      return listRun()
+    }, NO_FILES, memento(), NO_EXEC, WATCH_MS)
+    try {
+      await until(() => runs === 1)
+      assert.equal(on.size, 3) // the files, the minute's look, the ship's frames
+      await sleep(WATCH_MS * 3)
+      touch(join(state, 'board-cache.stale'))
+      await sleep(WATCH_MS * 4) // seen, and waiting for the run to end
+      b.stop()
+      assert.equal(on.size, 0)
+      end()
+      touch(join(state, 'events.jsonl'))
+      await sleep(WATCH_MS * 8)
+      assert.equal(runs, 1)
+    } finally {
+      b.stop()
+      end()
+      for (const s of spies) s.mock.restore()
+    }
+  })
+})
 
 test('カードの行に Goal・変更・ログの操作が出て、PR の行はこれまでどおりブラウザで開く', async () => {
   const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -1418,7 +1578,7 @@ test('判断の画面: 承認は確かめてから task merge、やめたら動�
     assert.equal(panel.posted[1].busy, true)
     assert.deepEqual(panel.posted[2], { type: 'status', kind: 'done', label: '済み', text: 'task merge 75\nmerge:\n  id: 75\n  position: 1',
       busy: false, clear: false })
-    assert.deepEqual(fresh, [false, true]) // the board, from GitHub
+    assert.deepEqual(fresh, [false, false]) // the board again, without --max-age 0: that is the refresh button's only
     assert.match(panel.webview.html, /class="result done"><span class="kind">済み<\/span><pre>task merge 75\nmerge:/)
   } finally {
     b.stop()
@@ -1546,7 +1706,8 @@ const buttonsOf = (html: string): string[] => [...html.matchAll(/<button class="
 
 test('始める・取り消す: 行のボタンは Backlog と Blocked のカードにだけ。やめたら task は 1 回も動かない', async () => {
   const task = fakeTask(() => showOf('75', 'In review', ''))
-  const b = start(listRun, NO_FILES, memento(), task.exec)
+  const fresh: boolean[] = []
+  const b = start(async f => (fresh.push(f === true), listRun()), NO_FILES, memento(), task.exec)
   try {
     await b.refresh()
     b.seen.answers.push(undefined) // Esc
@@ -1576,6 +1737,9 @@ test('始める・取り消す: 行のボタンは Backlog と Blocked のカー
     await b.seen.commands.get('taskHub.task.cancel')!('110')
     assert.deepEqual(task.calls[1], { args: ['done', '110'], ms: 300_000 })
     assert.match(b.seen.messages.at(-1), /^#110 取り消す: 済み/)
+    assert.deepEqual(fresh, [false, false, false]) // once after each action, never --max-age 0
+    await b.refresh()
+    assert.equal(fresh.at(-1), true) // the refresh button still asks GitHub
   } finally {
     b.stop()
   }

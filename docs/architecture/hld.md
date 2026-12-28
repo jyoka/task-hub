@@ -157,7 +157,7 @@ flowchart TB
 | エージェントの CLI | Goal を実装し、テストし、レポートを書く。`{session}` を受けると、その ID で会話を保存する。再開のときは `[resume]` のコマンド(組み込みの pi と claude は既定のもの、なければ `[agents]` の新しいセッション)で、同じ `{session}` と「# Resumed」の節を足したプロンプトから続ける。pi と claude はツールのコマンドを `worker/group-shell` に通す(pi は `pi/task-groups.ts`、claude は `CLAUDE_CODE_SHELL_PREFIX`)ので、そのプロセスグループが `runs/<id>.groups/` に記録される | worktree のファイルと `.task-report.md` だけ |
 | B の実行役(実験、`durable/`) | エージェントの 1 つ([durable/README.md](../../durable/README.md))。worktree の `.task-durable/` に会話と途中のツールの呼び出しを SQLite で持ち、同じ `{session}` で起動し直されると、そこから続ける(`harness.resume()`)。pi のログインを読むだけで使う | worktree のファイルと `.task-report.md`、自分の `.task-durable/` だけ |
 | スキル(/task、/chief) | 会話を登録する、ボードを見張って知らせる | `task` の呼び出しだけ(人が頼んだとき) |
-| mod、Kiro の拡張 | ボードを表示する。Kiro の拡張(VS Code でも動く)は、カードの Goal、変更、ログを読み取り専用のタブで開く。要対応のカードは判断の画面(`task show --json` で読む)で、人が押したときだけ `task merge`、`task send-back`、`task comment`、`task start`、`task done` を動かす(ボードの行の始める、取り消すも同じ) | 自分では何も書かない(`task list` と手元のファイルを読む。拡張は worktree を読むだけの git で読む。判断の画面の操作は `task` が書き、チェックは Kiro の globalState)。拡張そのものは、リリースに付いた VSIX を `task update` が入れ直し、拡張のない Kiro にはかんたんセットアップ(Mac、Windows)が入れる(入れたことは `install-manifest.json` に残る) |
+| mod、Kiro の拡張 | ボードを表示する。どちらも 1 分ごとに `task list` で読み、Kiro の拡張は手元のファイルが変わったときにも読む(4.4)。Kiro の拡張(VS Code でも動く)は、カードの Goal、変更、ログを読み取り専用のタブで開く。要対応のカードは判断の画面(`task show --json` で読む)で、人が押したときだけ `task merge`、`task send-back`、`task comment`、`task start`、`task done` を動かす(ボードの行の始める、取り消すも同じ) | 自分では何も書かない(`task list` と手元のファイルを読む。拡張は worktree を読むだけの git で読む。判断の画面の操作は `task` が書き、チェックは Kiro の globalState)。拡張そのものは、リリースに付いた VSIX を `task update` が入れ直し、拡張のない Kiro にはかんたんセットアップ(Mac、Windows)が入れる(入れたことは `install-manifest.json` に残る) |
 | task-rs(実験、`rust/`) | ターミナルの画面(`task-rs tui`)で、ボード、実行、出来事を表示する。判断の画面で、人が `y` で確かめたときだけ `task merge`、`task start`、`task send-back`、`task comment` を子プロセスで動かす(メモの `task comment` は Issue の表示からも)。エージェントのように端末のないところから起動されると、herdr のペインか Rex の block を横に開いて、そこで動く([rust/README.md](../../rust/README.md)、[designs/task-rs-decision-view.md](designs/task-rs-decision-view.md)) | `board-cache.json`(人が読み直したときと、操作のあと)、自分のフォルダ `state/task-rs/`(コメントの控え、チェック)。GitHub には何も書かない(書くのは `task`) |
 | Kiro の hook と workflow、Pi の拡張 | 出来事を会話に届ける | 自分のカーソルのファイルだけ |
 | Slackトリアージ | スレッドからタスクの案を作る | 人が「登録」を押したときの `task new` だけ |
@@ -301,9 +301,12 @@ flowchart LR
     watch["task watch<br/>1 分ごと"] -- "GitHub から読む" --> gh[("GitHub")]
     watch -- "書く" --> cache[("board-cache.json")]
     watch -- "確認の終わりと、途中の進み" --> mark[("watch.json")]
-    mark -- "最後の確認の時刻、止まっていそうか" --> panes
-    panes["mod、Kiro の拡張<br/>1 分ごとに task list"] -- "90 秒以内なら" --> cache
-    panes -- "古いときは 1 つの窓だけ" --> gh
+    mod["mod<br/>1 分ごと"] --> list
+    kext["Kiro の拡張<br/>ファイルが変わったとき(と 1 分ごと)"] --> list
+    kext -. "更新時刻を 1 秒ごとに見る" .-> state[("board-cache.json、board-cache.stale、<br/>events.jsonl、runs/")]
+    mark -- "最後の確認の時刻、止まっていそうか" --> list
+    list["task list"] -- "90 秒以内なら" --> cache
+    list -- "古いときは 1 つの窓だけ" --> gh
     show["task show<br/>(開いているカード)"] -- "90 秒以内なら" --> cache
     show -- "Issue。開いていないカードなら全部のカードも" --> gh
     change["task-hub の変更<br/>set_status、task new など"] -- "印を付ける" --> stale[("board-cache.stale")]

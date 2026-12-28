@@ -1,11 +1,11 @@
 // The task-hub board in Kiro IDE (or VS Code): a view in its own activity bar container, and a status bar entry.
-// No LLM: it runs `task list` (read only) every minute and shows what it printed, with what task-hub's own files
-// (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
+// No LLM: it runs `task list` (read only) when task-hub's own files change, and every minute, and shows what it printed,
+// with what those files (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
 // A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card waiting on you opens in the
 // decision view (src/decide.ts), whose buttons run `task merge`, `task send-back` and `task comment` when you press them.
 import * as vscode from 'vscode'
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -23,7 +23,9 @@ const VIEW = 'taskHub.board'
 const REFRESH = 'taskHub.board.refresh'
 const OPEN = 'taskHub.board.openPr'
 const SHIP = 'taskHub.ship'
+// Every minute too: the line about a stopped `task watch` changes with the time alone.
 const EVERY_MS = 60_000
+const WATCH_MS = 1_000
 const TIMEOUT_MS = 60_000
 // A few frames a second, as the mod's ship.
 const FRAME_MS = 300
@@ -37,8 +39,9 @@ export type Run = (fresh?: boolean) => Promise<Outcome | { reason: string }>
 
 const runTask = (fresh: boolean): ReturnType<Run> => execTask(['list', ...(fresh ? ['--max-age', '0'] : [])], TIMEOUT_MS)
 
-// The minute's look shows the board any task-hub command read in the last 90 seconds; the refresh button asks GitHub
-// (`--max-age 0`), and asks again without it when `bin/task` is older than the flag (it exits 2 on an unknown flag).
+// Every other look shows the board any task-hub command read in the last 90 seconds (`task list` itself asks GitHub when
+// task-hub has changed the board since); only the refresh button always asks GitHub (`--max-age 0`),
+// and asks again without it when `bin/task` is older than the flag (it exits 2 on an unknown flag).
 export const runTaskList: Run = async (fresh = false) => {
   const out = await runTask(fresh)
   return fresh && 'exitCode' in out && out.exitCode === 2 && out.stdout.includes('unknown flag --max-age')
@@ -47,16 +50,51 @@ export const runTaskList: Run = async (fresh = false) => {
 
 export type Read = () => Promise<Files>
 
+const stateDir = (): string => join(homedir(), '.local', 'state', 'task-hub')
+
 // The same files the mod reads, with Node's fs. One that is missing or unreadable reads as empty: the cards still show.
 const optional = (path: string): Promise<string> => readFile(path, 'utf8').catch(() => '')
 export const readFiles: Read = async () => {
-  const state = join(homedir(), '.local', 'state', 'task-hub')
+  const state = stateDir()
   const [events, metrics, ini] = await Promise.all([
     optional(join(state, 'events.jsonl')),
     optional(join(state, 'metrics.jsonl')),
     optional(join(homedir(), '.config', 'task-hub', 'config.ini')),
   ])
   return { events, metrics, ini }
+}
+
+// What changes when the board or a run does. runs/ is the folder: task-hub replaces the files in it, which changes its time.
+const WATCHED = ['board-cache.json', 'board-cache.stale', 'events.jsonl', 'runs']
+
+// Calls `changed` when the modification time of one of WATCHED is not what it was at the last look. It only stats them, and
+// one that is missing or cannot be read counts as unchanged. Returns what stops it.
+const watchFiles = (everyMs: number, changed: () => void): (() => void) => {
+  const paths = WATCHED.map(name => join(stateDir(), name))
+  const last: Array<number | undefined> = paths.map(() => undefined)
+  let first = true
+  let looking = false // a slow disk: the next look waits for this one
+  let stopped = false
+  const look = async (): Promise<void> => {
+    if (looking) return
+    looking = true
+    const times = await Promise.all(paths.map(path => stat(path).then(s => s.mtimeMs, () => undefined)))
+    looking = false
+    let moved = false
+    times.forEach((at, i) => {
+      if (at === undefined || at === last[i]) return
+      last[i] = at
+      moved = true
+    })
+    if (moved && !first && !stopped) changed()
+    first = false
+  }
+  void look()
+  const timer = setInterval(() => void look(), everyMs)
+  return () => {
+    stopped = true
+    clearInterval(timer)
+  }
 }
 
 class BoardView implements vscode.TreeDataProvider<Node> {
@@ -172,9 +210,9 @@ class ShipView implements vscode.WebviewViewProvider {
 }
 
 // `run`, `read` and `exec` are replaced in tests; Kiro calls activate(context) and gets the real `task list`, files
-// and `task` (the decision view's `task show`, `merge`, `send-back` and `comment`).
+// and `task` (the decision view's `task show`, `merge`, `send-back` and `comment`). `watchMs` is shorter in tests.
 export function activate(context: vscode.ExtensionContext, run: Run = runTaskList, read: Read = readFiles,
-  exec: Exec = execTask): void {
+  exec: Exec = execTask, watchMs = WATCH_MS): void {
   const provider = new BoardView()
   const view = vscode.window.createTreeView(VIEW, { treeDataProvider: provider })
   const ship = new ShipView(context)
@@ -205,6 +243,8 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
 
   // One run at a time: the refresh button during a run waits for that run.
   let running: Promise<void> | undefined
+  let again = false // the files changed during the run: one more after it, however many changes
+  let closed = false
   const refresh = (fresh = false): Promise<void> => running ??= Promise.resolve()
     .then(() => run(fresh))
     .catch((err: unknown) => ({ reason: String(err) }))
@@ -217,18 +257,28 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
       await judge(files.metrics).catch(() => {})
       show(board, more)
     })
-    .finally(() => { running = undefined })
+    .finally(() => {
+      running = undefined
+      if (!again || closed) return
+      again = false
+      void refresh()
+    })
+  const changed = (): void => {
+    if (running) again = true
+    else void refresh()
+  }
 
   show(null)
   bar.show()
+  const unwatch = watchFiles(watchMs, changed)
   const timer = setInterval(() => void refresh(), EVERY_MS)
   const frames = setInterval(() => ship.tick(), FRAME_MS)
   context.subscriptions.push(provider, view, bar, vscode.commands.registerCommand(REFRESH, () => refresh(true)),
     vscode.commands.registerCommand(OPEN, (url: string) => vscode.env.openExternal(vscode.Uri.parse(url))),
     vscode.window.registerWebviewViewProvider(SHIP, ship),
-    { dispose: () => { clearInterval(timer); clearInterval(frames) } })
+    { dispose: () => { closed = true; unwatch(); clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
-  registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(true),
+  registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), () => refresh(),
     async () => (await read()).events, exec)
   void refresh()
 }
