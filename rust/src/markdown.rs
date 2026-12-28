@@ -1,7 +1,8 @@
 //! Markdown for the reader: Issue bodies, comments and reports, in two halves:
 //!
 //!   parse()          - pulldown-cmark events -> a small list of Blocks. A copy of task-gpui's (gpui/src/markdown.rs),
-//!                      so that both read the same text the same way. Also keeps where each block starts.
+//!                      so that both read the same text the same way, but for emphasis next to Japanese letters (hinted()).
+//!                      Also keeps where each block starts.
 //!   markdown_lines() - Blocks -> ratatui Lines, in the terminal's own 16 colors. tui.rs wraps them.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -88,7 +89,7 @@ impl Builder {
     }
 
     fn push_text(&mut self, t: &str) {
-        self.inline().text.push_str(&t.replace('\t', "    ")); // a tab has no width on a terminal
+        self.inline().text.push_str(&without_hints(t).replace('\t', "    ")); // a tab has no width on a terminal
     }
 
     /// The collected text becomes a block of the kind the current position says.
@@ -154,10 +155,84 @@ fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH
 }
 
+/// Put next to some `**` before the text is read, and taken out of all that is read. A punctuation mark of an old
+/// shorthand, so that no text has it.
+const HINT: char = '\u{1BC9F}';
+
+fn without_hints(t: &str) -> String {
+    t.replace(HINT, "")
+}
+
+/// What may stand just inside emphasis: at its start, at its end, and at both.
+const OPENING: &str = "「『（［｛【〈《〔〖“‘〝([{<";
+const CLOSING: &str = "」』）］｝】〉》〕〗”’〟)]}>。、．，！？：；…!?:;,";
+const EITHER: &str = "\"'`*_";
+
+/// Punctuation that only Japanese text has: not the curly quotes, dashes and `…`, which English has too.
+fn japanese_punctuation(c: char) -> bool {
+    matches!(c, '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301F}' | '・' | '！'..='／'
+        | '：'..='＠' | '［'..='｀' | '｛'..='･')
+}
+
+/// Whether pulldown-cmark takes `c` as punctuation, as it does emoji, arrows, units and other symbols. It does not tell,
+/// so it is asked: only after a letter can `**` end emphasis right before another letter. A hint next to a character
+/// that it takes as a letter (the end of `⚠️`, for one) would stop emphasis that works without it.
+fn punctuation(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace()
+        && !Parser::new(&format!("**a{c}**b")).any(|e| e == Event::Start(Tag::Strong))
+}
+
+fn japanese_letter(c: char) -> bool {
+    c.is_alphanumeric() && matches!(c, '\u{3005}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF10}'..='\u{FF9F}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Whether a run of `*` or `_` needs a hint between it and `outer`, a letter. CommonMark does not let the run start or
+/// end emphasis there when `inner`, on its other side, is punctuation: it expects a space, which Japanese does not have.
+/// `others` are the marks that belong on the other end of emphasis.
+fn needs_hint(run: &str, inner: char, outer: char, fits: &str, others: &str) -> bool {
+    if !outer.is_alphanumeric() || !(japanese_letter(outer) || japanese_punctuation(inner)) {
+        return false; // English is read as CommonMark says
+    }
+    // `*` and `_` are also in globs and names (`*.md`), so only brackets, quotes and the ends of sentences count there
+    let any = run.starts_with("**") && inner != '/' && !others.contains(inner) && punctuation(inner);
+    any || fits.contains(inner) || EITHER.contains(inner)
+}
+
+/// The text with a HINT at each run of `*` or `_` that needs one, and where they are in the result. With it, the run
+/// can both start and end emphasis, and pulldown-cmark pairs the runs as it always does.
+fn hinted(src: &str) -> (String, Vec<usize>) {
+    let (mut out, mut hints, mut at) = (String::with_capacity(src.len()), vec![], 0);
+    while let Some(start) = src[at..].find(['*', '_']).map(|n| at + n) {
+        let mark = src.as_bytes()[start] as char;
+        let end = src[start..].find(|c| c != mark).map_or(src.len(), |n| start + n);
+        let run = &src[start..end];
+        out.push_str(&src[at..start]);
+        at = end;
+        let (before, after) = (src[..start].chars().next_back(), src[end..].chars().next());
+        let (Some(before), Some(after)) = (before, after) else {
+            out.push_str(run);
+            continue;
+        };
+        if needs_hint(run, after, before, OPENING, CLOSING) {
+            hints.push(out.len());
+            out.push(HINT);
+        }
+        out.push_str(run);
+        if needs_hint(run, before, after, CLOSING, OPENING) {
+            hints.push(out.len());
+            out.push(HINT);
+        }
+    }
+    out.push_str(&src[at..]);
+    (out, hints)
+}
+
 /// The blocks, each with the offset in `src` it starts at.
 fn parse(src: &str) -> Vec<(usize, Block)> {
+    let (src, hints) = hinted(src);
     let mut b = Builder::default();
-    for (event, range) in Parser::new_ext(src, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(&src, options()).into_offset_iter() {
         if b.inline.is_none() {
             b.at = range.start; // no text collected yet: a block that starts now starts here
         }
@@ -187,7 +262,7 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
                 Tag::CodeBlock(kind) => {
                     b.flush();
                     let lang = match kind {
-                        CodeBlockKind::Fenced(l) => l.split_whitespace().next().unwrap_or("").to_string(),
+                        CodeBlockKind::Fenced(l) => without_hints(l.split_whitespace().next().unwrap_or("")),
                         CodeBlockKind::Indented => String::new(),
                     };
                     b.code = Some((lang, String::new()));
@@ -223,7 +298,7 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
                 Tag::Emphasis => b.start_mark(Mark::Italic, String::new()),
                 Tag::Strong => b.start_mark(Mark::Bold, String::new()),
                 Tag::Strikethrough => b.start_mark(Mark::Strike, String::new()),
-                Tag::Link { dest_url, .. } => b.start_mark(Mark::Link, dest_url.to_string()),
+                Tag::Link { dest_url, .. } => b.start_mark(Mark::Link, without_hints(&dest_url)),
                 Tag::Image { dest_url, .. } => b.push_text(&format!("[image: {dest_url}]")),
                 _ => {}
             },
@@ -278,7 +353,7 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
                 _ => {}
             },
             Event::Text(t) => match &mut b.code {
-                Some((_, code)) => code.push_str(&t),
+                Some((_, code)) => code.push_str(&without_hints(&t)),
                 None => b.push_text(&t),
             },
             Event::Code(t) => {
@@ -316,7 +391,8 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
         }
     }
     b.flush();
-    b.blocks
+    let in_src = |at: usize| at - hints.partition_point(|h| *h < at) * HINT.len_utf8();
+    b.blocks.into_iter().map(|(at, block)| (in_src(at), block)).collect()
 }
 
 // ---------- draw ----------
@@ -717,5 +793,117 @@ mod tests {
     #[test]
     fn a_line_that_is_all_bold_is_a_heading_and_no_other_is() {
         assert_eq!(text("x\n**A `b`**\ny\n**C**:\n**D** e\n**F** **G**"), ["x", "", "■ A b", "y", "", "■ C", "D e", "F G"]);
+    }
+
+    /// The text of a paragraph with its bold parts in [] and its italic parts in <>.
+    fn emphasis(md: &str) -> String {
+        let blocks = parse(md);
+        let [(_, Block::Paragraph(p))] = &blocks[..] else { panic!("{md}: {blocks:?}") };
+        let mut out = String::new();
+        for (at, c) in p.text.char_indices().chain([(p.text.len(), '\0')]) {
+            let signs = |edge: fn(&Range<usize>) -> usize, bold: char, italic: char| p.marks.iter()
+                .filter(|(r, _)| edge(r) == at)
+                .filter_map(|(_, m)| match m { Mark::Bold => Some(bold), Mark::Italic => Some(italic), _ => None })
+                .collect::<String>();
+            out.push_str(&signs(|r| r.end, ']', '>'));
+            out.push_str(&signs(|r| r.start, '[', '<'));
+            out.push(c);
+        }
+        out.trim_end_matches('\0').to_string()
+    }
+
+    #[test]
+    fn emphasis_next_to_japanese_letters_is_read_without_spaces_around_it() {
+        for (md, want) in [
+            ("**「引用」**です", "[「引用」]です"),
+            ("**(注)**を読む", "[(注)]を読む"),
+            ("これは**重要。**次に", "これは[重要。]次に"),
+            ("**太字**です", "[太字]です"),
+            // the start of it, and more than one in a sentence: the text between two is not bold
+            ("これは**「引用」**です", "これは[「引用」]です"),
+            ("**「A」**と**「B」**です", "[「A」]と[「B」]です"),
+            ("「注」**重要**です。**次**は", "「注」[重要]です。[次]は"),
+            ("**完了。**PR は**`task`**と**C++**と**50%**の**[文](https://x.y)**だ", "[完了。]PR は[task]と[C++]と[50%]の[文]だ"),
+            // symbols: emoji, arrows, units
+            ("**完了✅**です", "[完了✅]です"),
+            ("これは**🚀開始**です", "これは[🚀開始]です"),
+            ("**A→**です", "[A→]です"),
+            ("これは**→ 次へ**です", "これは[→ 次へ]です"),
+            ("これは**★重要**です", "これは[★重要]です"),
+            ("**気温 5℃**です", "[気温 5℃]です"),
+            ("値は**¥100**です", "値は[¥100]です"),
+            ("これは**⚠️ 注意**です", "これは[⚠️ 注意]です"),
+            ("これは**注意⚠️**です", "これは[注意⚠️]です"),
+            ("これは**重要**⚠️です", "これは[重要]⚠️です"),
+            ("**前**→**後**です", "[前]→[後]です"),
+            // punctuation that English has too
+            ("これは**“引用”**です", "これは[“引用”]です"),
+            ("**待つ…**次に", "[待つ…]次に"),
+            // the other marks
+            ("これは*「引用」*です", "これは<「引用」>です"),
+            ("これは__「引用」__です", "これは[「引用」]です"),
+            ("これは_(注)_です", "これは<(注)>です"),
+            ("これは***「引用」***です", "これは<[「引用」]>です"),
+        ] {
+            let got = emphasis(md);
+            // which of two marks over the same text comes first does not matter
+            assert_eq!(got.replace("[<", "<[").replace(">]", "]>"), want, "{md}");
+        }
+        assert_eq!(text("| **「A」**は | b |\n|---|---|\n| **(注)**を | **「c」** |"), ["「A」は │ b", "────────┼──────", "(注)を  │ 「c」"]);
+        assert_eq!(Screen::new("- 項目の**「引用」**です").at("「引用」"), (Color::Reset, Modifier::BOLD));
+    }
+
+    #[test]
+    fn code_globs_operators_and_english_are_read_as_before() {
+        for md in ["`**「x」**です`", "``これは**「x」**です``"] {
+            let blocks = parse(md);
+            let [(_, Block::Paragraph(p))] = &blocks[..] else { panic!() };
+            assert_eq!((p.text.as_str(), &p.marks[..]), (md.trim_matches('`'), &[(0..p.text.len(), Mark::Code)][..]));
+        }
+        assert_eq!(text("`**x**です`"), ["**x**です"]);
+        assert_eq!(text("```\n**「x」**です\n```\n\n    **「y」**です"), ["┌─ ", "│ **「x」**です", "└─", "", "┌─ ", "│ **「y」**です", "└─"]);
+        assert_eq!(text("[a](https://x.y/「b」**で)"), ["a https://x.y/「b」**で"]);
+        for (md, want) in [
+            ("a**b**c", "a[b]c"),
+            ("**a.**b", "**a.**b"),
+            ("a**\"b\"**c", "a**\"b\"**c"),
+            ("a*\"foo\"*", "a*\"foo\"*"),
+            ("**“Note”**s here", "**“Note”**s here"),
+            ("**wait…**then go", "**wait…**then go"),
+            ("pre**—x—**post", "pre**—x—**post"),
+            ("a*“foo”*", "a*“foo”*"),
+            ("**done✅**now", "**done✅**now"),
+            ("foo_bar_baz", "foo_bar_baz"),
+            ("foo-_(bar)_", "foo-<(bar)>"),
+            ("*(**foo**)*", "<([foo])>"),
+            ("** a **", "** a **"),
+            ("2 ** 3 **", "2 ** 3 **"),
+            ("値は 2 ** 3 ** です", "値は 2 ** 3 ** です"),
+            (r"\*\*「a」\*\*です", "**「a」**です"),
+            ("これは*.mdと*.txtです", "これは*.mdと*.txtです"),
+            ("これは**/*.mdとsrc/**です", "これは**/*.mdとsrc/**です"),
+            ("__init__を", "__init__を"),
+        ] {
+            assert_eq!(emphasis(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn hints_do_not_move_the_blocks() {
+        let md = "**「a」**は**「b」**だ\n\n次\n- c\n";
+        let starts: Vec<&str> = parse(md).iter().map(|(at, _)| md[*at..].lines().next().unwrap()).collect();
+        assert_eq!(starts, ["**「a」**は**「b」**だ", "次", "- c"]);
+    }
+
+    /// A hint next to a mark that pulldown-cmark takes as a letter would stop emphasis that works without it.
+    #[test]
+    fn hints_are_only_next_to_what_pulldown_cmark_takes_as_punctuation() {
+        assert!(punctuation(HINT));
+        for c in ('\0'..=char::MAX).filter(|c| japanese_punctuation(*c)).chain([OPENING, CLOSING].concat().chars()) {
+            assert!(punctuation(c), "{c} U+{:04X}", c as u32);
+        }
+        for c in ['a', '字', ' ', '\u{FE0F}', '\u{200D}'] {
+            assert!(!punctuation(c), "U+{:04X}", c as u32);
+        }
     }
 }
