@@ -198,6 +198,7 @@ Kiro や Claude Code なら、チャットで言えば済みます(「これを�
 | `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
 | `task show <番号> [--full \| --digest \| --json]` | Issue と最新のレポート(`--json` は Kiro の拡張などのプログラム向け) |
 | `task log <番号> [--full]` | このマシンでの実行の出力 |
+| `task stop <番号>` | このマシンでの実行を止める。タブの Ctrl-C と同じで、途中までを push し、カードは Blocked になる。動いていなければ何もしない。Windows では使えない |
 | `task open <番号>` | worktree を IDE で開く(`[ide] open`) |
 | `task events [--follow \| --next]` | 最近の出来事(列の移動、仕分け、長引いている実行) |
 | `task stats [--flaky-days N]` | 実行の集計(レビュー、差し戻し、Blocked の理由、トークン数、費用)と、マージキューが CI を走らせ直したときに落ちたテスト([ときどき落ちるテスト](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |

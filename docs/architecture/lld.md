@@ -172,7 +172,7 @@ classDiagram
 | `blockers`、`waits_for` | GitHub + 計算 | Blocked by のリンク、まだ始められない理由 |
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review でタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
-| `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
+| `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
 | `undelivered`、`drafts` | 手元(`runs/<id>.json`。`set_aside_report` が書き、`launch` と `cmd_fix` が空に戻す) | `share/reports/` によけた、Issue に出ていないレポートのファイル名(空白で区切る)。`undelivered` は前の実行のもの、`drafts` はこの実行のエージェントが書き直す前のもの。Issue のコメントが置き場所を書く(`undelivered_line`。`drafts` は、コメントにレポートがないときだけ) |
@@ -254,13 +254,18 @@ flowchart LR
   再開のあとも止められてレポートがなければ、`finish` が「the watchdog stopped the agent」で Blocked にします。
   `ps` がない(Windows)か失敗したときは、子孫の CPU が分からないので、どちらの段も動きません。テストは `TASK_SILENT_SECONDS` と `TASK_SILENT_GRACE_SECONDS` で短くします
 - `task _run` が SIGHUP か SIGTERM を受けたら(ペインを閉じた、シャットダウン、`kill`)、`interrupted` にシグナルの名前を
-  書いて、その場で終わります。エージェントが動いていれば、先にそのグループを止めます(`Interrupted`)。ほかの間(`[setup]`、
-  git、GitHub)は待たずに終わり、動いている git は止めません。push もカードの移動もしないので、In progress のカードは
+  書いて、その場で終わります。エージェントか `[setup]` のコマンドが動いていれば、先にそのグループを止めます(`Interrupted`)。ほかの間(git、
+  GitHub)は待たずに終わり、動いている git は止めません。push もカードの移動もしないので、In progress のカードは
   そのままで、次の同期が 1 回だけ再開します(ペインを閉じたときも。design.md の決定事項 7)。終わったあと(In review でタブを閉じるとき)の SIGHUP は記録しません。
   シグナルを受けた中では `say` を使わず、「stopped by」の 1 行を `os.write` で stdout とログに直接書きます
   (シグナルが `print` の途中に届くと、同じバッファへの書き込みが「reentrant call」で失敗し、記録せずに終わるため)。
   Ctrl-C は今までどおり、途中までを push して Blocked にします。エージェントの外(`[setup]`、git)で受けた Ctrl-C は
-  `interrupted` に `SIGINT` を書いて終わり、次の同期は再開せずに Blocked にします
+  `interrupted` に `SIGINT` を書いて終わり、次の同期は再開せずに Blocked にします。`[setup]` のコマンドは自分のプロセスグループで
+  動くので(`AGENT_GROUP`)、`run_setup` が先に `stop_agent` でグループごと止めます。worktree に準備だけが動き続けることはありません
+- `task stop <id>`(`cmd_stop`)は、同じ SIGINT を `task _run` に送ります。1 回目でエージェントか `[setup]` を止め始めると、実行が
+  `runs/<id>.json` の `stopping` に `yes` を書きます。2 回目の `task stop` はそれを読んで何も送らず、push を途中で切りません。
+  次のエージェント(replanner など)か競合の解消(`launch_fix`)が始まると `stopping` は空に戻り、また止められます。`cmd_run` と `cmd_fix` は、始めに SIGINT の
+  受け方を既定に戻します。ジョブ制御のないシェルの `task watch &` から始まると、SIGINT を無視する設定を受け継ぐためです
 - herdr のタブで動かすときは、ランチャーが `HOME`、`PATH`、`TASK_*`、`GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`[runner] pass_env` だけを
   渡します。ペインがもともと持つ環境変数(herdr のサーバーのもの)に足し、`scrub` の名前だけを `unset` で消します
 - 実行(`start_logged`、herdr のランチャー)とエージェント(`agent_process`)の環境からは、全部の表示役の `scrub` の名前
@@ -286,6 +291,7 @@ flowchart LR
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
 | `task show` | `get`、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む) | 読むだけ | なし |
 | `task log`、`task open` | `load_run`(手元の記録だけ) | なし | なし |
+| `task stop <id>` | `cmd_stop`: `load_run`、`alive`、`task _run`(か `_fix`)のプロセスだけに SIGINT。Windows では送らずにエラー | なし(カードを動かすのは、止められた実行か次の同期) | なし(`runs/<id>.json` を書くのは実行だけ) |
 | `task events`、`task stats` | `events_named`、`cmd_stats`、`flaky_lines` | なし | なし |
 | `task digest` | `digest_report`(`digest_groups`、`digest_item`、`run_totals`)、`board_url` | なし(ボードの URL は board-meta から) | なし |
 | `task update` | `cmd_update`、`restart_watch`、`copy_kiro`、`kiro_extension`。かんたんセットアップで入れた clone は `update_by_installer`(新しい版のインストーラを動かし、拡張もそのインストーラが入れる。最新の版なら `kiro_extension` だけ) | なし(origin のタグを読む)。拡張が古い IDE があるときだけ `gh release download` | LIB を新しい版に、Kiro のフックとワークフローのコピー、IDE のボードの拡張 |
@@ -1333,6 +1339,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | マージキューの段の失敗(GitHub、git) | `github_errors` に出し、キューの同じ段を次の確認でやり直す。解けない競合、落ちたチェック、時間切れ、マージできない `mergeStateStatus`、失敗した push はカードを Blocked(`merge queue: ...`)にしてキューから外す。push が失敗したマージコミットは worktree に残し、`reset --hard` で捨てない。入れ直すと、push するかを `origin/<head>` と比べて決めるので、残したコミットが push される |
 | revert の失敗(GitHub、git) | `github_errors` に出し、同じ watch を次の確認でやり直す。PR はブランチから探してから作るので 2 つにならない。`git revert` の競合は PR を作らず、理由を付けて知らせ、キューを止める |
 | `task _fix` の失敗 | マージを取り消して何も push しない。カードを Blocked にしてコメント。それも書けなければカードは元の列のまま、キューの次の確認が同じ base でまた競合を見つけて Blocked にする |
+| `task stop` の相手がもう終わった、pid が別のプロセスのものになった | `alive` で確かめてから送る。合わなければ `not running on this machine (no-op)` で、終了コード 0 |
+| `task _fix` のエージェントの外(git、push)で `task stop` が届いた | エージェントの失敗と同じく、マージを取り消し、カードを Blocked にしてコメントする。取り消しとコメントの間に届いた SIGINT は無視する |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |
 | つないだタスクの写しの失敗(4.6) | 無視して stderr に `warning:` を 1 行(実行の中ならログに)。個人のカード、コメント、PR、実行は写しがないときと同じに進む。次の変化のときにまた写す(`move` は今の列を読むので、取りこぼした Status も次で合う) |
 

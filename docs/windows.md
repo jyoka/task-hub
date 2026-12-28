@@ -541,6 +541,7 @@ ConstrainedLanguage モードで、スクリプトから .NET を使うツール
 | `task` の入れ方 | `~/.local/bin/task` へのリンク | `windows\install.ps1` が書く `~\.local\bin\task.cmd`(Git Bash 用に `task` も) |
 | `task watch` の常駐 | launchd の plist | タスク スケジューラ(拒否されたらスタートアップ フォルダー)。`install.ps1 -Watch` |
 | 作業の見え方 | herdr のタブ、なければ裏で実行 | いつも裏で実行(herdr は Windows にありません)。`task log <番号>` で追う |
+| 実行を止める | `task stop <番号>`、または herdr のタブで Ctrl-C | できません。`task stop` は何も送らず、エラーで終わります。裏の実行は、打った画面とは別の見えないコンソールで動き、Ctrl-C を送れないためです。プロセスを強制終了すると、途中までが push されず、task-hub が 1 回だけ再開します |
 | 通知 | herdr か macOS の通知 | Windows の通知(Windows PowerShell 5.1 から出します) |
 | `[setup]` のコマンド | `sh` | PowerShell |
 | 作業中かの判定 | `ps` | Windows の API で、プロセスのコマンドラインを読む |
