@@ -444,6 +444,11 @@ class RexDisplayTest(unittest.TestCase):
     def tabs(self, tid):
         return [w["label"] for w in self.session()["windows"] if w["label"].startswith(f"#{tid} ")]
 
+    def status(self, tab):
+        """The state the tab's program reported last (OSC 7501), as Rex keeps it."""
+        (record,) = json.loads(self.rex("block", "call", "-b", tab, "program_status").stdout)["records"]
+        return record
+
     def new_in_a_pane(self, mode):
         """`task new` in a pane of the session, as an agent there runs it."""
         out = self.root / f"new-{mode}.txt"
@@ -468,19 +473,37 @@ class RexDisplayTest(unittest.TestCase):
         self.hub.wait_for(lambda: f"task {tid} is now Blocked" in self.rex("block", "capture", "-b", tab).stdout,
                           what=lambda: "the log in the tab:\n" + self.rex("block", "capture", "-b", tab).stdout)
         self.assertEqual(self.session()["active_window_id"], focused)
+        status = self.status(tab)  # what the app shows on the tab, and in its notification
+        self.assertEqual((status["state"], status["kind"], status["app"]), ("blocked", "question", "task-hub"))
+        self.assertTrue(status["msg"].startswith(f"#{tid} "), status)
         self.hub.task("done", tid)
         self.assertEqual(self.tabs(tid), [])
         self.assertEqual(len(self.rex("ls", "--json").stdout.split("session_id")), 2)  # no session of its own
         self.assertNotIn("warning", "".join(self.hub.stderr))
 
-    def test_the_tab_closes_at_in_review(self):
+    def test_the_tab_says_done_at_in_review_and_closes_with_the_card(self):
         tid = self.new_in_a_pane("ok")
         self.hub.task("start", tid)
-        self.assertTrue(self.hub.run_state(tid)["log"])
+        tab = self.hub.run_state(tid)["tab"]
         self.assertEqual(self.hub.wait(tid), "In review")
         self.hub.wait_ended(tid)
-        self.assertIn("Closing this tab", self.hub.task("log", tid))  # it had one
+        view = lambda: json.loads(self.rex("block", "call", "-b", tab, "process").stdout)
+        self.hub.wait_for(lambda: self.status(tab)["state"] == "done", what=lambda: f"done: {self.status(tab)}")
+        pid = self.status(tab)["owner"]["pid"]
+        self.hub.wait_for(lambda: test_task.process_gone(pid), what=lambda: f"the view to end: {view()}")
+        self.assertEqual(self.tabs(tid), [f"#{tid} Add hello"])  # --keep-open
+        self.assertEqual(self.status(tab)["state"], "done")
+        self.hub.task("done", tid)
         self.assertEqual(self.tabs(tid), [])
+
+    def test_a_status_in_the_log_is_not_the_tabs(self):
+        tid = self.new_in_a_pane("slow")
+        self.hub.task("start", tid)
+        state = self.hub.run_state(tid)
+        with open(state["log"], "a") as log:
+            log.write("an agent's \x1b]7501;state=error:app=task-hub\x1b\\output\n")
+        self.hub.wait_for(lambda: "an agent's output" in self.rex("block", "capture", "-b", state["tab"]).stdout)
+        self.assertEqual(self.status(state["tab"])["state"], "working")
 
     def test_closing_the_tab_or_stopping_the_server_leaves_the_run_going(self):
         tid = self.new_in_a_pane("slow")

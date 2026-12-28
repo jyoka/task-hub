@@ -156,6 +156,7 @@ BALANCE_SECONDS = int(os.environ.get("TASK_BALANCE_SECONDS") or 60)  # tests: a 
 # connection lost while the machine slept leaves them waiting for good (tests: a few seconds)
 NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
+REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
 CLAUDE_P = ("env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=1800000"
             " claude -p --dangerously-skip-permissions --output-format stream-json --verbose")
@@ -1848,8 +1849,8 @@ $m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShe
 
 
 def notify(e):
-    """Show the event if [notify] events lists it: on this machine (herdr, else macOS, Windows or notify-send),
-    and on the phone too when [notify] ntfy is set.
+    """Show the event if [notify] events lists it: on this machine (herdr, else macOS, Windows or notify-send; none
+    of them when the run's own display shows it), and on the phone too when [notify] ntfy is set.
     Fire and forget: a missing or hanging notifier must never cost the run or the command that wrote the event."""
     try:
         wanted = {x.strip().lower() for x in config()["notify"].get("events", "").split(",") if x.strip()}
@@ -1871,7 +1872,7 @@ def notify(e):
                "critical" if e["event"] in (BLOCKED, "replan", *ALWAYS_NOTIFY) else "normal", title, body]
     else:
         cmd = None
-    if cmd:
+    if cmd and not told_in_display(e):
         detach(cmd, {"TASK_HUB_TITLE": title, "TASK_HUB_BODY": body})
     if post := ntfy_post(e, title, body):  # in addition to this machine's: the phone is for when nobody is here
         ntfy_send(post)
@@ -2397,6 +2398,7 @@ class Display:
 
     name = ""  # in runs/<id>.json and asked/<id>.json as `display`
     scrub = ()  # what it sets in its panes that no run or agent gets, in this display or another (run_env)
+    stays_in_review = False  # whether the run's place stays open at In review, until the card is Done or runs again
 
     def here(self):
         """The asked/<id>.json record of the place this process runs in, or None when that is not in this display."""
@@ -2415,6 +2417,10 @@ class Display:
     def close(self, t, asked):
         """Close the place `open` made for t, only if it is still this task's: ids get reused."""
         raise NotImplementedError
+
+    def told(self, t, asked, e):
+        """Whether this display itself has just notified the person of the event e of t's run: notify then does not."""
+        return False
 
     def where(self, t):
         """The place of t's run, in words."""
@@ -2500,14 +2506,16 @@ class HerdrDisplay(Display):
 
 
 class RexDisplay(Display):
-    """The run goes in the background, and the tab only follows its log: closing the tab, or restarting the Rex
-    server, leaves the run going. Whatever fails here costs the tab, never the run."""
+    """The run goes in the background, and the tab only follows its log (`task _view`), which tells Rex the card's
+    state: closing the tab, or restarting the Rex server, leaves the run going. Whatever fails here costs the tab,
+    never the run."""
 
     name = "rex"
+    stays_in_review = True  # Rex takes its mark and its notification back once the tab closes
     scrub = ("REX_BLOCK", "REX_SESSION", "OSC7577_TOKEN")  # with these an agent could act as the pane's own program
 
     def on(self):
-        return os.environ.get("TASK_REX") != "0" and not WINDOWS  # Windows has no tail
+        return os.environ.get("TASK_REX") != "0" and not WINDOWS  # Rex on Windows is untried
 
     def rex(self, program, server, *args):
         """Rex's answer as (JSON or None, why there is none). Every call goes through here: it never starts a server
@@ -2556,8 +2564,6 @@ class RexDisplay(Display):
             return False
         if not self.known(asked):
             why = "the record of its session is broken"
-        elif not shutil.which("tail"):
-            why = "there is no `tail` to follow the log with"
         else:
             session, why = self.session(asked)
             if session:
@@ -2570,10 +2576,10 @@ class RexDisplay(Display):
               file=sys.stderr, flush=True)
 
     def open(self, t, asked, cwd, cmd):
-        """-F waits for the log, which the run has not begun, and goes on when it is made anew."""
+        """--keep-open: `task _view` ends at In review, and its `done` stays with the tab."""
         made, why = self.rex(asked["bin"], asked["server"], "window", "new", "-s", asked["workspace"],
-                             f"#{t['id']} {t['title']}"[:40], "--focus=false", "--shell=none", "-c", cwd, "--json", "--",
-                             "tail", "-n", "200", "-F", t["log"])
+                             f"#{t['id']} {t['title']}"[:40], "--focus=false", "--shell=none", "--keep-open", "-c", cwd,
+                             "--json", "--", sys.executable, str(BIN), "_view", t["id"])
         try:
             t["tab"], t["workspace"] = made["block_ids"][0], asked["workspace"]
         except (TypeError, KeyError, IndexError):
@@ -2589,6 +2595,32 @@ class RexDisplay(Display):
                 if window["label"].startswith(f"#{t['id']} ") and any(
                         b["block_id"] == t["tab"] for layer in window["layers"] for b in layer["blocks"]):
                     self.rex(asked["bin"], asked["server"], "block", "close", t["tab"])
+
+    def told(self, t, asked, e):
+        """Rex.app shows a notification of its own for a tab's `blocked` or `done` (`task _view`). Asked of Rex, never
+        assumed: the app is connected on a Mac, and Rex has the state of this very event from the tab. The view
+        reports a moment after the event is written, so it is waited for, briefly. A second Blocked in a row changes
+        no state, so Rex shows nothing for it: what it has is then older than the event. Not for Done, which the view
+        reports as `done` too: the tab closes right after it, and Rex takes its notification back."""
+        if e["event"] not in (BLOCKED, IN_REVIEW) or not (self.on() and self.known(asked) and t.get("tab")):
+            return False
+        state = VIEW_STATES[e["event"]]
+        at = lambda stamp: datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", stamp).replace("Z", "+00:00"))  # seconds
+        end = time.monotonic() + REX_TOLD_SECONDS
+        with contextlib.suppress(TypeError, KeyError, AttributeError, ValueError):  # no answer, or of another shape
+            clients, _ = self.rex(asked["bin"], asked["server"], "client", "ls", "--json")
+            apps = [c for c in clients["clients"] if (c.get("info") or {}).get("kind") == "app"]
+            if not any(c["info"].get("platform") == "macos" and c.get("connection_state") == "connected" for c in apps):
+                return False
+            while True:
+                said, _ = self.rex(asked["bin"], asked["server"], "block", "call", "-b", t["tab"], "program_status")
+                if any(r.get("app") == VIEW_APP and r["state"] == state and at(r["updated_at"]) >= at(e["time"])
+                       for r in said["records"]):
+                    return True
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.1)
+        return False
 
     def where(self, t):
         return f"rex tab \"#{t['id']}\" ({home(t['log'])})"
@@ -2626,6 +2658,13 @@ def close_display(t):
         display = display_named(t.get("display"))
         if display:
             display.close(t, read_asked(t))
+
+
+def told_in_display(e):
+    """Whether the display of the event's run has notified the person of it itself (Display.told)."""
+    t = load_run(e.get("id"))
+    display = display_named(t.get("display")) if t.get("tab") else None
+    return bool(display and display.told(t, read_asked(t), e))
 
 
 def run_place(t):
@@ -5887,7 +5926,8 @@ def run_task(t, say):
     set_stage(t, "")  # the pid stays: once this process is gone, `alive` knows the run has ended
     record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
                 "status": status}, say)
-    if status == IN_REVIEW and (t.get("tab") or t.get("workspace")):  # nothing more to see here: `task log` keeps it
+    stays = getattr(display_named(t.get("display")), "stays_in_review", False)
+    if status == IN_REVIEW and (t.get("tab") or t.get("workspace")) and not stays:  # `task log` keeps what it showed
         say(f"== task {t['id']} is now {status}. Closing this tab; `task log {t['id']}` has the output.")
         closing = dict(t)
         t["display"] = t["tab"] = t["workspace"] = ""
@@ -9212,6 +9252,118 @@ def cmd_log(a):
         *([f"help: Run `task log {t['id']} --full` for all lines"] if len(lines) > len(shown) else []))
 
 
+VIEW_APP = "task-hub"
+# the card's Status as a state of the Program Status Protocol (OSC 7501); any other Status: idle, no run and no question
+VIEW_STATES = {IN_PROGRESS: "working", BLOCKED: "blocked", IN_REVIEW: "done", WAIT_FOR_MERGE: "done", DONE: "done"}
+VIEW_LINES = 200  # of the log so far, when the view begins
+VIEW_SECONDS = 0.25  # between two looks at the log and the events
+VIEW_ALIVE_SECONDS = 2  # between two looks at the run's process (ps)
+VIEW_MSG = 300  # chars; the protocol takes 2,048 bytes
+# a terminal's control sequence: a string one (OSC, DCS, SOS, PM, APC) up to its end or the line's, CSI, any other
+CONTROL_SEQUENCE = (r"(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"
+                    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]?")
+
+
+class Followed:
+    """A file that grows: lines() gives the whole lines added since the last look, from the start when it was made
+    anew or cut, and none while it is not there."""
+
+    def __init__(self, path):
+        self.path, self.pos, self.inode = path, 0, None
+
+    def lines(self):
+        try:
+            with open(self.path, "rb") as f:
+                now_ = os.fstat(f.fileno())
+                if now_.st_ino != self.inode or now_.st_size < self.pos:
+                    self.pos, self.inode = 0, now_.st_ino
+                f.seek(self.pos)
+                chunk = f.read()
+        except OSError:
+            return []
+        whole = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written waits for the next look
+        self.pos += len(whole)
+        return whole.decode(errors="replace").split("\n")[:-1]
+
+
+def without_controls(text):
+    """text without anything a terminal obeys: an agent's output must not set the tab's state (OSC 7501), its title
+    or the clipboard. Only newlines and tabs stay; colours go too."""
+    text = re.sub(CONTROL_SEQUENCE, "", re.sub(r"\r+\n?", "\n", text))
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+
+def program_status(state, msg):
+    """The report of the Program Status Protocol (OSC 7501, superlogical.com/rex/docs/build/program-status): msg is
+    base64, and a terminal refuses one with a control character in it."""
+    from base64 import b64encode
+    line = clip("".join(c if c.isprintable() else " " for c in msg), VIEW_MSG)
+    kind = ":kind=question" if state == "blocked" else ""
+    return f"\x1b]7501;state={state}{kind}:app={VIEW_APP}:msg={b64encode(line.encode()).decode()}\x1b\\"
+
+
+def view_record(tid):
+    """The run to show. start_run opens the tab a moment before it saves the run's record: one that is missing, or of
+    a run that is over, may be the last run's, so the new one gets a moment to come."""
+    end = time.monotonic() + 2
+    while True:
+        t = load_run(tid)
+        if t.get("stage") and alive(t) or time.monotonic() >= end:
+            return t
+        time.sleep(0.05)
+
+
+def view_status(t, e, gone):
+    """(state, msg) of a run for program_status. e: its card's newest Status event, {} before the first; gone: its
+    process is. The number comes first in msg: Rex shows msg in place of the tab's name while the state is blocked."""
+    state = VIEW_STATES.get(e.get("event") or IN_PROGRESS, "idle")
+    if state == "working" and gone and not t.get("limit_until"):  # the next check of the board resumes or blocks it
+        return "error", f"#{t['id']} the run stopped before it finished ({t.get('interrupted') or 'its process is gone'})"
+    if state == "blocked":
+        return state, f"#{t['id']} {e.get('reason') or t.get('title', '')}"
+    return state, f"#{t['id']} {e.get('event') or IN_PROGRESS}: {t.get('title', '')}"
+
+
+def cmd_view(a):
+    """The tab of a run that goes in the background (RexDisplay.open): its log as it grows, without control sequences,
+    and the card's state for the terminal (program_status) each time that changes. Read from this machine's files
+    alone: nothing is asked of GitHub. It goes on while the card is Blocked, since a terminal drops `blocked` once the
+    program ends, and ends after In review, whose `done` stays."""
+    if WINDOWS:
+        fail("`task _view` does not work on Windows", f"`task log {a['id']}` shows the run's output")
+    t = view_record(a["id"])
+    if not t.get("log"):
+        out(f"view: task {a['id']} has not run on this machine")
+        return
+
+    def show(text):  # bytes: in a pane without a locale, print would refuse Japanese
+        sys.stdout.buffer.write(text.encode(errors="replace"))
+        sys.stdout.buffer.flush()
+
+    log, events, since = Followed(t["log"]), Followed(EVENTS), t.get("resumed_at") or t.get("started") or ""
+    lines, newest, told, looked = log.lines()[-VIEW_LINES:], {}, "", None
+    while True:
+        if looked is None or time.monotonic() - looked >= VIEW_ALIVE_SECONDS:
+            t, looked = load_run(t["id"]) or t, time.monotonic()
+            gone = not alive(t)  # before the events: a run writes its last one before it ends
+        if lines:
+            show(without_controls("\n".join(lines) + "\n"))
+        for line in events.lines():
+            if f'"{t["id"]}"' in line:
+                with contextlib.suppress(ValueError, AttributeError):  # a line a crash cut short
+                    e = json.loads(line)
+                    if e.get("id") == t["id"] and e.get("event") in StatusLifecycle.all and e.get("time", "") >= since:
+                        newest = e
+        state, msg = view_status(t, newest, gone)
+        if state != told:
+            show(program_status(state, msg))
+            told = state
+        lines = log.lines()
+        if state == "done" and gone and not lines:
+            return
+        time.sleep(VIEW_SECONDS)
+
+
 def cmd_stop(a):
     """Stop the task's run (or its conflict fix) on this machine as Ctrl-C in its pane does: SIGINT to `_run` alone,
     which stops its agent itself. Reads and writes nothing on GitHub: the run moves its card."""
@@ -10051,6 +10203,8 @@ COMMANDS = {
                  "task feedback [--feature]  # report a bug (or ask for a feature) on task-hub's GitHub: opens the "
                  "form with the version and OS filled in, or prints its URL"),
     "_run": (cmd_run, ["id"], {}, "task _run <id>  # internal: one agent run, started by task-hub"),
+    "_view": (cmd_view, ["id"], {}, "task _view <id>  # internal: the run's log and the card's state (OSC 7501), in the "
+              "Rex tab task-hub opens (not on Windows)"),
     "_fix": (cmd_fix, ["id", "base"], {}, "task _fix <id> <base>  # internal: one conflict fix, started by the merge queue"),
     "_kiro-copy": (cmd_kiro_copy, ["key"], {"to": True},
                    "task _kiro-copy kiro-hook|kiro-workflow [--to FILE]  # internal, for windows/install.ps1 and "
