@@ -274,8 +274,7 @@ and `could not read the comments: <reason>`.
 ## Open it beside your work
 
 task-rs is an ordinary terminal program: it needs no plugin or setting for any of these. In a pane narrower than 110
-columns the details go under the board. The decision view is not in the `task-rs-v0.3.0` binary:
-[build from source](#build-from-source) for it until a newer `task-rs-v*` is out.
+columns the details go under the board.
 
 - **Ghostty, herdr**: split the window or the pane, and type `task-rs tui` in the new one.
 - **Rex**: from the pane you work in, one command opens it on the right, in 40% of the width:
@@ -382,7 +381,6 @@ pane. `TASK_HERDR=0` turns the new pane off.
 Inside [Rex](https://superlogical.com/rex) it does the same with a Rex block, in 40% of the width, and prints one line:
 `tui: opened in Rex <new block>, to the right of <block>`. In a herdr pane inside Rex, herdr is used. `TASK_REX=0` turns
 the new block off. If Rex does not open it, `task-rs tui` stops with Rex's error, and it never starts a Rex server.
-The `task-rs-v0.3.0` binary does not do this yet: [build from source](#build-from-source) for it.
 
 With no terminal and neither herdr nor Rex, it stops with an error.
 
@@ -393,7 +391,7 @@ installs it: it follows only `v1.2.3` tags, so other task-hub users do not get t
 
 ```sh
 uname -m    # must print arm64
-gh release download task-rs-v0.3.0 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
+gh release download task-rs-v0.4.0 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
   -O ~/.local/bin/task-rs --clobber
 chmod +x ~/.local/bin/task-rs
 task-rs fetch && task-rs tui
