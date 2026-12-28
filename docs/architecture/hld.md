@@ -28,7 +28,7 @@ flowchart LR
     gh[("GitHub<br/>Issue、Project、PR")]
     team[("チームの GitHub<br/>組織のリポジトリ、Project")]
     agents["エージェントの CLI<br/>claude -p、codex、pi、kiro-cli"]
-    herdr["herdr<br/>タブ、通知"]
+    herdr["表示役(herdr、Rex)<br/>タブ。herdr は通知も"]
     os["OS の通知<br/>macOS、Windows"]
 
     you -- "話す、頼む" --> chat
@@ -70,6 +70,7 @@ flowchart TB
         board["ボードの読み書き<br/>board、tasks、set_status"]
         notify["出来事と通知<br/>emit、notify"]
         trig["トリガー<br/>check_triggers(task watch だけ)"]
+        display["表示役<br/>display_for、HerdrDisplay、RexDisplay"]
         links["つなぎ先<br/>task share、to_team、つなぎ手 TeamGitHub"]
         mergeq["マージキュー(任意)<br/>task merge、merge_queue"]
         check["Goal の確かめ<br/>task check、readiness_gate"]
@@ -90,7 +91,7 @@ flowchart TB
         team[("チームの GitHub")]
         agents["エージェントの CLI"]
         durable["B の実行役(実験)<br/>durable/、Pi Durable"]
-        herdr["herdr、OS の通知"]
+        herdr["herdr、Rex、OS の通知"]
         ntfy["ntfy<br/>(任意。スマートフォンへ)"]
     end
 
@@ -115,6 +116,9 @@ flowchart TB
     trig --> state
     sync --> board
     sync -- "起動" --> runner
+    sync -- "タブを開く" --> display
+    runner -- "In review で閉じる" --> display
+    display -- "herdr はタブで実行、Rex はログを追うタブ" --> herdr
     sync --> mergeq
     cli --> mergeq
     mergeq -- "gh pr view、checks、merge、git push" --> gh
@@ -142,7 +146,8 @@ flowchart TB
 | 部品 | 役割 | 書いてよいもの |
 |---|---|---|
 | `bin/task`(ランチャー)と `bin/task_hub.py`(本体) | `bin/task` は `task_hub.py` を読み込むだけ(バイトコードを `__pycache__` に残し、起動を速くする。[lld.md](lld.md) の 1 章)。本体は CLI、同期、開始、ボードの読み書き、通知、トリガーのカード([triggers.md](../triggers.md))。In progress で `task _run` が死んだカードを、1 回だけ再開する(`relaunch`)。2 回目は Blocked | GitHub のボード、手元の状態、作業場所 |
-| `task _run <番号>` | 1 回の実行(準備、エージェント、レビュー、PR、仕分け)。エージェントを自分のプロセスグループで動かし、止められたとき(Ctrl-C、SIGHUP、SIGTERM)はグループごと止める。出力も CPU もなく黙って止まったコマンドは watchdog が止める。記録の段階(`resume_stage`)から続ける。エージェントが外から kill されたとき、watchdog がエージェントを止めたときは、その場で 1 回だけ再開する。エージェントを起動する前に、前のエージェントが残したツールのコマンドのグループを止める(`stop_left_commands`) | そのタスクの worktree、実行の記録、GitHub のそのタスク |
+| 表示役(`Display`。`HerdrDisplay`、`RexDisplay`) | 実行の様子を見せる場所。herdr はタブの中で実行を動かし、Rex はバックグラウンドの実行のログを追うタブだけを開く。どちらを使うかは、頼んだ場所の記録(`asked/<番号>.json`)で決まる。使えなくても実行は止めない | 自分が開いたタブだけを閉じる。`asked/<番号>.json` |
+| `task _run <番号>` | 1 回の実行(準備、エージェント、レビュー、PR、仕分け)。In review で表示役のタブを閉じる。エージェントを自分のプロセスグループで動かし、止められたとき(Ctrl-C、SIGHUP、SIGTERM)はグループごと止める。出力も CPU もなく黙って止まったコマンドは watchdog が止める。記録の段階(`resume_stage`)から続ける。エージェントが外から kill されたとき、watchdog がエージェントを止めたときは、その場で 1 回だけ再開する。エージェントを起動する前に、前のエージェントが残したツールのコマンドのグループを止める(`stop_left_commands`) | そのタスクの worktree、実行の記録、GitHub のそのタスク |
 | つなぎ先(`task share`、`to_team`、つなぎ手) | 選んだタスクをチームの GitHub に写し、個人の Issue につなぎ先を記録する。そのあとも、task-hub が Status を変えたとき、実行を始めるとき、Report や仕分けを書いたとき、閉じたときにチームへ写す(失敗しても止めない)。つなぎ手は共有先の種類ごとの部品で、今はチームの GitHub(`TeamGitHub`)だけ | チームの Issue(本文、コメント、閉じる)とカード、個人の Issue のつなぎ先のコメント、開いている PR の `Closes` |
 | エージェントの CLI | Goal を実装し、テストし、レポートを書く。`{session}` を受けると、その ID で会話を保存する。再開のときは `[resume]` のコマンド(組み込みの pi と claude は既定のもの、なければ `[agents]` の新しいセッション)で、同じ `{session}` と「# Resumed」の節を足したプロンプトから続ける。pi と claude はツールのコマンドを `worker/group-shell` に通す(pi は `pi/task-groups.ts`、claude は `CLAUDE_CODE_SHELL_PREFIX`)ので、そのプロセスグループが `runs/<id>.groups/` に記録される | worktree のファイルと `.task-report.md` だけ |
 | B の実行役(実験、`durable/`) | エージェントの 1 つ([durable/README.md](../../durable/README.md))。worktree の `.task-durable/` に会話と途中のツールの呼び出しを SQLite で持ち、同じ `{session}` で起動し直されると、そこから続ける(`harness.resume()`)。pi のログインを読むだけで使う | worktree のファイルと `.task-report.md`、自分の `.task-durable/` だけ |
@@ -178,7 +183,7 @@ sequenceDiagram
     end
     Task->>Task: 待ち先と枠を確かめる
     Task->>GH: In progress にする
-    Task->>Run: 起動(herdr のタブ、またはバックグラウンド)
+    Task->>Run: 起動(herdr のタブ、バックグラウンドと Rex のログのタブ、またはバックグラウンド)
     Run->>Run: [setup]、Goal の paid api があれば [balance] で残高を確かめる(足りなければ Blocked)
     Run->>Agent: プロンプト(Goal、前回のレポート、前回より後の人のコメント)
     Agent-->>Run: ファイルの変更と .task-report.md
@@ -457,6 +462,8 @@ flowchart TB
     lib -. "task update が入れ直す(入っている IDE だけ)" .-> ide
 ```
 
+- `task watch` は launchd で動かすのを勧めます。ターミナルを閉じても、Rex のサーバーを再起動しても止まりません。Rex のタブの
+  `task watch` は、Rex の再起動で止まるので勧めません([rex.md](../rex.md))
 - 動かす用の clone はリリースのタグだけを使います。開発用の clone のブランチで本物のタスクは動きません
 - Windows は、Kiro IDE のチャット(「セットアップして」)から `windows\install.ps1` が入れ、`-Watch` で Task Scheduler に
   `task watch` を常駐させます([windows-quickstart.md](../windows-quickstart.md)、[windows.md](../windows.md))。
@@ -471,7 +478,7 @@ flowchart TB
 | 項目 | 目標と、守っている仕組み |
 |---|---|
 | GitHub の利用上限 | `task watch` は 1 時間で約 60 ポイント。必要な欄だけを取る問い合わせ、ボードのキャッシュ、マージの確認は REST。マージキューは、キューのあるリポジトリごとに 1 分に `gh pr view` と `gh pr checks` を 1 回ずつ足す(キューが空なら 0)。マージのあと base の CI を見る間(`ci_minutes` まで)はマージごとに 1 分に `gh run list` を 1 回、止めたリポジトリ(`resume = green`)ごとにも 1 回足す。承認していない PR の競合はマージの確認の REST から読むので増えない。トリガーは 5 分に 1 回まで(リポジトリごとに 1 時間 12〜24 ポイント) |
-| 止まらない | GitHub の失敗、通知の失敗、キャッシュの失敗で、実行や watch を止めない。予期せず止まった実行は 1 回だけ段階から再開する。同じ worktree で 2 つのエージェントを動かさない(再開の前に残ったエージェントと、そのツールのコマンドを止める) |
+| 止まらない | GitHub の失敗、通知の失敗、キャッシュの失敗で、実行や watch を止めない。Rex が動いていない、タブを開けないときも、実行はバックグラウンドで進む。予期せず止まった実行は 1 回だけ段階から再開する。同じ worktree で 2 つのエージェントを動かさない(再開の前に残ったエージェントと、そのツールのコマンドを止める) |
 | 壊れない | 手元の JSON は一時ファイルから置き換える。1 つのファイルに書くのは 1 者だけ([lessons.md](../lessons.md)) |
 | ベンダーに依らない | エージェントはコマンドのひな形。処理の流れにエージェント名の分岐はない |
 | 軽い | Python 標準ライブラリだけ。依存のインストールは要らない。本体のバイトコードを `__pycache__` に残し、起動のたびにコンパイルしない |
@@ -485,6 +492,7 @@ flowchart TB
 | エージェント | `[agents]` にコマンドのひな形を足す。会話の ID を受けるなら `{session}` を書き、再開で会話を続けるコマンドがあれば `[resume]` に足す | [agents.md](../agents.md) |
 | コマンド | `COMMANDS` の表に 1 行と `cmd_*` 関数 | [lld.md](lld.md) の 3 章 |
 | 表示 | `task list` の出力と `events.jsonl` を読む(書かない)。タスクの中身は `runs/<番号>.json` から worktree とログをたどる。1 枚のカードの全部は `task show <番号> --json`。人の判断は `task merge`、`task send-back`、`task comment` を呼ぶ | [lld.md](lld.md) の 5 章、[designs/task-inspection.md](designs/task-inspection.md)、[designs/kiro-review-loop.md](designs/kiro-review-loop.md) |
+| 表示役 | `Display` の関数を持つクラスを書き、`DISPLAYS` に並べる。実行の流れは変えない | [lld.md](lld.md) の 1 章 |
 | 出来事の種類 | `emit` を呼び、`[notify] events` と読む側のフィルタに足す | [lld.md](lld.md) の 6 章 |
 | Status の列 | `StatusLifecycle` と design.md の図を一緒に変える | [design.md](../design.md) |
 | 実行の段階 | `set_stage` を呼び、design.md の段階の表に足す | [design.md](../design.md) |

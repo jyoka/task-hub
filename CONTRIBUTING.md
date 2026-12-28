@@ -41,7 +41,7 @@ PR で送った変更は、このリポジトリと同じ [MIT ライセンス](
 AGENTS.md              エージェント向けの入口(CLAUDE.md はこれを読み込むだけ)
 LICENSE                MIT ライセンス
 bin/task               CLI の入口(task_hub.py を読み込むだけのランチャー。版の VERSION もここ)
-bin/task_hub.py        CLI の本体(Python 3 の標準ライブラリだけ。git、gh、動いていれば herdr を使う)
+bin/task_hub.py        CLI の本体(Python 3 の標準ライブラリだけ。git、gh、動いていれば herdr か Rex を使う)
 worker/PROMPT.md       worker の指示書(実行のたびに渡す)
 worker/REVIEW.md       reviewer の指示書(受け入れ条件を 1 つずつ、根拠付きで)
 worker/REPLAN.md       replanner の指示書(answered / human / goal-conflict、根拠付き)
@@ -120,7 +120,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 
 | テスト | 中身 |
 |---|---|
-| `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr はフェイクに置き換え、git は本物を使う |
+| `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr、Rex はフェイクに置き換え、git は本物を使う |
 | `tests/test_install.py` | Kiro 用のインストーラ(`kiro/install.sh` など) |
 | `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示。Windows の GitHub Actions でも動く |
 | `tests/test_windows.py` | Windows だけで動く(ほかでは skip)。GitHub Actions の `windows-latest` で、push のたびに動く |
@@ -132,7 +132,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
 | `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
 | `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `readiness`、読む画面(Enter、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh と一時的な HOME で動かす。cargo がない、または Windows では skip |
-| `tests/test_rex.py` | `rex/` の block(実験)。テスト用に別に立てた本物の Rex サーバーの中で、本物の `bin/task` と偽物の gh を使い、一覧、詳しい表示、確認、承認、差し戻し、メモ、失敗の表示を確かめる。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md)) |
+| `tests/test_rex.py` | `rex/` の block(実験)と、Rex のタブに実行のログを出す表示役(`RexDisplay`)。テスト用に別に立てた本物の Rex サーバーの中で、本物の `bin/task` と偽物の gh を使い、一覧、詳しい表示、確認、承認、差し戻し、メモ、失敗の表示を確かめる。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md)) |
 | `durable` の `npm test` | B の実行役(実験)。pi-ai の faux provider で、ツールの途中の kill -9 からの再開、ロック、`restart_limit`、ログイン。Node.js 22.19 以上で、先に `npm ci --ignore-scripts`([durable/README.md](durable/README.md)) |
 | `kiro/board-extension` の `npm test` | Kiro IDE の拡張。Node.js 22.18 以上か 23.6 以上([docs/kiro-ide.md](docs/kiro-ide.md)) |
 

@@ -1,6 +1,17 @@
 # Rex への移行(task-hub を Rex の中で使う)
 
-設計メモです(2026-12-28)。コードはまだありません。実装の PR で hld.md、lld.md、design.md も直します。
+設計メモです(2026-12-28)。「タスクの分け方」の A から D(手順、調べもの、表示役の口、Rex の表示役)は入りました。E から G は
+まだです。今の動きは [lld.md](../lld.md) が正です。
+
+D で、このメモと変えたところは 3 つです。
+
+- `whoami` の答えにはセッションの名前がないので、`here()` は `ls` も呼びます(2 回)
+- 記録の `server` は `REX_SERVER` ではなく、`whoami` の `endpoint` です。`rex server run` で立てたサーバーのペインには
+  `REX_SERVER` がなく、`REX_SERVER` の相手がいないと Rex は黙って既定のサーバーにつなぐためです
+- `available` は、warning にカードの番号を出すために `t` も受け取ります
+
+カード B の結果(#486)は、この作りのままでよいというものでした。Rex のサーバーを止めても実行は続き、再起動のあとも
+セッションと block の id は同じです。ログの中の OSC 7501 が Rex に届くことは、D では受け入れます(F で防ぐ)。
 
 持ち主は、作業の場所を Ghostty と herdr から Rex(Superlogical のターミナル)に移すつもりです。このメモは「task-hub を
 Rex の中で使えるようにするには、何を、どの順で変えるか」を決めます。並行の設計 [task-rs-decision-view.md](task-rs-decision-view.md)

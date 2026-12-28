@@ -34,7 +34,7 @@ flowchart TB
     readiness["readiness<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、shared_read、shared_write、Steps、agent_usage、over_budget"]
-    display["displays(表示役)<br/>Display、HerdrDisplay、display_for、close_display、run_place、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
+    display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
     runstate["run state<br/>load_run、save_run、write_atomic、alive、check_slow、record_run、<br/>resumable、relaunch、stop_left_agent、<br/>usage_limit、limit_stop、limit_resumed、limit_relaunch、agent_limits"]
     boardl["board<br/>gh、graphql、board、tasks、fetch_items、shared_items、set_status、<br/>set_text、move_to_top、archive_overflow、emit、notify、comment、issue"]
     config["config<br/>config、board_config、comments_from、parallel、agent_command、check_ready、fallback_agents、ready_agent、tell_fallback、sandbox_mode、check_sandbox"]
@@ -129,7 +129,8 @@ classDiagram
         表示役の形。DISPLAYS に並べる
         name: runs と asked の display
         here(): 今いる場所の記録、なければ None
-        available(asked): 今タブを開けるか
+        scrub: 実行とエージェントに渡さない環境変数の名前
+        available(t, asked): 今タブを開けるか
         open(t, asked, cwd, cmd): 開いて id を t に入れ、実行を始める関数を返す
         close(t, asked): そのタスクのものなら閉じる
         where(t): 場所を表す文
@@ -138,13 +139,26 @@ classDiagram
         タブの中で実行を動かす
         start(t, pane, cmd): ランチャーを打ち込み、始まったか確かめる
     }
+    class RexDisplay {
+        ログを追うタブだけを開く。実行はバックグラウンド
+        rex(program, server, ...): rex の呼び出しは全部ここを通る
+        session(asked): 記録のセッションが今あるか
+        warn(t, why): タブを開けないわけを 1 行
+    }
     AgentReport ..> ReviewResult : auto_review に入る
     Display <|-- HerdrDisplay
+    Display <|-- RexDisplay
 ```
 
 実行の流れ(`start_run`、`run_task`、`cleanup`、`sync`)は表示役の名前を持ちません。`display_for` と `close_display` が選んだ
 `Display` の関数を呼びます。`Display.open` が関数を返すのは、`start_run` が記録(`save_run`)と In progress を先に書いてから
-実行を始めるためです。`None` を返す表示役では、実行はバックグラウンドで動きます。
+実行を始めるためです。`None` を返す表示役(Rex)では、実行はバックグラウンドで動きます。
+
+- `remember_where_asked` は `DISPLAYS` の順(herdr、Rex)に `here` を聞き、最初の答えを記録します。Rex のタブの中で herdr を
+  使っているときは、見ている画面の herdr になります
+- `display_for` は記録の表示役を選びます。記録がなければ herdr だけを試します。Rex は、Rex で頼んだカードにしか使いません
+- `RexDisplay` のタブの中身は `tail -n 200 -F <ログ>` です。ログの制御文字はそのまま Rex に届きます(design.md の既知の制限)
+- `RexDisplay` は、`TASK_REX=0` のときと Windows では `rex` を 1 回も呼びません
 
 タスクは dict で持ちます(クラスにしていません)。ボードの値(`tasks()` が作る)と、手元の実行の記録(`load_run`)を
 `{**load_run(id), **ボードの値}` で重ねたものです。
@@ -157,7 +171,7 @@ classDiagram
 | `updated`、`closed` | GitHub | カードを最後に変えた時刻、Issue が閉じているか |
 | `blockers`、`waits_for` | GitHub + 計算 | Blocked by のリンク、まだ始められない理由 |
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
-| `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review でタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(今は `herdr` だけ)。バックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
+| `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review でタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
@@ -179,7 +193,7 @@ flowchart LR
         cmds["task、task start、task new、<br/>task done、task list ..."]
     end
     subgraph perTask["タスクごと(最大 [runner] parallel、既定 5)"]
-        run1["task _run 12<br/>herdr のタブ、またはバックグラウンド"]
+        run1["task _run 12<br/>herdr のタブ、またはバックグラウンド<br/>(Rex で頼んだなら、ログを追うタブも)"]
         run2["task _run 13"]
     end
     subgraph children["_run の子"]
@@ -190,8 +204,11 @@ flowchart LR
     run1 --> a1
 ```
 
-- `launch` は実行の記録を書いてから In progress にし、`task _run` を起動します。表示役(`display_for`。今は herdr)が
-  使えればそのタブで、なければログ付きのバックグラウンドプロセスで動かします
+- `launch` は実行の記録を書いてから In progress にし、`task _run` を起動します。表示役(`display_for`)が
+  herdr ならそのタブで、Rex ならバックグラウンドで動かしてログを追うタブを開きます。どちらも使えなければ、ログ付きの
+  バックグラウンドプロセスだけです
+- Rex のタブは表示だけです。タブを閉じても、`tail` を Ctrl-C で止めても、Rex のサーバーを止めても、実行は続きます。
+  `start_logged` の実行は自分のセッションで動き、Rex の子ではないためです
 - `sync` はカードごとに `launch_lock`(`runs/<id>.lock` のロック)を取ってから `launch` を呼びます。取れないとき、
   または取ったあとで実行が生きている(`alive`)ときは、別の task-hub(`task watch` と `task start` など)が始めたので
   `skipped:` と出して何もしません。2 つ目の開始が 1 つ目のタブを閉じて、1 つ目が「could not start」になるのを防ぎます(#43)
@@ -245,7 +262,10 @@ flowchart LR
   Ctrl-C は今までどおり、途中までを push して Blocked にします。エージェントの外(`[setup]`、git)で受けた Ctrl-C は
   `interrupted` に `SIGINT` を書いて終わり、次の同期は再開せずに Blocked にします
 - herdr のタブで動かすときは、ランチャーが `HOME`、`PATH`、`TASK_*`、`GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`[runner] pass_env` だけを
-  渡します。ペインがもともと持つ環境変数(herdr のサーバーのもの)に足すだけで、消しはしません
+  渡します。ペインがもともと持つ環境変数(herdr のサーバーのもの)に足し、`scrub` の名前だけを `unset` で消します
+- 実行(`start_logged`、herdr のランチャー)とエージェント(`agent_process`)の環境からは、全部の表示役の `scrub` の名前
+  (`REX_BLOCK`、`REX_SESSION`、`OSC7577_TOKEN`)を外します(`run_env`)。`[runner] pass_env` に書いても渡しません。残すと、
+  エージェントが頼んだペインのプログラムとしてふるまえるためです
 
 ## 3. コマンド
 
@@ -348,7 +368,7 @@ sequenceDiagram
     participant L as launch
     participant G as git
     participant GH as GitHub
-    participant H as 表示役(herdr)
+    participant H as 表示役(herdr、Rex)
     L->>L: check_sandbox([sandbox])、ready_agent(カードのエージェントの check_ready。失敗したら [runner] fallback を順に。<br/>t["agent"] を通ったものにする)、reviewer と replanner の check_ready
     L->>G: ensure_clone、ensure_worktree(task/<id>。残った snap があれば restore で戻す)
     L->>L: copy_env_files([env])
@@ -360,10 +380,14 @@ sequenceDiagram
     L->>GH: tell_fallback(代わりで始めたときだけ。Issue に AGENT_MARK のコメント、出来事 agent fallback)
     Note over L,H: ここから start_run(relaunch も同じ)
     L->>H: close_display(前の実行のタブを閉じる)
-    L->>H: display_for、open(タブを開く。herdr は task_workspace で場所を選ぶ。使えなければ何もしない)
+    L->>H: display_for、open(タブを開く。herdr は task_workspace で場所を選ぶ。<br/>Rex は記録のセッションに tail -F の窓を開く。開けなければ warning を 1 行)
     L->>L: save_run(display、tab、workspace。記録を先に)
     L->>GH: set_status(In progress)
-    L->>H: open が返した関数で task _run を起動して、始まったことを確かめる<br/>(表示役がなければ start_logged でバックグラウンド)
+    alt herdr
+        L->>H: open が返した関数で task _run を起動して、始まったことを確かめる
+    else Rex、または表示役なし
+        L->>L: start_logged で task _run をバックグラウンドで起動
+    end
 ```
 
 ### 4.3 1 回の実行(`cmd_run`)
@@ -929,7 +953,7 @@ sequenceDiagram
 | `state/board-cache.json` | `fetch_items`(開いているカードを読んだとき) | `task list`、Kiro の拡張(Goal のタブ。`items[].content.body`) | `{key, fetched_at, items}` |
 | `state/board-cache.stale` | `gh()`(ボードを変える呼び出しのあと) | `cached_items` | UNIX 時刻 |
 | `state/board-meta.json` | `board()` | `task list`、task-rs の `list`(Review の列があるか)と `fetch`(id と欄の名前)、`rust/bench.py` は偽物を作る | `{key, at, board}` |
-| `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
+| `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。Rex では `{display: "rex", workspace: セッションの id, label: セッションの名前, bin: rex のパス, server: サーバーの場所}`。`bin` と `server` は、launchd の `task watch` が Rex の環境変数も `PATH` もなしにタブを開くため。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
 | `state/update.json` | `UpdateCheck`、`review_default_notice` | `task list`、`task watch`、`sync` | 新しい版。`review_default_noted`: 既定の自動レビューを知らせた時刻(`reviewer` を省略した設定で、最初にカードを始めた `sync` が 1 回だけ `note:` の行を出す) |
 | `state/triggers.json` | `check_triggers`(`task watch` だけ) | `check_triggers` | `{checked_at, seen: {キー: {at, issue}}, default_branch: {repo: [名前, UNIX 時刻]}}` |
 | `state/digest.json` | `daily_digest`(送る前に書く) | `daily_digest` | `{sent: このマシンの日付, time}` |
@@ -1113,6 +1137,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | B の実行役のモデル(`durable/`、既定は `openai-codex/gpt-6-luna`、thinking `medium`) | pi-ai の `openai-codex` provider。pi の `auth.json` を読むだけ(`CredentialStore` の `modify` を断るので、切れかけたトークンは更新せず理由つきで 1 で終わる) | ChatGPT のサブスクリプション。再開では元のプロンプトを送り直さず、SQLite の会話から続ける | エージェントのターンごと |
 | `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | `relaunch` のとき、`agent_pid` が残っていれば |
 | `[balance]` のコマンド(Goal に `paid api:` があるときだけ) | 子プロセス(`sh -c`、自分のプロセスグループ。`[sandbox]` では `as_agent`)。60 秒で終わらなければグループごと止める | API 側(確かめ方による) | 最初から始める実行ごと、名前ごとに 1 回 |
+| Rex の CLI(`RexDisplay.rex`): `whoami`、`ls`、`window new`、`session inspect`、`block close` | 子プロセス。いつも `--autostart=false`(サーバーを自分で起こさない)と `--timeout 5s` を付け、返らなければ 10 秒で切る。`whoami` のほかは `-S` でサーバーを名指しする(`REX_SERVER` の相手がいないと、Rex は黙って既定のサーバーにつなぐため) | - | Rex のペインでの `task new` と、記録のないカードの `task start` で 2 回(`whoami`、`ls`)。Rex で頼んだカードの開始で 2 回(`ls`、`window new`)、タブを閉じるとき(In review、Done、次の開始)に 2 回(`session inspect`、`block close`)。Rex で頼んでいないカードの開始は 0 回 |
 | 通知(herdr、`osascript`、PowerShell のトースト、`notify-send`) | 切り離した子プロセス(待たない) | - | `notify`、`[notify] events` に入っている出来事ごと |
 | ntfy の購読(`task intake`) | `urllib` で `GET <サーバー>/<[intake] topic>/json?since=...` を開いたまま、1 行ずつ読む(トークンは `[notify] ntfy_token`。120 秒何も来なければ切ってつなぎ直す。失敗のあとは 5 秒から倍にして 300 秒まで待つ) | ntfy 側。GitHub は文ごとに `task new` と同じ | 常駐のあいだずっと |
 | ntfy への送信(`[notify] ntfy` があるときだけ) | 切り離した `python -I -c NTFY_POST` が `urllib` で JSON を POST(`ntfy_post` が作る。10 秒で切る)。`finish` が push した In review の出来事には `sha` が付き、`task intake` を設定していれば `review_actions` が `actions`(ntfy のボタン)を足す | ntfy 側(ntfy.sh は無料の範囲で回数の上限あり) | 上と同じ出来事ごと、このマシンの通知に加えて |
@@ -1275,6 +1300,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | 競合の直しのレポートを Issue に書けない | `cmd_fix` が `share/reports/` に残し、ログに置き場所を出す |
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
+| Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
+| Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
 | 残高が足りない(`[balance]` が 0 以外、60 秒で終わらない) | エージェントを起動せずに Blocked(`blocked_by: balance`)。理由はコマンドの出力の最後の行。replanner は動かさない |
 | 予算の確認の失敗(`over_budget` の例外) | ログに 1 行出して無視する(実行を止めない) |
 | 通知、キャッシュ、集計、カードの並べ替えの失敗 | 無視する(実行とコマンドを止めない) |
@@ -1422,6 +1449,19 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_a_decision_fits_two_lines_of_80_columns_and_never_reads_as_a_card`、`test_next_step_matches_the_task_board_table`、
     `test_home_and_the_watched_list_begin_with_the_decisions_too_and_a_bad_event_line_costs_only_its_wait`)
 
+38 は、task-rs の判断の画面([designs/task-rs-decision-view.md](designs/task-rs-decision-view.md))のために空けてあります。
+
+39. Rex のタブが開けなくても、Rex が動いていなくても、カードを Blocked にせず、バックグラウンドで動かす。warning は 1 行
+    (`test_without_its_rex_the_run_goes_in_the_background_with_one_warning`)
+40. Rex の表示役は、実行を Rex のサーバーの中で動かさない。タブを閉じても、Rex のサーバーを止めても、実行は続く
+    (`test_a_task_asked_for_in_rex_shows_its_log_there_and_closes_at_in_review`、本物の Rex では
+    `test_closing_the_tab_or_stopping_the_server_leaves_the_run_going`)
+41. 実行とエージェントには、表示役の `scrub` の環境変数(`REX_BLOCK`、`REX_SESSION`、`OSC7577_TOKEN`)を渡さない
+    (`test_the_run_and_its_agent_do_not_get_what_marks_a_rex_pane`)
+42. task-hub は自分が開いた Rex の窓だけを、記録の id と名前で確かめて閉じる。Rex のサーバーを自分で起こさない
+    (`--autostart=false`。`test_a_rex_tab_that_is_no_longer_this_tasks_is_not_closed`、
+    `test_every_rex_call_leaves_a_stopped_server_stopped`)
+
 ## 10. テストの仕組み
 
 - `tests/test_task.py`: `bin/task` を別プロセスで動かすブラックボックスのテスト。GitHub は 1 つの JSON ファイルを
@@ -1439,8 +1479,12 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   `MODE:longtest` は、Claude Code と同じく `CLAUDE_CODE_SHELL_PREFIX` を通して(`PISHELL` なら pi と同じく `group-shell -c` で)、
   自分のプロセスグループで 60 秒の長いテストを始めて待ち続け、再開ではその長いテストが残っているかを書いてから `ok` と同じに終わります(約束 17)
 - `tests/test_task.py`、`bench.py`、`durable_bench.py`、`live_board.py`、`media.py` は、環境から `REX_*`、`OSC7577_TOKEN`、`HERDR_*` を
-  外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない。`TASK_REX` を
-  読む表示役はまだありません)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます
+  外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます
+- 偽物の `rex`(`FAKE_REX`、`use_rex`): セッション、窓、block と、受けた引数を 1 つの JSON に持ちます。本物と同じく `PATH` には
+  置かず、`in_rex` が入れるペインの環境変数だけがたどり着きます。`TASK_TEST_REX_DOWN` で終了コード 4、`TASK_TEST_REX_FAIL` で
+  `window new` の失敗、読めない返事、返らない返事をまねます
+- `tests/test_rex.py` の `RexDisplayTest`: テスト用に立てた本物の Rex サーバーで、ペインでの `task new`、ログのタブ、In review と
+  `task done` で閉じること、サーバーを止めても実行が続くことを確かめます。Rex Server 1.1 以上がなければ skip(CI にはない)
 - `tests/test_task.py` の `test_durable_runner_*`: B の実行役を `[agents] durable` と `[resume] durable` で動かす。モデルは
   pi-ai の faux provider(`durable/test/faux-agent.ts`。会話の記録だけから答えるので、kill -9 のあとの起動も同じに続く)。
   K1(エージェントのグループだけ)と K2(`task _run` ごと)で kill -9 して、In review まで続くことを確かめる。`durable/` を
