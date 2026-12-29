@@ -68,20 +68,21 @@ what it waits for and its last event.
 | Line | What it says | Examples |
 |---|---|---|
 | `autopilot` | `on` when the card's Target repo is in `[autopilot] repos` of config.ini (in any case) and its Goal has no `Autopilot: off` line, read as `bin/task` reads it ([docs/autopilot.md](../docs/autopilot.md)). Else `off`, and why | `on（[autopilot] repos にある）`, `off（Goal に Autopilot: off）`, `off（repo が [autopilot] repos に無い）` |
-| `readiness` | The gate's mode: the stricter of the Goal's `Readiness:` line and `[runner] readiness` (a line only tightens the gate, as in `bin/task`), else `off`. Then the verdict, and what it means for the card | `require・NO-GO（task check で GO が要る）`, `warn・未 check（GO がなくても始まる）`, `対象外（--research のカード）` |
+| `pre-start check` | The gate's mode: the stricter of the Goal's `Pre-start check:` line and `[runner] pre_start_check` (a line only tightens the gate, as in `bin/task`; the earlier names, `Readiness:` and `readiness`, work too), else `off`. Then the verdict, and what it means for the card | `require・NO-GO（task check で GO が要る）`, `warn・not checked（GO がなくても始まる）`, `対象外（--research のカード）` |
 
 - `autopilot` looks only at the repo and the Goal. An `on` card that has left Backlog also waits for you, as
   [docs/autopilot.md](../docs/autopilot.md) says.
-- With neither a `Readiness:` line nor `[runner] readiness`, this line says `off` and that nothing was set. `bin/task`
-  itself treats a missing `[runner] readiness` as `warn`: such a card starts without a GO all the same.
+- With neither a `Pre-start check:` line nor `[runner] pre_start_check`, this line says `off` and that nothing was set.
+  `bin/task` itself treats a missing `[runner] pre_start_check` as `warn`: such a card starts without a GO all the same.
 - The verdict comes from `~/.local/state/task-hub/readiness.json`, the last one `bin/task` read on this machine (`task
-  list` shows the same one). It is `GO`, `NO-GO`, `blocked` (the last check was blocked), `stale` (given to an earlier
-  Goal, so it counts as no GO) or `未 check`. The local board has no Readiness field: `bin/task` does not read that
-  field or the Issue's labels with the board.
-- `未 check` also covers a card this machine has not read yet: `bin/task` reads the verdicts of Ready cards and of the
-  Backlog cards of autopilot's repos, and notes the result of a `task check` run here.
+  list` shows the same one). It is `GO`, `NO-GO`, `blocked` (the last check was blocked), `goal changed` (given
+  to an earlier Goal, so it counts as no GO), `not checked` or `unknown`: the words of the `pre_start_check` column of
+  `task list` and `task-rs list`. The local board has no Pre-start check field: `bin/task` does not read that field or
+  the Issue's labels with the board.
+- `unknown` is a card this machine has not read yet: `bin/task` reads the verdicts of Ready cards and of the Backlog
+  cards of autopilot's repos, and notes the result of a `task check` run here.
 - A research card shows `対象外` once this machine knows it is one: from `readiness.json` or from a run here. Before
-  that, it shows `未 check`.
+  that, it shows `unknown`.
 
 These lines follow config.ini and `readiness.json` as they change, and never call GitHub.
 

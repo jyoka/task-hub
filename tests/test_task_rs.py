@@ -2655,6 +2655,41 @@ class SendBackEndToEndTest(TuiCase):
         self.assertEqual(self.quit(), 0)
 
 
+class ListIsTaskListTest(TuiCase):
+    """`task-rs list` prints what `task list` prints, on the board and files the real bin/task leaves."""
+
+    def test_the_pre_start_check_column_and_its_words_are_bin_tasks(self):
+        hub = test_task.TaskTest("task")
+        hub.setUp()
+        self.addCleanup(hub.tearDown)
+        tids = never, go, edited, nogo, unread = [hub.new(f"ok READY={mode}", title) for mode, title in (
+            ("go", "never"), ("go", "go"), ("go", "edited"), ("nogo", "nogo"), ("go", "unread"))]
+        for tid in (go, edited, nogo):
+            hub.task("check", tid)
+        hub.add_goal_line(edited, "One more line.")
+        hub.add_goal_line(nogo, "Readiness: require")  # an edit too: checked again below
+        hub.task("check", nogo)
+        for tid in tids[:-1]:
+            hub.move(tid, "Ready")
+        for names in ({"readiness": "require"}, {"readiness": "off", "pre_start_check": "require"}):
+            hub.write_config(**names)
+            hub.task()  # reads each Ready card's verdict; require starts only the one with a GO
+            self.assertEqual(hub.wait(go), "In review")
+            hub.wait_ended(go)
+            if hub.status(unread) == "Backlog":
+                hub.move(unread, "Ready")
+            for config in (names, {"readiness": "", "pre_start_check": "warn"}, {}):  # {}: off, but for nogo's own line
+                hub.write_config(**config)
+                listed = hub.task("list")
+                r = subprocess.run([str(self.binary), "list"], capture_output=True, text=True, timeout=30, env=hub.env)
+                self.assertEqual(r.stdout.splitlines(), listed.splitlines(), r.stderr)
+                self.assertIn("waits_for,pre_start_check}", listed)
+                self.assertIn(",NO-GO", listed)
+                if config:
+                    self.assertIn(",not checked", listed)
+                    self.assertIn(",goal changed", listed)
+
+
 class NoTerminalCase(TuiCase):
     """`task-rs tui` started with no terminal, as an agent does. Rex is off (TASK_REX=0) unless a test turns it on."""
 
@@ -2839,7 +2874,7 @@ class OutsideDisplayTest(unittest.TestCase):
 
 
 class DetailsGateTest(TuiCase):
-    """The details say whether a card moves by itself: autopilot and the Readiness gate, from config.ini, the Goal and
+    """The details say whether a card moves by itself: autopilot and the pre-start check, from config.ini, the Goal and
     readiness.json, and they change when those files do. Nothing is asked of GitHub."""
 
     def card(self, number, title, status, body, repo="someone/app"):
@@ -2873,11 +2908,11 @@ class DetailsGateTest(TuiCase):
 
         self.wait_screen("#5 Gated")
         self.wait_screen("autopilot on（[autopilot] repos にある）", self.details)
-        self.wait_screen("readiness require・NO-GO（task check で GO が要る）", self.details)
+        self.wait_screen("pre-start check require・NO-GO（task check で GO が要る）", self.details)
         self.press("j")
         self.wait_screen("#6 Kept")
         self.wait_screen("autopilot off（Goal に Autopilot: off）", self.details)
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.press("j")
         self.wait_screen("#7 Elsewhere")
         self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
@@ -2886,20 +2921,20 @@ class DetailsGateTest(TuiCase):
         self.press("k")
         self.wait_screen("#6 Kept")
         self.readiness(_6=("GO", off))
-        self.wait_screen("readiness warn・GO（GO があるので始められる）", self.details)
+        self.wait_screen("pre-start check warn・GO（GO があるので始められる）", self.details)
         self.readiness(_6=("GO", "### Goal\nbefore an edit"))
-        self.wait_screen("readiness warn・stale（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・goal changed（GO がなくても始まる）", self.details)
         self.readiness(key=("someone", "8", "someone/tasks"), _6=("GO", off))
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.readiness(_6=("research", off))
-        self.wait_screen("readiness 対象外（--research のカード）", self.details)
+        self.wait_screen("pre-start check 対象外（--research のカード）", self.details)
 
         # with no key: the config changes
         self.press("k")
         self.wait_screen("#5 Gated")
         self.config("[runner]", "readiness = off")
         self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
-        self.wait_screen("readiness require・未 check（task check で GO が要る）", self.details)
+        self.wait_screen("pre-start check require・unknown（task check で GO が要る）", self.details)
         self.assertEqual(self.quit(), 0)
         self.assertFalse(self.gh_calls.exists(), "the details asked GitHub")
 
@@ -2912,16 +2947,16 @@ class DetailsGateTest(TuiCase):
         self.write_board(self.card(5, "Alpha", "In review", required), self.card(6, "Beta", "Backlog", off),
                          self.card(7, "Gamma", "Backlog", "", repo="someone/lib"))
         self.start()
-        self.wait_screen("autopilot on（[autopilot] repos にある）")
-        self.wait_screen("readiness require・NO-GO（task check で GO が要る）")
+        self.wait_screen("autopilot on（[autopilot] repos にある）", self.details)
+        self.wait_screen("pre-start check require・NO-GO（task check で GO が要る）", self.details)
         self.press("j")  # the order of the board: In review, then Backlog as updated last first
         self.wait_screen("#7 Gamma")
-        self.wait_screen("autopilot off（repo が [autopilot] repos に無い）")
-        self.wait_screen("readiness 対象外（--research のカード）")
+        self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
+        self.wait_screen("pre-start check 対象外（--research のカード）", self.details)
         self.press("j")
         self.wait_screen("#6 Beta")
-        self.wait_screen("autopilot off（Goal に Autopilot: off）")
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）")
+        self.wait_screen("autopilot off（Goal に Autopilot: off）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.assertEqual(self.quit(), 0)
 
     def test_the_board_stays_as_it_was(self):

@@ -83,7 +83,7 @@ flowchart LR
 
 どの画像も、task-hub が架空のボードで自分で撮ったものです([docs/media.md](docs/media.md))。
 
-- **Ready の前に Goal を確かめる**: `task check <番号>` で、Goal とコードしか知らないエージェント([Goldfish](https://egm.dev/))が GO / NO-GO を出します。カードごとに決めるなら、Goal に `Readiness: require` の行を書きます([詳しく](docs/task-format.md#ready-の前の確かめtask-check))
+- **着手前チェック**: Goal を書いた人は背景を知っているので、書き漏れに気づきにくい。`task check <番号>` で、Goal とコードだけを渡されたエージェント([Goldfish](https://egm.dev/))が読み、このまま始めてよいか(GO)、何を書き足すか(NO-GO)を答えます([詳しく](docs/task-format.md#着手前チェックtask-check))
 - **止まっても続きから**: クラッシュや再起動で止まった実行は 1 回だけ再開し、利用の上限で止まった実行は上限が戻るのを待ちます([詳しく](docs/operations.md#利用の上限で止まった))
 - **通知**: 見張らなくても、In review、Blocked、予算超えを、LLM を使わずに OS かスマートフォンに知らせます([詳しく](docs/notifications.md))
 - **マージキュー**: `task merge` で承認した PR を、base に追いつかせ、チェックを待ってマージします。1 つのリポジトリで 1 度に 1 本です([詳しく](docs/operations.md#マージキュー))
@@ -119,7 +119,7 @@ agent = claude
 ```
 
 実行は PR の前に、同じエージェントが新しいコンテキストでレビューします。外すときは `[runner]` に `reviewer = off` を書きます。
-カードごとに Goldfish のレビューにするなら、Goal に `Review: goldfish` の行を書きます([詳しく](docs/task-format.md#review-と-readinessカードごとの-goldfish))。
+カードごとに Goldfish のレビューにするなら、Goal に `Review: goldfish` の行を書きます([詳しく](docs/task-format.md#review-と-pre-start-checkカードごとの-goldfish))。
 差し戻しの後のレビューは、前の指摘と、その後に変わった所だけを確かめます。`re_review = full` なら PR の全部を読み直します
 ([詳しく](docs/task-format.md#差し戻しの後のレビューrunner-re_review))。
 文書だけを変えた PR は、Goal と差分だけを読む軽い確かめにします。`light_review = off` なら全部を読むレビューにします
@@ -194,7 +194,7 @@ Kiro や Claude Code なら、チャットで言えば済みます(「これを�
 | `task send-back <番号> ("文" \| --file パス \| - \| --choice 番号 ["補足"])` | 同じようにコメントしてから、そのコメントでカードをもう一度動かす(In review、wait for merge、Blocked から)。同じブランチと PR で続ける。Blocked の質問に選択肢があれば `--choice 2` で番号だけで答えられる。マージキューにある PR は先にキューから出す([usage.md](docs/usage.md#差し戻すtask-commenttask-send-back)) |
 | `task watch` | Ready のカードを自動で始める(1 分ごと) |
 | `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする。In review の通知の Merge と Reject のボタンも受ける([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
-| `task check <番号> [--no-write]` | Ready の前に Goal を確かめる。GO / NO-GO を Issue と Project の Readiness 欄に書く(`[runner] readiness` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
+| `task check <番号> [--no-write]` | 着手前チェック。書いた人が気づきにくい Goal の書き漏れを、Goal とコードだけを渡されたエージェントが探し、GO か、書き足す文言つきの NO-GO を Issue と Project の Pre-start check 欄に書く(`[runner] pre_start_check` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
 | `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
 | `task show <番号> [--full \| --digest \| --json [--files]]` | Issue と最新のレポート(`--json` は Kiro の拡張などのプログラム向け。`--files` は PR の大きさと変えたファイルも出す) |
 | `task log <番号> [--full]` | このマシンでの実行の出力 |

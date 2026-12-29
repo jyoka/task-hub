@@ -1,15 +1,20 @@
-//! Whether a card moves by itself, for the TUI's details and `list`'s readiness column: autopilot and the Readiness gate, read as bin/task reads them
-//! (docs/autopilot.md, docs/task-format.md). Only local files: config.ini, the Goal on the local board, and
-//! readiness.json, where bin/task keeps the last verdict it read of each card. The board's copy has no Readiness field
-//! and no labels: bin/task's ITEMS_QUERY, which writes it every minute, does not ask for them.
+//! Whether a card moves by itself, for the TUI's details and `list`'s pre_start_check column: autopilot and the
+//! pre-start check, read as bin/task reads them (docs/autopilot.md, docs/task-format.md). Only local files: config.ini,
+//! the Goal on the local board, and readiness.json, where bin/task keeps the last verdict it read of each card. The
+//! board's copy has no Pre-start check field and no labels: bin/task's ITEMS_QUERY, which writes it every minute, does
+//! not ask for them. As in bin/task, the code and that file keep the earlier name, readiness.
 
 use super::{config_values, read_json, state, text, try_board_config, Task};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 const READINESS_MODES: [&str; 3] = ["off", "warn", "require"];
-// [runner] readiness left out, as the task asks. bin/task's own default is warn (READINESS_DEFAULT), so the line says
-// that nothing was set rather than only `off`
+// bin/task's READINESS_KEYS and READINESS_LINES: the name, then the earlier one that still works. In [runner] the first
+// that is set counts, on lines of the Goal the stricter
+const READINESS_KEYS: [&str; 2] = ["pre_start_check", "readiness"];
+const READINESS_LINES: [&str; 2] = ["pre-start check", "readiness"];
+// [runner] pre_start_check left out, as the task asks. bin/task's own default is warn (READINESS_DEFAULT), so the line
+// says that nothing was set rather than only `off`
 const READINESS_UNSET: &str = "off";
 const READINESS_DEFAULT: &str = "warn"; // bin/task's, for `list`, which prints what `task list` prints
 
@@ -64,6 +69,15 @@ fn line_value(line: &str, key: &str, values: &[&'static str], wide: bool) -> Opt
 /// either.
 fn goal_setting(body: &str, key: &str, values: &[&'static str]) -> Option<&'static str> {
     without_fences(body).into_iter().find_map(|line| line_value(line, key, values, true))
+}
+
+fn rank(mode: &str) -> Option<usize> {
+    READINESS_MODES.iter().position(|m| *m == mode)
+}
+
+/// The mode the Goal asks for itself, the stricter of its lines: bin/task's goal_readiness.
+fn goal_readiness(body: &str) -> Option<&'static str> {
+    READINESS_LINES.iter().filter_map(|key| goal_setting(body, key, &READINESS_MODES)).max_by_key(|m| rank(m))
 }
 
 /// The Goal's `Autopilot: off` line: bin/task's AUTOPILOT_OFF, which reads fenced code too (stopping is the safe way).
@@ -155,6 +169,7 @@ fn goal_hash(body: &str) -> String {
 pub struct Gate {
     repos: HashSet<String>,
     runner: String,
+    runner_key: &'static str, // the name config.ini gives it, for a value that is none of the modes
     cards: Value,
 }
 
@@ -167,10 +182,13 @@ impl Gate {
 
     fn new(config: &HashMap<(String, String), String>, cards: Value) -> Gate {
         let value = |section: &str, key: &str| config.get(&(section.to_string(), key.to_string())).cloned().unwrap_or_default();
+        let mode = |key: &str| value("runner", key).trim().to_lowercase();
+        let runner_key = READINESS_KEYS.into_iter().find(|key| !mode(key).is_empty()).unwrap_or(READINESS_KEYS[0]);
         Gate {
             repos: value("autopilot", "repos").split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|r| !r.is_empty()).map(str::to_lowercase).collect(),
-            runner: value("runner", "readiness").trim().to_lowercase(),
+            runner: mode(runner_key),
+            runner_key,
             cards,
         }
     }
@@ -187,32 +205,14 @@ impl Gate {
         }
     }
 
-    /// bin/task's readiness_of, in the words of the Details pane; None for a research card. "none" and "unknown" (not
-    /// read on this machine yet) are both no verdict to go by.
-    fn verdict(&self, t: &Task) -> Option<String> {
-        let entry = &self.cards[t.id.as_str()];
-        if t.research || entry["research"].as_bool().unwrap_or(false) {
-            return None;
-        }
-        let verdict = text(entry, "verdict");
-        Some(if verdict.is_empty() {
-            "未 check".into()
-        } else if text(entry, "hash") == goal_hash(&t.body) {
-            verdict
-        } else {
-            "stale".into()
-        })
-    }
-
     /// bin/task's readiness_gate, read only: fills the readiness of each Ready card and of the Backlog cards of
     /// autopilot's repos, and with require says in waits_for why one waits. Whether `list` shows the column.
     pub fn list(&self, board: &mut [Task]) -> Result<bool, String> {
         let runner = if self.runner.is_empty() { READINESS_DEFAULT } else { self.runner.as_str() };
-        let rank = |m: &str| READINESS_MODES.iter().position(|x| *x == m);
-        let least = rank(runner).ok_or(format!("[runner] readiness must be off, warn or require; got '{runner}'"))?;
+        let least = rank(runner).ok_or(format!("[runner] {} must be off, warn or require; got '{runner}'", self.runner_key))?;
         let mut shown = false;
         for t in board {
-            let mode = goal_setting(&t.body, "readiness", &READINESS_MODES).and_then(rank).unwrap_or(least).max(least);
+            let mode = goal_readiness(&t.body).and_then(rank).unwrap_or(least).max(least);
             shown |= READINESS_MODES[mode] != "off";
             let gated = t.status == "Ready" || (t.status == "Backlog" && self.repos.contains(&t.repo.to_lowercase()));
             if !gated || READINESS_MODES[mode] == "off" {
@@ -223,19 +223,19 @@ impl Gate {
                 "GO" | "research" => continue,
                 "NO-GO" => "its Goal got NO-GO",
                 "blocked" => "its last check was blocked",
-                "stale" => "its Goal changed since its last check",
-                "none" => "its Goal was never checked",
-                _ => "its readiness was not read on this machine yet",
+                "goal changed" => "its Goal changed since its last check",
+                "not checked" => "its Goal was never checked",
+                _ => "its pre-start check was not read on this machine yet",
             };
             if READINESS_MODES[mode] == "require" {
                 let sep = if t.waits_for.is_empty() { "" } else { ", " };
-                t.waits_for += &format!("{sep}readiness: {why} (`task check {}`)", t.id);
+                t.waits_for += &format!("{sep}pre-start check: {why} (`task check {}`)", t.id);
             }
         }
         Ok(shown)
     }
 
-    /// bin/task's readiness_of, in its words.
+    /// bin/task's readiness_of, in the words `task list` shows (READINESS_SHOWN).
     fn readiness_of(&self, t: &Task) -> String {
         let entry = &self.cards[t.id.as_str()];
         let verdict = text(entry, "verdict");
@@ -244,21 +244,23 @@ impl Gate {
         } else if entry["research"].as_bool().unwrap_or(false) {
             "research".into()
         } else if verdict.is_empty() {
-            "none".into()
+            "not checked".into()
         } else if text(entry, "hash") == goal_hash(&t.body) {
             verdict
         } else {
-            "stale".into()
+            "goal changed".into()
         }
     }
 
-    /// The `readiness` line: the mode (the stricter of the Goal's line and [runner] readiness, else off: bin/task's
-    /// card_readiness, where a line only tightens the gate) and the verdict.
+    /// The `pre-start check` line: the mode (the stricter of the Goal's lines and [runner] pre_start_check, else off:
+    /// bin/task's card_readiness, where a line only tightens the gate) and the verdict, in `list`'s words.
     pub fn readiness(&self, t: &Task) -> String {
-        let Some(verdict) = self.verdict(t) else { return "対象外（--research のカード）".into() };
-        let goal = goal_setting(&t.body, "readiness", &READINESS_MODES);
+        let verdict = self.readiness_of(t);
+        if t.research || verdict == "research" {
+            return "対象外（--research のカード）".into();
+        }
+        let goal = goal_readiness(&t.body);
         let runner = if self.runner.is_empty() { READINESS_UNSET } else { self.runner.as_str() };
-        let rank = |m: &str| READINESS_MODES.iter().position(|x| *x == m);
         let mode = match (goal, rank(runner)) {
             (Some(g), Some(r)) => READINESS_MODES[rank(g).unwrap_or(0).max(r)],
             (Some(g), None) => g,
@@ -270,7 +272,7 @@ impl Gate {
             "warn" => "GO がなくても始まる",
             "off" if goal.is_none() && self.runner.is_empty() => "Goal にも [runner] にも指定なし",
             "off" => "門を使わない",
-            _ => "[runner] readiness は off、warn、require のどれか",
+            _ => return format!("{mode}・{verdict}（[runner] {} は off、warn、require のどれか）", self.runner_key),
         };
         format!("{mode}・{verdict}（{why}）")
     }
@@ -394,6 +396,35 @@ mod tests {
         }
     }
 
+    /// Either name of the line, and the stricter one when the Goal has both: bin/task's goal_readiness.
+    #[test]
+    fn the_pre_start_check_line_and_the_readiness_line_both_count() {
+        for (body, value) in [("Pre-start check: require", Some("require")), ("- **pre-start check: WARN**.", Some("warn")),
+                              ("Pre-start check：require", Some("require")), ("Pre-start checks: require", None),
+                              ("Prestart check: require", None), ("```\nPre-start check: require\n```", None),
+                              ("Readiness: require", Some("require")), ("", None),
+                              ("Pre-start check: warn\nReadiness: require", Some("require")),
+                              ("Readiness: off\nPre-start check: require", Some("require")),
+                              ("Readiness: warn\nPre-start check: off", Some("warn"))] {
+            assert_eq!(goal_readiness(body), value, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_config_takes_either_name_and_the_new_one_first() {
+        for (config, mode) in [("pre_start_check = require", "require"), ("readiness = require", "require"),
+                               ("readiness = require\npre_start_check = warn", "warn"),
+                               ("pre_start_check = require\nreadiness = nonsense", "require"),
+                               ("pre_start_check =\nreadiness = require", "require")] {
+            let g = gate(&format!("[runner]\n{config}\n"), Value::Null);
+            assert!(g.readiness(&card("5", "", "plain")).starts_with(&format!("{mode}・")), "{config}");
+        }
+        for (config, name) in [("pre_start_check = maybe\nreadiness = warn", "pre_start_check"), ("readiness = maybe", "readiness")] {
+            let error = gate(&format!("[runner]\n{config}\n"), Value::Null).list(&mut []).unwrap_err();
+            assert_eq!(error, format!("[runner] {name} must be off, warn or require; got 'maybe'"));
+        }
+    }
+
     const GOAL: &str = "### Goal\nsomething\nReadiness: require";
 
     fn verdict(verdict: &str, body: &str) -> Value {
@@ -411,31 +442,31 @@ mod tests {
     #[test]
     fn the_goals_line_goes_over_the_runners_and_the_runners_over_off() {
         let (plain, warn) = ("### Goal\nsomething", "[runner]\nreadiness = warn\n");
-        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", GOAL)), "require・未 check（task check で GO が要る）");
+        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", GOAL)), "require・unknown（task check で GO が要る）");
         assert_eq!(gate("[runner]\nreadiness = REQUIRE\n", Value::Null).readiness(&card("5", "", plain)),
-                   "require・未 check（task check で GO が要る）");
-        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", plain)), "warn・未 check（GO がなくても始まる）");
+                   "require・unknown（task check で GO が要る）");
+        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", plain)), "warn・unknown（GO がなくても始まる）");
         // a line only tightens the gate (bin/task's card_readiness)
-        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", "Readiness: off")), "warn・未 check（GO がなくても始まる）");
+        assert_eq!(gate(warn, Value::Null).readiness(&card("5", "", "Readiness: off")), "warn・unknown（GO がなくても始まる）");
         assert_eq!(gate("[runner]\nreadiness = require\n", Value::Null).readiness(&card("5", "", "Readiness: off")),
-                   "require・未 check（task check で GO が要る）");
-        assert_eq!(gate("", Value::Null).readiness(&card("5", "", "Readiness: off")), "off・未 check（門を使わない）");
-        assert_eq!(gate("", Value::Null).readiness(&card("5", "", plain)), "off・未 check（Goal にも [runner] にも指定なし）");
+                   "require・unknown（task check で GO が要る）");
+        assert_eq!(gate("", Value::Null).readiness(&card("5", "", "Readiness: off")), "off・unknown（門を使わない）");
+        assert_eq!(gate("", Value::Null).readiness(&card("5", "", plain)), "off・unknown（Goal にも [runner] にも指定なし）");
         assert_eq!(gate("[runner]\nreadiness =\n", Value::Null).readiness(&card("5", "", plain)),
-                   "off・未 check（Goal にも [runner] にも指定なし）");
+                   "off・unknown（Goal にも [runner] にも指定なし）");
         assert_eq!(gate(warn, verdict("NO-GO", plain)).readiness(&card("5", "", plain)), "warn・NO-GO（GO がなくても始まる）");
         assert_eq!(gate("[runner]\nreadiness = off\n", verdict("NO-GO", plain)).readiness(&card("5", "", plain)),
                    "off・NO-GO（門を使わない）");
-        assert_eq!(gate("[runner]\nreadiness = off\n", Value::Null).readiness(&card("5", "", plain)), "off・未 check（門を使わない）");
+        assert_eq!(gate("[runner]\nreadiness = off\n", Value::Null).readiness(&card("5", "", plain)), "off・unknown（門を使わない）");
         assert_eq!(gate("[runner]\nreadiness = maybe\n", Value::Null).readiness(&card("5", "", plain)),
-                   "maybe・未 check（[runner] readiness は off、warn、require のどれか）");
+                   "maybe・unknown（[runner] readiness は off、warn、require のどれか）");
     }
 
     #[test]
     fn a_verdict_counts_only_for_the_goal_it_was_given_to() {
         // a GO for an earlier Goal is no GO: bin/task's gate holds this card
         let g = gate("", verdict("GO", "### Goal\nthe Goal before an edit"));
-        assert_eq!(g.readiness(&card("5", "", GOAL)), "require・stale（task check で GO が要る）");
+        assert_eq!(g.readiness(&card("5", "", GOAL)), "require・goal changed（task check で GO が要る）");
         // line ends and outer blanks are not an edit
         let g = gate("", verdict("GO", GOAL));
         assert_eq!(g.readiness(&card("5", "", &format!("\n{}\n", GOAL))), "require・GO（GO があるので始められる）");
@@ -443,10 +474,10 @@ mod tests {
         let g = gate("", verdict("blocked", GOAL));
         assert_eq!(g.readiness(&card("5", "", GOAL)), "require・blocked（task check で GO が要る）");
         let g = gate("", json!({"5": {"read": "x", "research": false, "verdict": "", "hash": ""}}));
-        assert_eq!(g.readiness(&card("5", "", GOAL)), "require・未 check（task check で GO が要る）");
+        assert_eq!(g.readiness(&card("5", "", GOAL)), "require・not checked（task check で GO が要る）");
         // another card's verdict is not this one's
         let g = gate("", verdict("GO", GOAL));
-        assert_eq!(g.readiness(&card("6", "", GOAL)), "require・未 check（task check で GO が要る）");
+        assert_eq!(g.readiness(&card("6", "", GOAL)), "require・unknown（task check で GO が要る）");
     }
 
     #[test]
@@ -460,7 +491,7 @@ mod tests {
         // require, by the Goal's line; a Backlog card only in autopilot's repos
         let mut board = [ready(GOAL), Task { status: "Backlog".into(), ..card("6", "You/App", "plain") }];
         assert_eq!(gate(REPOS, verdict("NO-GO", GOAL)).list(&mut board), Ok(true));
-        assert_eq!(board[0].waits_for, "#1 (Ready), readiness: its Goal got NO-GO (`task check 5`)");
+        assert_eq!(board[0].waits_for, "#1 (Ready), pre-start check: its Goal got NO-GO (`task check 5`)");
         assert_eq!((board[1].readiness.as_str(), board[1].waits_for.as_str()), ("unknown", ""));
         let mut board = [ready("plain")];
         assert_eq!(gate("[runner]\nreadiness = off\n", Value::Null).list(&mut board), Ok(false));

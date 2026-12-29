@@ -31,7 +31,7 @@ flowchart TB
     mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>ci_failed、no_runner_check、ci_no_runner、merge_rerun、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、no_runner_run、base_no_runner、<br/>revert_merge、push_revert、base_green"]
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
-    readiness["readiness<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
+    readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
@@ -305,7 +305,7 @@ flowchart LR
 | `task` | `sync(started_here=True)`、`cmd_home`、`decide_lines` | ボードを読む、開始、片付け | runs、events、asked |
 | `task watch` | `archive_overflow`、ループで `sync`、`check_triggers`、`daily_digest`、`watch_mark` | 同上 + 開始時のアーカイブの確認 + トリガー(4.7 節) | 同上 + triggers、digest、watch.json |
 | `task list [--max-age]` | `shared_items`、`tasks`、`listed`(`readiness_gate(read=False)`)、`decide_lines`、`list_lines`、`watch_lines` | キャッシュが古いときだけ読む | board-cache |
-| `task check <id> [--no-write] [--ref]` | `get`、`issue`、`ensure_clone`、`readiness_check`(`goldfish`、`at_once`)、`ReadinessResult`、`comment`、`set_readiness`、`note_readiness`(4.10) | 読む、Issue にコメント、Readiness 欄(なければ `project field-create`)。`--no-write` は読むだけ | worktrees(`<id>-check-<役>`。終われば消す)、logs(`<id>-check.log`)、checks、readiness、events |
+| `task check <id> [--no-write] [--ref]` | `get`、`issue`、`ensure_clone`、`readiness_check`(`goldfish`、`at_once`)、`ReadinessResult`、`comment`、`set_readiness`、`note_readiness`(4.10) | 読む、Issue にコメント、Pre-start check 欄(`Readiness` 欄があればそれ。どちらもなければ `project field-create`)。`--no-write` は読むだけ | worktrees(`<id>-check-<役>`。終われば消す)、logs(`<id>-check.log`)、checks、readiness、events |
 | `task review <id> --no-write --ref <commit> [--base] [--mode] [--report-file] [--goal-file] [--instructions-file] [--sent-file] [--setup]` | `get`、`issue`、`ensure_clone`、`trial_setup`(`--setup`。`copy_env_files`、`setup_command`)、`review_by`(`build_review_prompt`、`review_result`、goldfish なら `combine_reviews`)、`snapshot`、`restore` | 読むだけ | worktrees(`<id>-review-trial`。終われば消す)、logs(`<id>-review-trial.log`)、review-trials |
 | `task start <id>` | `get`、`set_status(Ready)`、`sync` | 読む、Status | runs、events |
 | `task comment <id> ("text" \| --file \| -)` | `comment_text`(引数、`--file` か `-` の標準入力。UTF-8、BOM 付きの UTF-16。空と `<!-- task-hub` で始まる文は何も書かずにエラー)、`get`、`human_comment`(`DATA/human-comment-<id>-<pid>.md` から `gh issue comment --body-file`) | 読む、Issue にコメント(人として。印なし) | なし |
@@ -382,7 +382,7 @@ sequenceDiagram
     opt 何かが Done になった
         S->>GH: archive_overflow
     end
-    opt [runner] readiness が off でない
+    opt [runner] pre_start_check が off でない
         S->>GH: readiness_gate(4.10): Goal かカードが変わった Ready のカードだけ Issue を読む
     end
     opt [autopilot] repos
@@ -875,14 +875,21 @@ stateDiagram-v2
 - `autopilot_off` は `tasks()` が Issue の本文(ITEMS_QUERY ですでに読んでいる)から `AUTOPILOT_OFF`(行全体が
   `autopilot: off`。大文字と小文字、前後の空白、箇条書きの印、`*`、`_`、`` ` ``、終わりの `.` を問わない)で求めます。
   実行の記録には保存しません
-- 同じ書き方の `Review:`・`Readiness:` の行は、`goal_setting`(`GOAL_SETTING` に名前と値の候補を入れた正規表現)で
+- 同じ書き方の `Review:`・`Pre-start check:` の行は、`goal_setting`(`GOAL_SETTING` に名前と値の候補を入れた正規表現)で
   読みます。全角のコロンも読み、コードブロック(` ``` `、`~~~`)の中の行は読みません。`tasks()` がカードの
-  `review_mode`・`readiness_mode` に入れ(値の候補にない値は空、つまり行がないのと同じ)、`readiness_gate`・`sync` の
-  warn・`list_lines` の列は `card_readiness`(カードの値と `[runner] readiness` の厳しいほう。`off` < `warn` < `require`)で
+  `review_mode`・`readiness_mode` に入れ(値の候補にない値は空、つまり行がないのと同じ。`readiness_mode` は `goal_readiness` が
+  以前の名前の `Readiness:` の行も読み、厳しいほう)、`readiness_gate`・`sync` の
+  warn・`list_lines` の列は `card_readiness`(カードの値と `[runner] pre_start_check` の厳しいほう。`off` < `warn` < `require`)で
   判定します。レビューの段は、その時点の Issue の本文から `Review:` を読み、なければ `review_mode()` です。
   `task review --no-write` は `--mode`、カードの値、`review_mode()` の順です。どれも実行の記録とキャッシュには保存しません
 
-### 4.10 Ready の前の確かめ(`task check`、`readiness_gate`)
+### 4.10 着手前チェック(`task check`、`readiness_gate`)
+
+使う人が見る名前は「着手前チェック」(Pre-start check、`pre_start_check`)です。関数名、`readiness.json`、コメントの印、
+`readiness` の出来事は、読む側(task-rs、過去のコメント、`task events`)を壊さないよう、以前の名前のままです。設定は
+`readiness_mode` が `READINESS_KEYS` の順に読み、`readiness` だけの設定も効きます。欄は `board()` が `Readiness`、`Pre-start check`
+の順に探し、どちらもなければ `set_select` がボードを読み直してから作ります(確かめている数分の間に、ほかのマシンが作った欄を
+見落として 2 つ目を作らないため)。
 
 `cmd_check` は Backlog か Ready のカード(`--no-write` ならどの列でも)の Goal を `issue` で読み、作業先の clone を
 `ensure_clone` で fetch し、base(`base_ref`、`--ref` ならそのコミット)を確かめます。`readiness_check` は
@@ -925,7 +932,8 @@ sequenceDiagram
 - `readiness_gate(board_, mode, repos, read, errors)`: `off` なら何もしません。Ready のカードと、`repos` の Backlog の
   カードについて、`readiness.json` の `read`(`<Goal のハッシュ> <カードの updatedAt>`)が今と違えば `issue` を 1 回読み、
   `{read, research, verdict, hash}` を書きます。`readiness_of` が `GO`、`research`、`NO-GO`、`blocked`、`stale`、`none`、
-  `unknown` を `t["readiness"]` に入れます。`require` なら `GO` と `research` 以外の `waits_for` に理由を足すので、開始の
+  `unknown` を `t["readiness"]` に入れます(`list_lines` は `READINESS_SHOWN` で `stale` を `goal changed`、`none` を
+  `not checked` と出します)。`require` なら `GO` と `research` 以外の `waits_for` に理由を足すので、開始の
   一覧からも `autopilot_ready` の候補からも外れます。`warn` は `sync` が開始のあとで `readiness` の出来事を書きます
 - `task check` が欄を変えるとカードの `updatedAt` が変わるので、別のマシンの判定も次の同期で読み直されます
 - `task check` はコメントを書いたらすぐ、欄より先に `readiness.json` の `read` を空にして新しい判定を書きます。欄の
@@ -962,7 +970,7 @@ sequenceDiagram
   `task send-back` するとコメントは 2 つになります
 - キューから出すのは `task merge --cancel` と同じ `queue_drop` です。キューがちょうどその PR を進めている同期と重なる
   ことはありえます(`--cancel` と同じ)。競合の解消(`task _fix`)が動いている間は、`running` で断ります
-- 枠が埋まっていれば、カードは Ready のまま待ち、空いたときに `task watch` が始めます。`[runner] readiness = require` の
+- 枠が埋まっていれば、カードは Ready のまま待ち、空いたときに `task watch` が始めます。`[runner] pre_start_check = require` の
   GO がない Goal なら、`task start` と同じく `waits_for` に理由が出ます
 
 ## 5. 手元のファイル
@@ -983,7 +991,7 @@ sequenceDiagram
 | `state/events.jsonl` | `emit`(追記) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
-| `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `readiness`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
+| `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `pre-start check`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
 | `state/runs/<id>.check.lock` | `cmd_check`(中身は空) | `cmd_check` | 同じカードの `task check` を 1 つにする |
 | `state/logs/<id>-check.log` | `cmd_check` | 人 | テキスト。Goldfish の出力(`Steps`)と段の行 |
 | `state/board-cache.json` | `fetch_items`(開いているカードを読んだとき) | `task list`、`task show`(開いているカード)、Kiro の拡張(Goal のタブ。`items[].content.body`) | `{key, fetched_at, items}` |
@@ -1198,9 +1206,9 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | ボードの拡張の更新と、かんたんセットアップでの追加(`kiro_extension_run`): IDE の CLI の `--list-extensions --show-versions`、古ければ(`--install-missing` では、記録がなく拡張のない Kiro も) `gh release download <tag> -p task-hub-board-<版>.vsix` と `--install-extension <vsix> --force` | 子プロセス(`ide_clis` が PATH の `kiro`、`code` と、Mac のアプリの中、Windows の `%LOCALAPPDATA%\Programs` から IDE ごとに 1 つ)。1 回 120 秒で止める | GitHub はリリースのファイルの読み 1 回(gh。拡張が古い IDE があるときだけ)。API の点数は使わない | `task update`、インストーラの 9 の段階 |
 | `git merge-base`、`diff`、`ls-files`、`cat-file` など(読むだけ) | git(Kiro の拡張。`src/inspect.ts` の `READ_ONLY` だけ、index の写しで) | - | 人が変更のタブを開いたとき |
 | エージェントの CLI(`[agents]` のコマンド) | 子プロセス(自分のプロセスグループ。stdout と stderr を 1 行ずつ読む) | エージェント側の課金 | 実行ごと(agent、retry、reviewer、replanner)。`[runner] review_mode = goldfish` ではレビューごとに視点の数(既定 2 体、順に)。差し戻しの後の `re_review = delta` のレビューは、どちらでも 1 体。文書だけの PR の `light_review = docs` のレビューも、どちらでも 1 体。`task check` ごとに Goldfish 5 体(批評の 3 体は同時に) |
-| `task check` の書き込み: `gh issue comment`、`gh project item-edit`(Readiness 欄。blocked は `--clear`)、欄がなければ `gh project field-create` を 1 回 | gh(GraphQL) | 判定ごとに 2〜3 | `task check` だけ(`--no-write` は 0) |
-| Review 欄(`set_review`): `gh project item-edit`(判定、レビューがなければ `--clear`)、欄がなければ `gh project field-create` を 1 回。`ITEMS_QUERY` は欄があるときだけ `review` も読む(同じ呼び出し) | gh(GraphQL) | 実行の終わりに 1〜2。欄がなくレビューもない実行は 0 | `finish` ごと |
-| `readiness_gate` の `gh issue view`(本文、ラベル、コメント) | gh(GraphQL) | 1 回 | `[runner] readiness` が `warn`(既定)か `require` で、Ready のカード(と `[autopilot]` の Backlog のカード)の Goal かカードが前に読んだときから変わったときだけ。`off` では 0 |
+| `task check` の書き込み: `gh issue comment`、`gh project item-edit`(Pre-start check 欄。blocked は `--clear`)、欄がなければボードの読み直しと `gh project field-create` を 1 回ずつ | gh(GraphQL) | 判定ごとに 2。欄を作るときは 4 | `task check` だけ(`--no-write` は 0) |
+| Review 欄(`set_review`): `gh project item-edit`(判定、レビューがなければ `--clear`)、欄がなければボードの読み直しと `gh project field-create` を 1 回ずつ。`ITEMS_QUERY` は欄があるときだけ `review` も読む(同じ呼び出し) | gh(GraphQL) | 実行の終わりに 1。欄を作るときは 3。欄がなくレビューもない実行は 0 | `finish` ごと |
+| `readiness_gate` の `gh issue view`(本文、ラベル、コメント) | gh(GraphQL) | 1 回 | `[runner] pre_start_check` が `warn`(既定)か `require` で、Ready のカード(と `[autopilot]` の Backlog のカード)の Goal かカードが前に読んだときから変わったときだけ。`off` では 0 |
 | 再開のエージェント(`[resume]` のコマンド、組み込みの `pi` と `claude` は `DEFAULT_RESUME`、なければ `[agents]`) | 同上。`{session}` で前の会話を続ける(pi は `--session-id`、claude は `--resume`) | 元のプロンプト(数 KB)を 1 回送り直す。会話を続けると、前の会話もモデルに送る(pi 1.4.0 では cache の読み込みになった) | 再開ごと(1 実行に 1 回まで) |
 | B の実行役のモデル(`durable/`、既定は `openai-codex/gpt-6-luna`、thinking `medium`) | pi-ai の `openai-codex` provider。pi の `auth.json` を読むだけ(`CredentialStore` の `modify` を断るので、切れかけたトークンは更新せず理由つきで 1 で終わる) | ChatGPT のサブスクリプション。再開では元のプロンプトを送り直さず、SQLite の会話から続ける | エージェントのターンごと |
 | `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | `relaunch` のとき、`agent_pid` が残っていれば |
@@ -1439,8 +1447,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 18. 再開しても、reviewer と replanner の書き換えは結果に残らず、Issue のレポートは 1 つ
 19. `task check` の Goldfish は Goal とコードだけを受け取り(過去のレポート、ほかのカードは渡さない)、3 段(批評は 4 体を同時に)を
     それぞれ自分の worktree で動く。ファイルを変えた Goldfish の変更は戻り、判定は `blocked`。判定のコメントの `Verdict:` と Goal の
-    ハッシュは読み戻され、Readiness 欄に GO / NO-GO が入る。Goal を編集すると前の GO は `stale`。`[runner] readiness = require` では
-    今の Goal への GO がない Ready のカードは始まらず、オートパイロットも Ready に移さない。`off`(既定)では何も読まず、何も変わらない。
+    ハッシュは読み戻され、Pre-start check 欄に GO / NO-GO が入る。Goal を編集すると前の GO は `stale`。`[runner] pre_start_check = require` では
+    今の Goal への GO がない Ready のカードは始まらず、オートパイロットも Ready に移さない。`off` では何も読まず、何も変わらない。
     task-hub は判定でカードを動かさない
 20. `[runner] review_mode = goldfish` の視点は、実装エージェントのレポートをプロンプトでも worktree のファイル(`.task-report.md`)
     でも受け取らない。視点が動く間に実行が止まっても、レポートは失われず、再開した実行か `sync` が Issue に書く

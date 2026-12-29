@@ -14,7 +14,7 @@
 | カードの Target repo | 作業先の GitHub リポジトリ `owner/name` | あなた |
 | カードの Agent | このタスクのエージェント。空欄 = そのマシンのデフォルト([agents.md](agents.md)) | あなた |
 | カードの Base branch | 作業を始めるブランチ(例: `feat/search`)。PR もこのブランチに向けて出ます。空欄 = リポジトリのデフォルトブランチ。GitHub に push 済みである必要があります | あなた(`/task` / `task new --base`) |
-| カードの Readiness | `task check` の判定 `GO` / `NO-GO`(任意。初めての `task check` が作ります。[下記](#ready-の前の確かめtask-check)) | task-hub |
+| カードの Pre-start check | 着手前チェック(`task check`)の判定 `GO` / `NO-GO`(任意。初めての `task check` が作ります。前からある `Readiness` 欄はそのまま使います。[下記](#着手前チェックtask-check)) | task-hub |
 | カードの Review | 最後の実行の自動レビューの判定 `pass` / `needs changes` / `blocked`(任意。初めてのレビューが作ります。[下記](#判定の残し方review-欄と機械が読む-1-行)) | task-hub |
 | Issue のコメント | task-hub のレポート(下記)。あなたと `[comments] from` の人のコメントは、再実行のときにエージェントへの追加の指示として渡ります(下記) | task-hub / あなた |
 
@@ -111,27 +111,29 @@ Goal に `Budget` の見出し(`##` でも `###` でも)を書くと、その実
 task-hub は Ready に移さず、PR もマージキューに入れません。引き継ぎのメモ、PRD、人がする手順のカードに書きます。
 箇条書き(`- Autopilot: off`)、強調(`**Autopilot: off**`)、終わりの句点でも効きます。
 
-### Review と Readiness(カードごとの Goldfish)
+### Review と Pre-start check(カードごとの Goldfish)
 
-`[runner] review_mode` と `[runner] readiness`([usage.md](usage.md))は、全部のカードに効きます。一部のカードだけで
+`[runner] review_mode` と `[runner] pre_start_check`([usage.md](usage.md))は、全部のカードに効きます。一部のカードだけで
 Goldfish を使うときは、そのカードの Goal に次の行を書きます。`Review:` はカードの行が `[runner]` の設定より優先します。
-`Readiness:` は、`[runner]` より厳しくするときだけ効きます(下)。
+`Pre-start check:` は、`[runner]` より厳しくするときだけ効きます(下)。
 
 ```
 Review: goldfish
-Readiness: require
+Pre-start check: require
 ```
 
 | 行 | 値 | 効くこと |
 |---|---|---|
 | `Review:` | `agent` / `goldfish` | 実装後の自動レビューの形([Goldfish のレビュー](#goldfish-のレビューrunner-review_mode))。research のカードは、書いても今までどおり agent |
-| `Readiness:` | `off` / `warn` / `require` | 始める前に `task check` の GO を求めるか([Ready の前の確かめ](#ready-の前の確かめtask-check))。`require` なら、オートパイロットも GO がないと Ready に移しません |
+| `Pre-start check:` | `off` / `warn` / `require` | 始める前に `task check` の GO を求めるか([着手前チェック](#着手前チェックtask-check))。`require` なら、オートパイロットも GO がないと Ready に移しません |
 
 - 書き方の揺れは `Autopilot: off` と同じに扱います(箇条書き、強調、大文字と小文字、終わりの句点)。全角のコロン
-  (`Readiness：require`)でも効きます。コードブロック(` ``` ` や `~~~` で囲んだ所)の中の `Review:`・`Readiness:` の行は、例として扱い、数えません
+  (`Pre-start check：require`)でも効きます。コードブロック(` ``` ` や `~~~` で囲んだ所)の中の `Review:`・`Pre-start check:` の行は、
+  例として扱い、数えません
   (`Autopilot: off` は、止める向きなので、コードブロックの中でも効きます)
-- `Readiness:` は門を厳しくするだけです(`off` < `warn` < `require`)。`[runner] readiness = require` のとき、
-  `Readiness: off` の行があっても GO を求めます。Issue を編集できる人ならだれでも行を書けるので、緩める向きには効かせません
+- `Pre-start check:` は門を厳しくするだけです(`off` < `warn` < `require`)。`[runner] pre_start_check = require` のとき、
+  `Pre-start check: off` の行があっても GO を求めます。Issue を編集できる人ならだれでも行を書けるので、緩める向きには効かせません
+- 以前の名前の行(`Readiness: require`)も、同じ意味で効きます。両方の行があれば、厳しいほうを使います
 - 行がないカードは `[runner]` の設定のままです。知らない値(`Review: fish`)の行も、ないものとして扱います
 - `Review:` は、レビューの時点の Goal を読みます。実行の途中で書き足しても、そのあとのレビューから効きます
 
@@ -141,11 +143,18 @@ Goal(Issue の本文)は GitHub 上でいつでも編集できます。ブロッ
 実行中の情報(ブランチ、プロセス、herdr のワークスペース、worktree、ログ)は手元のマシンの
 `~/.local/state/task-hub/runs/<番号>.json` にだけ保存され、GitHub には載りません。
 
-## Ready の前の確かめ(task check)
+## 着手前チェック(task check)
 
 `task check <番号>` は、カードを Ready に移す前に、Goal だけで実装に取りかかれるかを GO / NO-GO で判定します。
-Elephant-Goldfish Model([EGM](https://egm.dev/))の Goldfish の考え方です。Goal を書いた側(あなたや `/chief`)は
-会話の文脈を持っているので、Goal の抜けに気づきにくい。そこで、文脈を持たないエージェントに Goal を読ませます。
+
+- **何のためか**: Goal を書いた側(あなたや `/chief`)は背景を知っているので、Goal の書き漏れに気づきにくい。そこで、
+  Goal とコードだけを渡されたエージェントに読ませ、始める前に書き漏れを見つけます。Elephant-Goldfish Model
+  ([EGM](https://egm.dev/))の Goldfish の考え方です
+- **向いているカード**: 大きい、新しいリポジトリ、作り直しが高い、背景が会話の中にしかない
+- **向かないカード**: 小さな直し、終わりの条件がはっきりしている
+- **限界**: 実装の誤りを防ぐものではなく、自動レビューの代わりにはなりません。自動レビューに落ちた過去の 5 枚で試すと、
+  落ちた理由を先に当てたのは 0 枚でした。1 回の中央値は約 5 分、2.5M トークンです
+  ([lessons.md](lessons.md#ready-の前の-goldfish-を過去のカードで試す-2026-10-27タスク-252))
 
 ```
 task check 12                 # Backlog か Ready のカード。判定を Issue と Project に書く
@@ -187,7 +196,7 @@ Goldfish がファイルを変えたら(編集、追加して stage、コミッ�
 blocking が 1 つもなければ GO、あれば NO-GO です。エージェントが NO-GO と書いても blocking がなく minor だけなら GO、
 GO と書いても blocking が残っていれば NO-GO として扱います。判定の語がなければ `blocked` です。
 
-### Issue のコメントと Readiness 欄
+### Issue のコメントと Pre-start check 欄
 
 判定は Issue のコメントに書きます。1 行目が印、2 行目が判定、3 行目が判定した Goal のハッシュです。task-hub はこの
 2 行を読み戻します。
@@ -197,11 +206,11 @@ GO と書いても blocking が残っていれば NO-GO として扱います。
 Verdict: NO-GO
 Goal: 3f2a9c0d41b7e865
 
-## Readiness
+## Pre-start check
 
 Checked ... by 6 Goldfish (claude) that read only this Goal and owner/app at main (1a2b3c4d5e6f): 6 min, 1.2M tokens.
 
-(Readiness エージェントの要約)
+(3 段目のエージェントの要約)
 
 ### Blocking
 
@@ -213,12 +222,14 @@ Checked ... by 6 Goldfish (claude) that read only this Goal and owner/app at mai
 ```
 
 - **Goal のハッシュ**: Issue の本文の SHA-256 の先頭 16 文字です(改行コードと前後の空白は除く)。Goal を 1 文字でも
-  編集すると、それより前の判定は「古い判定」(`stale`)になります。GO も古くなります。
+  編集すると、それより前の判定は「古い判定」(`task list` の `goal changed`)になります。GO も古くなります。
 - **数えるコメント**: この GitHub アカウントが書いた、印のついたコメントのうち最新のものです。ほかの人が書いたコメントは、
   中身にかかわらず判定として扱いません。
-- **Readiness 欄**: Project の単一選択フィールド `Readiness`(`GO` / `NO-GO`)に判定を入れます。欄がなければ、
+- **Pre-start check 欄**: Project の単一選択フィールド `Pre-start check`(`GO` / `NO-GO`)に判定を入れます。欄がなければ、
   初めての `task check` が作ります。`blocked` のときは空にします。欄はボードで見るためのもので、開始の判断には
   コメントのハッシュを使います。
+- **以前の名前の欄**: `Readiness` 欄があるボードでは、それをそのまま使い、2 つ目は作りません(両方あれば `Readiness` を使います)。
+  task-hub は欄の名前を変えません。GitHub で `Readiness` を `Pre-start check` に変えれば、その欄を使い続けます。
 - `--no-write` のときは、コメントの全文を表示するだけで、コメントも欄も書きません。
 - 判定ごとに、エージェントの起動ごとの秒数とトークン数を `~/.local/state/task-hub/checks.jsonl` に 1 行残します
   (`task stats` の `checks:` 行)。実行の記録 `metrics.jsonl` には入れません。そこは実行の数や「いつもの時間」を
@@ -229,36 +240,40 @@ Checked ... by 6 Goldfish (claude) that read only this Goal and owner/app at mai
 task-hub は、どの判定でもカードを動かしません。NO-GO のカードを Backlog に戻すか、Goal を直してもう一度確かめるかは、
 人が決めます。
 
-### 開始の門: [runner] readiness
+### 開始の門: [runner] pre_start_check
 
 この節が、開始の門の既定値と振る舞いの正式な定義です。ほかの文書はここを指し、コード(`READINESS_DEFAULT`、
-`readiness_mode`)はここに合わせます([決定事項 39](design.md#決定事項))。既定は `warn` です。`[runner] readiness` を書かなければ
-`warn` で動きます。今までどおり Issue を読み足したくないときは `readiness = off` と書きます。
+`readiness_mode`)はここに合わせます([決定事項 39](design.md#決定事項))。既定は `warn` です。`[runner] pre_start_check` を
+書かなければ `warn` で動きます。Issue を読み足したくないときは `pre_start_check = off` と書きます。
+
+以前の名前の `[runner] readiness` も、同じ意味で効きます。両方あれば `pre_start_check` を使います。
 
 ```ini
 [runner]
-readiness = warn    ; off / warn(既定)/ require
-checker =           ; task check のエージェント。空か agent = カードの Agent 欄
+pre_start_check = warn    ; off / warn(既定)/ require
+checker =                 ; task check のエージェント。空か agent = カードの Agent 欄
 ```
 
 | 値 | Ready のカード | オートパイロット |
 |---|---|---|
 | `off` | 門を使わない。Issue を読みに行くこともない | 今までどおり |
-| `warn`(既定) | 今の Goal への GO がなくても始める。そのとき `readiness` イベントを書き、`task` の出力に `readiness:` の行を出す。`task list` に `readiness` の列が付く | 今までどおり |
-| `require` | 今の Goal への GO がなければ始めない。`waits_for` に理由(`readiness: its Goal changed since its last check (`task check 12`)` など)を出し、`task check` で GO になれば次の確認で始まる | GO のない Backlog のカードを Ready に移さない |
+| `warn`(既定) | 今の Goal への GO がなくても始める。そのとき `readiness` イベントを書き、`task` の出力に `pre-start check:` の行を出す。`task list` に `pre_start_check` の列が付く | 今までどおり |
+| `require` | 今の Goal への GO がなければ始めない。`waits_for` に理由(`pre-start check: its Goal changed since its last check (`task check 12`)` など)を出し、`task check` で GO になれば次の確認で始まる | GO のない Backlog のカードを Ready に移さない |
 
 - 「今の Goal への GO」は、最新の判定コメントが GO で、そのハッシュが今の Goal のハッシュと同じことです。
 - `task` と `task watch` は、カードの Goal かカード自体(Project の更新時刻)が変わったときだけ、Issue のコメントを読み直します
   (1 回の呼び出し)。読んだ結果は `~/.local/state/task-hub/readiness.json` に残します。`task list` は GitHub を読み足さず、
   このマシンが最後に読んだものを出します(まだ読んでいなければ `unknown`)。
-- `task list` の `readiness` の列の値: `GO`、`NO-GO`、`blocked`、`stale`(前の Goal への判定)、`none`(確かめていない)、
-  `research`、`unknown`。
+- `task list` の `pre_start_check` の列の値: `GO`、`NO-GO`、`blocked`、`goal changed`(前の Goal への判定)、
+  `not checked`(確かめていない)、`research`、`unknown`。
+- この列の名前と 2 つの値は変わりました。以前は列が `readiness`、値が `stale`(今の `goal changed`)と `none`(今の
+  `not checked`)でした。`task list` の出力を読むスクリプトがあれば直してください。
 - `require` では、Goal を書き足すたびに GO が古くなります。Blocked のカードに答えを Goal に書き足して Ready に戻すときも、
   `[triggers] ready` の繰り返しの目標のカードも、`task check` で GO を取るまで始まりません。答えをコメントで渡せば
   (Goal を編集しなければ)GO は古くなりません。
 - **`--research` のカードは門の対象外**です(`research`)。調べものは、答えの見つけ方を決めるのも仕事のうちで、
-  レポートが「分からなかったこと」を書く形になっています。実装の Readiness(作るものが 1 通りに決まるか、受け入れ条件で
-  確かめられるか)の物差しが合いません。`task check` を手で動かすことはできます。
+  レポートが「分からなかったこと」を書く形になっています。着手前チェックの物差し(作るものが 1 通りに決まるか、受け入れ条件で
+  確かめられるか)が合いません。`task check` を手で動かすことはできます。
 
 ## エージェントのレポートファイル
 
@@ -707,7 +722,7 @@ PR の分かれた所からの全部のファイル(足した、変えた、消�
 最後のレビューの判定は、カードを読むだけで分かるように 2 か所に残します。
 
 - **Project の Review 欄**: 単一選択の欄に `pass` / `needs changes` / `blocked` を入れます。判定のないレビューも
-  `blocked` です。欄がなければ、初めてのレビューが選択肢つきで作ります(Readiness 欄と同じ作り方)。
+  `blocked` です。欄がなければ、初めてのレビューが選択肢つきで作ります(Pre-start check 欄と同じ作り方)。
   レビューのなかった実行(reviewer がない、エージェントが自分で Blocked にした、変更がない)は、終わるときに欄を空にします。
   前の実行の判定が残らないようにするためです。
   欄を書けなくても、実行は止めません(ログに理由を書きます)。
