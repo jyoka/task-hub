@@ -158,12 +158,15 @@ exports.run = async () => {
       await until(() => reopened()?.getText().includes('appended after reopening')))
 
     // The decision view: a Webview tab of its own, read with the stand-in's `task show 900 --json`. What the page
-    // shows is not visible to an extension; test/extension.test.ts checks that against a stand-in vscode.
+    // shows is not visible to an extension: decide.mjs looks at it from outside.
     await step('Decide command', vscode.commands.executeCommand('taskHub.task.decide', '900'))
     const decideTab = () => vscode.window.tabGroups.all.flatMap(g => g.tabs)
       .find(t => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith('taskHub.decide'))
     check('Decide: a Webview tab', await until(() => Boolean(decideTab())), decideTab()?.label)
     check('Decide: tab title', decideTab()?.label === '#900 判断', decideTab()?.label)
+    await step('Decide command, another card', vscode.commands.executeCommand('taskHub.task.decide', '911'))
+    check('Decide: another card goes into the same tab', await until(() => decideTab()?.label === '#911 判断') &&
+      vscode.window.tabGroups.all.flatMap(g => g.tabs).filter(t => t.input instanceof vscode.TabInputWebview).length === 1, decideTab()?.label)
     if (decideTab()) await vscode.window.tabGroups.close(decideTab())
 
     // Missing things say why

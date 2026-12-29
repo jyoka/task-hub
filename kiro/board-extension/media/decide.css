@@ -19,9 +19,9 @@ pre { white-space: pre-wrap; word-break: break-word; }
   background: var(--vscode-editor-background); }
 .status { color: var(--vscode-foreground); font-weight: 600; }
 .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; }
-.tools { margin-left: auto; display: flex; gap: 4px; }
+.tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; }
 button {
-  padding: 3px 10px; border: none; cursor: pointer; font-family: inherit; font-size: inherit;
+  padding: 3px 10px; border: none; cursor: pointer; white-space: nowrap; font-family: inherit; font-size: inherit;
   color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground);
 }
 button:hover:not(:disabled) { background: var(--vscode-button-secondaryHoverBackground); }
@@ -42,6 +42,8 @@ ul.checks li { padding-left: 6px; border-left: 2px solid transparent; }
 ul.checks li.at { border-left-color: var(--vscode-focusBorder); }
 ul.checks input { margin-top: .35em; }
 ul.checks .md > :first-child { margin-top: 0; }
+/* VS Code's Mermaid extension puts an empty <span aria-hidden> before the text */
+ul.checks .md > [aria-hidden]:first-child + * { margin-top: 0; }
 ul.checks .md > :last-child { margin-bottom: 0; }
 details { margin: 10px 0; scroll-margin-top: 2em; }
 summary { cursor: pointer; font-weight: 600; }
@@ -64,7 +66,7 @@ textarea {
   border: 1px solid var(--vscode-input-border, transparent);
 }
 textarea:focus { outline: 1px solid var(--vscode-focusBorder); }
-.buttons { display: flex; gap: 6px; margin-top: 6px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .result { margin-top: 6px; max-height: 12em; overflow: auto; }
 .result:empty { display: none; }
 .result pre { margin: 2px 0 0; }
