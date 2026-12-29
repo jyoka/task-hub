@@ -34,6 +34,11 @@ const THEME: Record<string, string> = {
 }
 // A running card past its usual time (elapsedText yellow), and past the time bin/task calls slow (red).
 const LATE: Record<string, string> = { yellow: 'list.warningForeground', red: 'list.errorForeground' }
+// A column's icon and its color; undefined for what is not one of the board's columns.
+export const statusIcon = (status: string): { icon: string; color?: string } | undefined => {
+  const icon = ICONS[status]
+  return icon ? { icon, color: THEME[STATUS_COLORS[status] ?? ''] } : undefined
+}
 const VERDICT_ICONS: Record<string, string> = { 'pass': 'pass', 'needs changes': 'request-changes' }
 // Groups that start folded; the mod starts with the same ones (claude/task-board/hooks/panel.ts FOLDED).
 const FOLDED = ['backlog', 'other']

@@ -980,7 +980,7 @@ sequenceDiagram
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `share/run/<id>.sh` | `launch`(herdr のときだけ。0600) | ペインの `sh`(読んだら自分を消す) | シェルスクリプト |
 | `state/logs/<id>.log` | `task _run` | `task log`、`task _view`、task-rs の `log_tail`、Kiro の拡張(ログのタブ) | テキスト。エージェントの出力は 1 行ずつ。コマンドに JSON の出力のフラグがあるエージェント(組み込みの 4 つ。`step_format`)は、`Steps` が手順ごとの 1 行(`LOG_LINE_MAX` 字まで)と最後の結果の全文に直したもの |
-| `state/events.jsonl` | `emit`(追記) | /chief、Kiro、Pi、mod、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
+| `state/events.jsonl` | `emit`(追記) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
 | `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `readiness`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
@@ -1091,6 +1091,21 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 - ログのタブは、タブがある間だけ `fs.watchFile`(1 秒ごと)で見ます(`tabGroups.onDidChangeTabs` で閉じたことを知る)。
   止めている間は中身を読み直しません。ログのコマンドを通らずに出てきたログのタブ(ウィンドウの復元など)は、
   `onDidChangeTabs`、拡張の起動、「追う」「止める」のときに見つけて、見はじめます
+
+### Kiro の拡張の出来事のビュー
+
+`kiro/board-extension/src/events.ts`(TreeView の `taskHub.events`)。ファイルもプロセスも自分では開かず、`extension.ts` の
+`refresh` がボードのために読んだ `events.jsonl` の文字を受け取ります(`registerEvents` が返す関数)。描き直すのは、見張りが
+変化を見つけたとき、1 分ごと、更新ボタンのときです。`task list` が失敗しても描きます。
+
+| すること | 決まり |
+|---|---|
+| 読む | `readEvents`。mod と同じ `jsonLines` で 1 行ずつ読み、JSON でない行と、`id` か `event` のない行を飛ばす。順はファイルの後ろから(`time` では並べない)。前と同じ文字なら読み直さず、何分前かだけを描き直す |
+| 全部のカード | 最新 50(`SHOWN`) |
+| カードで絞る | `taskHub.events.only`(カードの右クリック。引数なしなら、コマンドパレットと同じくカードを選ばせる)。番号が同じものを、数を限らずに出す。ビューが見えていなければ `taskHub.events.focus` で開く。絞りはメモリだけで、カードがボードから消えても残る |
+| 戻す | `taskHub.events.all`。ビューの上のボタンは、コンテキストキー `taskHub.eventsFiltered` が true の間だけ出る |
+| 行 | 名前は `#<id> <event>`。アイコンはボードと同じ(`board.ts` の `statusIcon`)。行の id はファイルの中の順番なので、新しい行が来ても変わらない |
+| 1 件もない | 行を出さず、`TreeView.message` に 1 行で書く |
 
 ### Kiro の拡張の判断の画面
 
@@ -1564,6 +1579,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 50. Kiro の拡張の判断の画面は、PR の大きさと変えたファイルが読めなくても(`error`、`--files` を知らない古い `task`)、レポートと
     ボタンを出す。一覧が全部でないときはそう出し、ファイルの名前を HTML としても Markdown としても解釈しない
     (`extension.test.ts` の「PR の大きさ: ...」)
+51. Kiro の拡張の出来事のビューは、`events.jsonl` の最新 50 を新しい順に出す。カードで絞ると、そのカードのものを 50 より古くても
+    全部出す。読めない行は飛ばし、ファイルがなければ空にする。`events.jsonl` に行が足されると描き直す。ビューのために
+    子プロセスを起動しない(`extension.test.ts` の「出来事のビュー: ...」、「素の task を呼ぶコードがない: ...」)
 
 ## 10. テストの仕組み
 

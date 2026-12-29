@@ -104,7 +104,7 @@ type Pick = vscode.QuickPickItem & { change?: Change }
 
 // The card a command is for: a card of the board view (its node), an id, or (from the command palette) one picked.
 type Target = { id: string; repo: string; title: string }
-const resolve = async (arg: unknown, cards: () => Card[]): Promise<Target | undefined> => {
+export const resolve = async (arg: unknown, cards: () => Card[]): Promise<Target | undefined> => {
   const fromId = async (id: string): Promise<Target | undefined> => {
     if (!validId(id)) {
       void vscode.window.showWarningMessage(`タスクの番号ではありません: ${id}`)
