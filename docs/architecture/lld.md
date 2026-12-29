@@ -1196,7 +1196,9 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | Issue のコメント(task-rs の `COMMENTS_QUERY`、`comments(last: 100)`) | GraphQL(query だけ) | 1 前後(推測) | 人が `task-rs tui` で判断の画面か Issue を開いたとき 1 回、そこで `f` を押したとき |
 | PR の大きさ(task-rs の `fetch_pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個まで | 人が `task-rs tui` で PR のあるカードの判断の画面を開いたとき 1 回、レポートが別の PR を指したとき、そこで `f` を押したとき。別のスレッドで読み、画面は待たない |
 | `task merge <id>`、`task start <id>`、`task send-back <id> -`、`task comment <id> -`(task-rs の判断の画面。`comment` は Issue の表示からも。`rust/src/actions.rs` の `run`) | 子プロセス。自分のプロセスグループで動かすので、ターミナルを閉じても最後まで動く。標準入力は、差し戻しとメモでは文、ほかは空。文と出力は、名前を消した一時ファイル(読めるのは本人だけ)で受け渡す。5 分で止める(グループに TERM、2 秒後に KILL)。動かす `task` は `TASK_RS_TASK`、なければ PATH の `task` | それぞれのコマンドと同じ。成功したらボードの読み直し(task-rs の `fetch`: `ITEMS_QUERY` と、1 時間より古ければ `PROJECT_QUERY`)を 1 回。失敗したときとメモのあとは Issue のコメントを 1 回 | 人が `a`、`s`、`m` を押し、`y` で確かめたときだけ。一度に 1 つ |
-| `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない |
+| `herdr pane split`、`pane run`(task-rs の `open_in_herdr_pane`)、`$REX_BIN_DIR/rex --autostart=false split -b $REX_BLOCK --ratio 40 -- <自分> tui`(`open_in_rex_block`。`rust/src/tui.rs`) | 子プロセス。失敗したらやり直さずにエラーで終わる。`rex` は、答えないサーバーを自分の既定の 10 秒であきらめる | - | 端末のないところ(エージェント)から `task-rs tui` を起動したとき 1 回。`HERDR_PANE_ID` があれば herdr、なければ `REX_BLOCK` で Rex。`TASK_HERDR=0`、`TASK_REX=0` でそれぞれ使わない。`--frames` では開かない |
+| `task-rs tui --frames`(`rust/src/tui/frames.rs` の `run`、`serve`) | 標準入力と標準出力で、1 行 1 つの JSON。形式は [rust/README.md](../../rust/README.md#the-screen-for-another-program---frames)、版は `VERSION`。描くのは `App::draw`(メモリの上の画面)、キー、クリック、貼り付けは `App::take` で、端末の `main_loop` と同じ関数。書くのは別のスレッド(`Output`)で、書き終えた画面の番号を `Said::Written` で返す。画面のほかに、カードへの移動(`select`、`open`。`App::go`)と、一覧と開いているカードの中身の問い合わせ(`cards`、`detail`)にも答える。確かめの画面が書き終わるまで、`serve` はキー、クリック、貼り付けを捨てる(`Input::sees`)。`gh`、`git`、`task open` は `rust/src/children.rs` の `output` が自分のプロセスグループで動かし、終わるときに `stop` が TERM、残れば 0.5 秒後に KILL で止める | `task-rs tui` と同じ | 別のプログラム(Rex の block)が起動したとき。標準入力が閉じるか `end` の行が来たら終わる。操作の `task` が動いていれば、その終わりを待つ |
+| Rex の block の `task-rs tui --frames` と `/bin/cat`(`rex/init.lua` の `look_after_programs`) | 子プロセス(`rex.exec.start`)。Rex は、始めたコールバックが終わるとプログラムを止め、`rex.after` のコールバックを 1 つずつしか動かさない。そこで全部の block の task-rs を 1 つのコールバックが始め、終わりまで残る。待つ間は `cat` 1 つの終わりを待ち、仕事が来たら `wake_up` がその標準入力を閉じて起こす(コールバックが使える CPU が合わせて 1 秒なので、繰り返し見に行かない)。Rex の既定の 30 秒の期限は外す | `task-rs tui` と同じ | block を開いたとき、task-rs が 1 つ。`cat` は Rex のサーバーに 1 つ。block を閉じると、task-rs の標準入力を閉じる(`let_go`)。落ちても自動では始め直さず、`r` を待つ |
 | `task list`(Kiro の拡張) | 子プロセス(`src/task.ts` の `execTask`)。Mac は `~/.local/bin/task`、Windows は `~\.local\bin\task.cmd` を `cmd.exe` で(Node は .cmd をシェルなしで動かせない。引数は `list` と `--max-age 0` だけ) | `task list` と同じ。`board-cache.stale` が変わったあとは、開いているカードを 1 回読む(窓がいくつあっても 1 つだけ) | `board-cache.json`、`board-cache.stale`、`events.jsonl`、`runs/` の更新時刻が変わったとき(`src/extension.ts` の `watchFiles` が 1 秒ごとに stat だけで見る)、1 分ごと、操作が済んだあと、更新ボタン(これだけ `--max-age 0`)。同時に 1 つ。動いている間に変わったら、終わったあと 1 回だけ。動いている間に更新ボタンが押されたら、その 1 回が `--max-age 0` になる |
 | `task show <id> --json --files`(Kiro の拡張の判断の画面。古い `task` なら `--files` なしでもう 1 回) | 同じ子プロセス。1 回を 60 秒で止める | `task show` と同じ。PR があれば、下の `gh pr view` も 1 回。開いているカードで、キャッシュが新しければ `issue()` の `gh issue view` 1 回だけ。古ければ開いているカードの読み(`ITEMS_QUERY`)を足す。開いているカードになければ(Done など)Project と、Done を含む全部のカードも読む | 判断できるカードが増えたか Status が変わったとき(先読み。窓ごとに 1 枚 1 回、同時に 1 つ)、人が判断の画面を開いたとき、「読み直す」、操作が済んだあと(次のカード。とどまるときは同じカード) |
 | PR の大きさ(`task show <id> --json --files` の `pr_diff`): `gh pr view <PR の URL> --json files,additions,deletions,changedFiles` | GraphQL(gh。読むだけ) | 1 前後(推測)。ファイルは 100 個までで、PR のファイルがそれより多ければ `truncated` が true | `--files` を付けたときだけ 1 回。PR はカードの `pr`(このマシンの実行の記録)、なければレポートの最後の `PR:` の行。カードの `pr` があれば、`gh issue view` と同時に別のスレッドで読む。なければ Issue を読んだあと。PR がなければ呼ばず、欄もない。10 秒(`PR_SECONDS`)で止め、理由を `pr_files.error` に入れる。呼ぶのは Kiro の拡張の判断の画面(上の行) |
@@ -1537,7 +1539,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     貼り付けた文は操作にならず、Lazygit も開かない。コメント欄の中では文になり、欄の外では捨てる。欄にいる間は、Esc の
     ほかのキーも操作にならない。書きかけの文はメモリだけに残り、残っている間の `q` は続けて 2 回で終わる。操作が失敗しても文は消えない。
     ターミナルが貼り付けの印(bracketed paste)を通さないときは、静かな時間と、続けて届いたキーを断ることだけが
-    守る(Lazygit は `g` の直後の Enter を断る)。task-rs 自身が `gh` で呼ぶのは query と `pr view` だけで、GitHub に書かない
+    守る(Lazygit は `g` の直後の Enter を断る)。`task-rs tui --frames` でも同じで、確かめの画面を標準出力に書き終える前に
+    届いたキーは答えにせず、静かな時間は書き終えたときに始まる(`FramesTest`)。Rex の block は
+    キーをそのまま渡すだけで、カードを動かす method を持たない(`tests/test_rex.py` の `BlockTest`)。task-rs 自身が `gh` で呼ぶのは query と `pr view` だけで、GitHub に書かない
     (`tests/test_task_rs.py` の `ActionsTest` と、本物の `bin/task` を使う `SendBackEndToEndTest`、`rust/src/actions.rs` の
     `only_a_y_after_the_quiet_time_is_a_yes`、`the_text_reaches_stdin_as_it_was_written_and_never_the_command_line`)
 39. Rex のタブが開けなくても、Rex が動いていなくても、カードを Blocked にせず、バックグラウンドで動かす。warning は 1 行
@@ -1636,7 +1640,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 - `tests/ci/scope.py`: CI のジョブの最初のステップ。PR が変えたファイル(base との分かれ目から。名前の変更は前と後の両方)が
   全部 docs(一番上の Markdown、`docs/`、`site/`、`assets/`)なら `docs_only=true` を `$GITHUB_OUTPUT` に書く。base がない
   (main への push、手動実行)か変更がなければ `false`。`true` のとき、`macos` の `test` は `DOCS_TESTS`(docs を読むテスト)
-  だけを動かし、`windows` の `test` と `standard-user` は判定だけで通る。止めるのはステップだけで、ジョブの名前と結果は
+  だけを動かし、`windows` の `test` と `standard-user` は判定だけで通る。docs のほかが `rust/` と `tests/test_task_rs.py`
+  だけなら、`docs_only=false` の次に `rust_only=true` も書く(ほかのときは書かない)。このとき `macos` の `test` は cargo、
+  Ruff、`RUST_TESTS`(task-rs のテスト、それが 1 件以上あることを確かめるテスト、`DOCS_TESTS`)を動かし、`windows` の 2 つは判定だけで通る。止めるのはステップだけで、ジョブの名前と結果は
   いつも返るので、マージキューの `pr_checks` と `ci-wait` は変えていない。`tests/test_ci.py` が判定と workflow の作りを確かめる
 - `tests/test_run.py`: `tests/run.py` そのもの(既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示)。Windows の CI でも動く
 - `claude/task-board/hooks/*.test.tsx`(`claude plugin test`)、`kiro/board-extension/test`(`npm test`。偽物の `vscode` と

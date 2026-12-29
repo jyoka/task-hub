@@ -528,7 +528,8 @@ task-rs が動かす `task` は `merge <id>`、`start <id>`、`send-back <id> -`
 
 ほとんどのカードが `rust/src/tui.rs`、`tests/test_task_rs.py`、`rust/README.md` を触るので、1 列に並べます。各カードの Goal に
 「`rust/` を触ってよい」と書きます(AGENTS.md は頼まれない限り触らない、としているため)。`rust/` のカードはどれも docs だけの
-PR にならず、全部のテストが動きます。
+PR になりません。`rust/`、`tests/test_task_rs.py`、docs だけを変えた PR では、task-rs と docs のテストだけが動きます
+(CONTRIBUTING.md の「rust だけの PR」。2026-12-29 から)。
 
 見た目は 2 つに分けます。Markdown の描き方は Issue の表示にも効くので、判断の画面より先に 1 枚にします。判断の画面の色や枠は、
 その画面を作るカードに入れます。画面を作ってから色を付け直すと、同じ描く関数を 2 回直すことになるためです。
