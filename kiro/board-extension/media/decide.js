@@ -1,11 +1,12 @@
 // The decision view's script, loaded by the page src/page.ts writes (the CSP lets in nothing else).
-// It tells the extension what the reader does: a tick, the comment box's text as it is typed, an action button,
+// It tells the extension what the reader does: a tick, the comment box's text as it is typed, an action button or its key,
 // a tool button, a link. The extension runs `task`; this page only shows what it posts back ({type: 'status'}, {type: 'left'}).
 // Plain browser JavaScript: the build does not touch media/.
 (() => {
   const vscode = acquireVsCodeApi()
   const box = document.getElementById('box')
   const result = document.getElementById('result')
+  const list = document.getElementById('keys') // the list of the keys; none on the page before the first read
   const acts = () => [...document.querySelectorAll('button[data-act]')]
   // Each message names this page's card: the tab may have gone on to another one by the time the extension reads it.
   const card = document.body.dataset.card
@@ -19,15 +20,24 @@
   let sent = box ? box.dataset.sent : ''
   let saving
   const folds = () => [...document.querySelectorAll('details[data-fold]')]
+  // The Please review item the keys are on: the first one until n, N or a click on another.
+  const items = () => [...document.querySelectorAll('input[data-item]')]
+  const reported = document.body.dataset.reported
+  let at = 0
+  const mark = i => {
+    at = i
+    items().forEach((el, n) => el.closest('li').classList.toggle('at', n === at))
+  }
   const save = () => {
     clearTimeout(saving)
     saving = undefined
     if (!box) return
     vscode.setState({ card, sent, y: window.scrollY, open: folds().filter(d => d.open).map(d => d.dataset.fold), text: box.value,
-      start: box.selectionStart, end: box.selectionEnd, typing: document.hasFocus() && document.activeElement === box })
+      at, reported, keys: list.open, start: box.selectionStart, end: box.selectionEnd, typing: document.hasFocus() && document.activeElement === box })
   }
   const saveSoon = () => { if (saving === undefined) saving = setTimeout(save, 100) } // these come many a second
   const was = vscode.getState()
+  mark(was && was.card === card && was.reported === reported ? was.at : 0) // a newer report has other items
   if (box && was && was.card === card) {
     for (const d of folds()) d.open = was.open.includes(d.dataset.fold)
     if (was.sent === sent) {
@@ -39,6 +49,7 @@
     }
     if (was.typing) box.focus({ preventScroll: true })
     window.scrollTo(0, was.y)
+    if (was.keys) list.showModal()
   } else if (was && was.card !== card) {
     // Another card was in the tab: this one from the top. Its text, which that page may not have told yet, is told for it.
     vscode.postMessage({ type: 'draft', card: was.card, text: was.text, sent: was.sent })
@@ -59,6 +70,8 @@
   document.addEventListener('change', e => {
     const el = e.target
     if (el instanceof HTMLInputElement && el.dataset.item !== undefined) {
+      mark(items().indexOf(el))
+      save()
       post({ type: 'tick', item: Number(el.dataset.item), on: el.checked })
     }
   })
@@ -79,6 +92,71 @@
     const cmd = el && el.closest('button[data-cmd]')
     if (cmd) post({ type: 'command', name: cmd.dataset.cmd })
   })
+
+  // The keys: the page's table says which key does what (KEYS in src/page.ts, only those that do something on this card);
+  // these are the things they can do. An action says that a key asked for it: the extension then always confirms.
+  const table = new Map((list ? JSON.parse(list.dataset.keys) : []).map(k => [k.key, k]))
+  const showList = on => {
+    if (on) list.showModal()
+    else list.close()
+    save()
+  }
+  const footer = document.querySelector('footer') // over the page's last lines
+  const screen = () => (window.innerHeight - (footer ? footer.offsetHeight : 0)) * 0.9
+  const DO = {
+    act: action => {
+      const b = acts().find(x => x.dataset.act === action)
+      if (b && !b.disabled) post({ type: 'act', action, text: box.value, ask: true })
+    },
+    command: name => post({ type: 'command', name }),
+    tick: () => {
+      const el = items()[at]
+      el.closest('li').scrollIntoView({ block: 'center' })
+      el.click() // told as a click on it is
+    },
+    item: way => {
+      const all = items()
+      mark(Math.max(0, Math.min(all.length - 1, at + (way === 'next' ? 1 : -1))))
+      all[at].closest('li').scrollIntoView({ block: 'center' })
+      save()
+    },
+    fold: name => {
+      const d = folds().find(x => x.dataset.fold === name)
+      d.open = !d.open
+      if (d.open) d.scrollIntoView({ block: 'start' }) // it may be far from what is on screen
+    },
+    box: () => box.focus(),
+    scroll: to => {
+      if (to === 'top') window.scrollTo(0, 0)
+      else if (to === 'end') window.scrollTo(0, document.documentElement.scrollHeight)
+      else window.scrollBy(0, { down: 40, up: -40, page: screen() }[to])
+    },
+    keys: () => showList(true),
+  }
+  const HELD = ['scroll', 'item'] // what a key held down goes on doing
+  document.addEventListener('keydown', e => {
+    if (!list || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return
+    const k = table.get(e.key)
+    if (list.open) { // nothing else until it is closed
+      if (e.key !== 'Escape' && !(k && k.do === 'keys' && !e.repeat)) return
+      e.preventDefault()
+      showList(false)
+      return
+    }
+    if (e.target === box) { // letters are text there
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      box.blur()
+      save() // so that the page drawn next does not put the focus back
+      return
+    }
+    if (!k || (e.repeat && !HELD.includes(k.do))) return
+    // Space presses the button the focus is on, and with Shift it is the browser's page up
+    if (e.key === ' ' && (e.shiftKey || (e.target instanceof Element && e.target.closest('button, input, summary')))) return
+    e.preventDefault()
+    DO[k.do](k.arg)
+  })
+  if (list) list.addEventListener('close', save) // however it was closed
 
   // The extension keeps the text too, for the page it draws next. At once: the tab may be closed right after.
   if (box) {

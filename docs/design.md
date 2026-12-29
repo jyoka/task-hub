@@ -556,7 +556,8 @@
     ([設計メモ](architecture/designs/board-extension-parity.md) の「決まったこと」)。操作は
     `task merge`、`task start`、`task send-back`、`task comment`、`task done` です。こうすると、列の決まり、キューの扱い、コメントの印は `bin/task` の
     1 か所にあり、拡張にも task-gpui にも写しません。拡張に `gh` を持たせないので、GitHub の認証と Issue の
-    リポジトリの決め方も `task` と同じです。文は標準入力で渡し、メモのほかは確かめてから動かします。
+    リポジトリの決め方も `task` と同じです。文は標準入力で渡し、メモのボタンのほかは確かめてから動かします
+    (キーは、押し間違えやすいのでメモも確かめます)。
     Please review のチェックは、そのマシンの Kiro だけに残します(最新のレポートの分だけ)。GitHub に書くと、
     メモと区別できないコメントが増えるからです([設計メモ](architecture/designs/kiro-review-loop.md))。
 43. **Kiro の拡張の VSIX は、リリースごとに GitHub Actions が作ってリリースに付け、`task update` が入れ直します。**
