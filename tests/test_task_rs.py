@@ -2408,11 +2408,73 @@ class FramesTest(DecisionViewCase):
         time.sleep(0.5)
         self.assertFalse(self.fake_ran())
 
+    # ---------- what the screen is of ----------
+
+    def answered(self, kind, timeout=10):
+        """The next line of this kind that comes after the question for it."""
+        count = len([line for line in self.lines() if line["type"] == kind])
+        self.tell({"type": kind})
+        end = time.time() + timeout
+        while True:
+            found = [line for line in self.lines() if line["type"] == kind]
+            if len(found) > count:
+                return found[-1]
+            self.assertLess(time.time(), end, f"no answer to {kind}")
+            time.sleep(0.02)
+
+    def test_it_says_which_card_it_shows_and_goes_to_another_one(self):
+        self.frames()
+        frame = self.wait_text("▶ #5 ")
+        self.assertEqual(frame["card"], "5")
+        self.assertFalse({"open", "busy", "running"} & set(frame))
+        cards = self.answered("cards")
+        self.assertEqual([(c["id"], c["title"], c["status"], c["repo"]) for c in cards["cards"]][:2],
+                         [("5", "Alpha", "In review", "someone/app"), ("6", "Beta", "Blocked", "someone/app")])
+        self.assertNotIn("error", cards)
+        self.assertEqual(self.answered("detail"), {"type": "detail"})  # no card is open
+        self.tell({"type": "select", "id": "8"})
+        self.assertEqual(self.wait_text("▶ #8 ")["card"], "8")
+        self.tell({"type": "open", "id": "5"})
+        frame = self.wait_text("3 files, +120 −40")
+        self.assertEqual((frame["card"], frame["open"]), ("5", True))
+        detail = self.answered("detail")
+        self.assertEqual((detail["id"], detail["loading"], detail["goal"]), ("5", False, "GOAL-LINE"))
+        self.assertIn("SUMMARY-TEXT", detail["report"])
+        self.tell({"type": "open", "id": "999"}, {"type": "select"}, {"type": "open", "id": "7"})
+        self.wait_text("READY-GOAL")  # a Ready card's Issue, as with Enter; the other two are nothing
+        self.tell({"type": "select", "id": "5"})
+        self.assertNotIn("open", self.wait_text("▶ #5 "))
+
+    def test_it_does_not_leave_a_person_who_writes_or_is_asked_and_says_what_runs(self):
+        self.decide()
+        self.keys("e", "途中")
+        self.assertEqual(self.wait_text("│ 途中")["busy"], "writing")
+        self.tell({"type": "select", "id": "8"}, {"type": "open", "id": "6"})
+        self.keys("の文")
+        self.wait_text("│ 途中の文")
+        self.tell(self.key("n", ctrl=True))
+        self.assertEqual(self.wait_text("y yes · n or Esc no")["busy"], "question")
+        time.sleep(0.5)
+        self.tell({"type": "open", "id": "6"})
+        self.assertEqual(len(self.answered("cards")["cards"]), 4)  # it goes on answering
+        (self.t / "wait").touch()
+        self.keys("y")
+        frame = self.wait_text("running: task comment 5")
+        self.assertEqual((frame["card"], frame["running"]), ("5", "task comment 5"))
+        self.assertNotIn("busy", frame)
+        (self.t / "wait").unlink()
+        self.assertNotIn("running", self.wait_text("task comment 5: done"))
+        self.assertEqual(self.ran(), ["comment 5 -"])
+
     # ---------- sizes, broken lines, the end ----------
 
     def test_nothing_is_drawn_before_a_size_and_only_what_changed_after_it(self):
         self.frames(size=None)
         self.keys("enter")
+        end = time.time() + 15
+        while not self.lines():
+            self.assertLess(time.time(), end, "no hello")
+            time.sleep(0.05)
         time.sleep(1)
         self.assertEqual([line["type"] for line in self.lines()], ["hello"])
         self.size(COLS, ROWS)

@@ -295,7 +295,8 @@ columns the details go under the board.
 
   It runs the `task-rs` on your login shell's `PATH` (`--env PATH=...` did not change which one). `q` quits it and
   closes the pane. An agent working in a Rex pane can run just `task-rs tui`: with no terminal of its own, it
-  [opens beside the agent](#the-tui) by itself. This is not the [Rex block](../rex/README.md), a separate plugin.
+  [opens beside the agent](#the-tui) by itself. The [Rex block](../rex/README.md), a separate plugin, shows this same
+  screen and can tell an agent which card you are on.
 - **iPad**: connect to the Mac that runs task-hub with SSH or mosh (Blink, for example) and type `task-rs tui`. The
   browser that `b` opens is the Mac's: tap the PR's URL instead, if your terminal opens links.
 
@@ -322,9 +323,9 @@ with a made-up board and a fake `task`. Typing, pasting and clicking in the Rex 
 
 ## The screen for another program (--frames)
 
-`task-rs tui --frames` is `task-rs tui` without a terminal: another program (a block of a Rex plugin, say) draws the
+`task-rs tui --frames` is `task-rs tui` without a terminal: another program (the [Rex block](../rex/README.md)) draws the
 screen and passes on the keys. The screen, the keys and the question before an action are the same code, so both look
-and act the same. It never opens a herdr pane or a Rex block.
+and act the same. It never opens a herdr pane or a Rex block. `task-rs-v0.4.2` does not have it, a newer release will.
 
 One JSON object per line, in UTF-8: what happened on its stdin, the screens on its stdout. Nothing else is on stdout.
 Columns and rows are counted from 0, at the top left. A wide character (Japanese) takes two columns.
@@ -340,6 +341,9 @@ Columns and rows are counted from 0, at the top left. A wide character (Japanese
 | `{"type":"paste","text":"two\nlines"}` | A paste, all of it in one line. Never send a paste as keys |
 | `{"type":"mouse","action":"press","x":4,"y":7}` | A press of the left button |
 | `{"type":"mouse","action":"wheel","x":4,"y":7,"dy":1}` | The wheel, in notches: `dy` above 0 is down, `dx` above 0 is right |
+| `{"type":"select","id":"5"}` | Go to the board, on this card. Nothing happens while the comment box has the keys or a question is on the screen, or when the card is not on the board |
+| `{"type":"open","id":"5"}` | The same, and into the card, as Enter does |
+| `{"type":"cards"}`, `{"type":"detail"}` | A question, answered on stdout with a line of the same type |
 | `{"type":"end"}` | The same as closing its stdin |
 
 A broken line, and one of a kind it does not know, is skipped.
@@ -349,7 +353,9 @@ A broken line, and one of a kind it does not know, is skipped.
 | Line | What it is |
 |---|---|
 | `{"type":"hello","version":1,"task_rs":"0.4.2"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
-| `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys |
+| `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys. What the screen is of comes along, only the fields that apply: `card` (the number of the card the keys act on), `open` (`true` when that card is open), `busy` (`"writing"` in the comment box, `"question"` before an action) and `running` (the action under way, `"task merge 5"`) |
+| `{"type":"cards","cards":[...]}` | The answer: the open cards in the board's order, each with `id`, `title`, `status`, `repo`, `agent`, `waits_for` and `review`. With `error` when the board could not be read |
+| `{"type":"detail","id":"5","goal":"...","report":"...","loading":false}` | The answer: the open card's Goal and its latest report as they were written (`null` without one). `loading` is `true` while GitHub is asked. With `error` when that failed, and without `id` when no card is open |
 | `{"type":"end"}` | The last line. With `error` and `help` when it could not start (exit code 1) |
 
 `lines` has one list per row, and a row is a list of spans: `{"text":"#5 Alpha","fg":"green","bold":true}`. A span has
