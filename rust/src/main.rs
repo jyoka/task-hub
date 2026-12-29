@@ -578,7 +578,7 @@ fn list_lines(board: &[Task], readiness: bool, review: bool) -> Vec<String> {
         lines.push("tasks: 0 open tasks".into());
     } else {
         lines.push(format!("tasks[{}]{{id,title,status,repo,agent,waits_for{}{}}}:", board.len(),
-            if readiness { ",readiness" } else { "" }, if review { ",review" } else { "" }));
+            if readiness { ",pre_start_check" } else { "" }, if review { ",review" } else { "" }));
         for t in board {
             let status = shown_status(t);
             let mut row = vec![&t.id, &t.title, &status, &t.repo, &t.agent, &t.waits_for];

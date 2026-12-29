@@ -186,7 +186,7 @@ elif cmd == ["project", "item-edit"] and opt("--project-id").removeprefix("PVT_"
     value = next(o["name"] for o in field["options"] if o["id"] == opt("--single-select-option-id"))
     db["team_items"][opt("--id")]["values"][field["name"]] = value
     out = {"id": opt("--id")}
-elif cmd == ["project", "field-create"]:  # a single-select field, as `task check` makes Readiness
+elif cmd == ["project", "field-create"]:  # a single-select field, as `task check` makes Pre-start check
     assert opt("--data-type") == "SINGLE_SELECT" and a[2] == "2" and opt("--owner") == "jyoka", a
     fid = "F_" + opt("--name").lower().replace(" ", "_")
     db["fields"].append({"id": fid, "name": opt("--name"), "type": "ProjectV2SingleSelectField", "dataType": "SINGLE_SELECT",
@@ -1770,8 +1770,8 @@ class TaskTest(unittest.TestCase):
 
     def write_config(self, extra="", reviewer=False, replanner="", pass_env="", parallel="", review_retries="",
                      readiness="off", review_mode="", re_review="", light_review="", review_stop_blocking="",
-                     fallback=""):
-        """readiness: off unless a test is about it (the default, warn, reads each Ready card's Issue once more);
+                     fallback="", pre_start_check=""):
+        """readiness (the earlier name of pre_start_check): off unless a test is about it (the default, warn, reads each Ready card's Issue once more);
         "" leaves it out, to the default."""
         cfg = self.root / ".config" / "task-hub" / "config.ini"
         cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -1788,7 +1788,8 @@ class TaskTest(unittest.TestCase):
                        + (f"review_mode = {review_mode}\n" if review_mode else "")
                        + (f"re_review = {re_review}\n" if re_review else "")
                        + (f"light_review = {light_review}\n" if light_review else "")
-                       + (f"readiness = {readiness}\n" if readiness else "") + "checker = goldfish\n\n"
+                       + (f"readiness = {readiness}\n" if readiness else "")
+                       + (f"pre_start_check = {pre_start_check}\n" if pre_start_check else "") + "checker = goldfish\n\n"
                        f"[agents]\nfake = {self.root}/agent {{prompt}}\ngoldfish = {self.root}/goldfish {{prompt}}\n"
                        f"other = {self.root}/agent --other {{prompt}}\nreviewer = {self.root}/reviewer {{prompt}}\n"
                        + extra)
@@ -12571,7 +12572,7 @@ sys.exit(code)
             self.env.pop("TASK_WATCH_ONCE")
         self.assertEqual(self.status(tid), "Backlog")
 
-    # --- `task check`: the Goldfish's GO / NO-GO on a Goal, and [runner] readiness ---
+    # --- `task check`: the pre-start check, the Goldfish's GO / NO-GO on a Goal, and [runner] pre_start_check ---
 
     def goldfish_calls(self):
         f = self.root / "goldfish-calls.txt"
@@ -12581,7 +12582,7 @@ sys.exit(code)
         return [c for c in self.comments(tid) if c.startswith("<!-- task-hub readiness -->")]
 
     def readiness_field(self, tid):
-        return self.gh()["items"][f"PVTI_{tid}"]["values"].get("readiness")
+        return self.gh()["items"][f"PVTI_{tid}"]["values"].get("pre-start check")
 
     def worktrees_left(self):
         d = self.root / ".local/share/task-hub/worktrees"
@@ -12789,10 +12790,10 @@ sys.exit(code)
         self.move(tid, "Ready")
         out = self.task()
         self.assertEqual(self.status(tid), "Ready")
-        self.assertIn(f"readiness: its Goal changed since its last check (`task check {tid}`)", out)
+        self.assertIn(f"pre-start check: its Goal changed since its last check (`task check {tid}`)", out)
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)
-        self.assertIn(",stale", listed)
+        self.assertIn("waits_for,pre_start_check}", listed)
+        self.assertIn(",goal changed", listed)
         self.task("check", tid)
         self.assertIn("started", self.task())
         self.assertEqual(self.wait(tid), "In review")
@@ -12816,8 +12817,8 @@ sys.exit(code)
         self.assertEqual(self.wait(research), "In review", "a research card is not gated")
         self.assertEqual([self.status(t) for t in (never, nogo, forged)], ["Ready"] * 3)
         self.assertIn("waiting[3]", out)
-        self.assertIn(f"readiness: its Goal was never checked (`task check {never}`)", out)
-        self.assertIn(f"readiness: its Goal got NO-GO (`task check {nogo}`)", out)
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {never}`)", out)
+        self.assertIn(f"pre-start check: its Goal got NO-GO (`task check {nogo}`)", out)
         calls = self.gh().get("issue_view_calls", 0)
         self.task()
         self.assertEqual(self.gh().get("issue_view_calls", 0), calls, "an unchanged card is not read again")
@@ -12842,13 +12843,13 @@ sys.exit(code)
         self.move(tid, "Ready")
         self.move(go, "Ready")
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)
+        self.assertIn("waits_for,pre_start_check}", listed)
         out = self.task()
         self.assertEqual(self.wait(tid), "In review")
         self.assertEqual(self.wait(go), "In review")
-        self.assertIn(f"readiness: task {tid} started without a GO for its current Goal: its Goal was never checked",
+        self.assertIn(f"pre-start check: task {tid} started without a GO for its current Goal: its Goal was never checked",
                       out)
-        self.assertNotIn(f"readiness: task {go} ", out)
+        self.assertNotIn(f"pre-start check: task {go} ", out)
         self.assertEqual([e.get("reason") for e in self.events_of(tid) if e["event"] == "readiness"],
                          ["started without a GO for its current Goal: its Goal was never checked"])
 
@@ -12860,20 +12861,20 @@ sys.exit(code)
         self.move(tid, "Ready")
         self.assertIn(f'second,"#{first} (Backlog)"', self.task())  # the gate read the GO and keeps it
         db = self.gh()
-        field = next(f for f in db["fields"] if f["name"] == "Readiness")
+        field = next(f for f in db["fields"] if f["name"] == "Pre-start check")
         field.update(type="ProjectV2Field", dataType="TEXT")  # the human made it a text field since
         del field["options"]
         self.save_db(db)
         (self.root / "goldfish-calls.txt.mode").write_text("nogo")  # the same Goal gets a NO-GO this time
         out = self.task("check", tid, code=1)
-        self.assertIn('"Readiness" field is TEXT', out + self.stderr[-1])
+        self.assertIn('"Pre-start check" field is TEXT', out + self.stderr[-1])
         # the whole comment when it fails, with a blocked check's why. Once in CI (#413), before GOLDFISH_WORKTREES:
         # the critics' `git worktree add` at once failed on each other's .git/worktrees/<id>-check-<role>/commondir
         self.assertEqual(self.readiness_comments(tid)[-1].split("\n")[1], "Verdict: NO-GO",
                          self.readiness_comments(tid)[-1])
         self.close(first)
         out = self.task()
-        self.assertIn(f"readiness: its Goal got NO-GO (`task check {tid}`)", out)
+        self.assertIn(f"pre-start check: its Goal got NO-GO (`task check {tid}`)", out)
         self.assertEqual(self.status(tid), "Ready", "the GO the comment replaced does not start it")
 
     def test_readiness_is_warn_when_the_config_leaves_it_out(self):
@@ -12882,10 +12883,10 @@ sys.exit(code)
         self.assertNotIn("readiness", (self.root / ".config/task-hub/config.ini").read_text())
         tid = self.new("ok")
         self.move(tid, "Ready")
-        self.assertIn("waits_for,readiness}", self.task("list"))
+        self.assertIn("waits_for,pre_start_check}", self.task("list"))
         out = self.task()
         self.assertEqual(self.wait(tid), "In review")
-        self.assertIn(f"readiness: task {tid} started without a GO for its current Goal", out)
+        self.assertIn(f"pre-start check: task {tid} started without a GO for its current Goal", out)
         self.assertEqual([e.get("reason") for e in self.events_of(tid) if e["event"] == "readiness"],
                          ["started without a GO for its current Goal: its Goal was never checked"])
 
@@ -12894,7 +12895,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.move(tid, "Ready")
         before = self.gh().get("issue_view_calls", 0)
-        self.assertNotIn("readiness", self.task("list"))
+        self.assertNotIn("pre_start_check", self.task("list"))
         self.task()
         self.assertEqual(self.wait(tid), "In review")
         self.assertFalse([e for e in self.events_of(tid) if e["event"] == "readiness"])
@@ -12912,9 +12913,9 @@ sys.exit(code)
         out = self.task()
         self.assertEqual(self.wait(plain), "In review")
         self.assertEqual(self.status(gated), "Ready")
-        self.assertIn(f"readiness: its Goal was never checked (`task check {gated}`)", out)
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {gated}`)", out)
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)  # the column, though [runner] readiness is off
+        self.assertIn("waits_for,pre_start_check}", listed)  # the column, though [runner] readiness is off
         self.task("check", gated)
         self.task()
         self.assertEqual(self.wait(gated), "In review")
@@ -12932,6 +12933,105 @@ sys.exit(code)
         self.task("check", held)
         self.task()
         self.assertEqual(self.wait(held), "In review")
+
+    def test_the_config_takes_pre_start_check_and_prefers_it_to_the_earlier_name(self):
+        """docs/task-format.md: `readiness` alone still works (the tests above); with both, pre_start_check counts."""
+        self.write_config(readiness="", pre_start_check="require")
+        tid = self.new("ok")
+        self.move(tid, "Ready")
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {tid}`)", self.task())
+        self.assertEqual(self.status(tid), "Ready")
+        listed = self.task("list")
+        self.assertIn("waits_for,pre_start_check}", listed)
+        self.assertIn(",not checked", listed)
+        self.write_config(readiness="off", pre_start_check="require")
+        self.task()
+        self.assertEqual(self.status(tid), "Ready")
+        self.write_config(readiness="nonsense", pre_start_check="maybe")
+        self.assertIn("[runner] pre_start_check must be off, warn or require; got 'maybe'", self.task(code=1))
+        self.write_config(readiness="require", pre_start_check="off")
+        self.assertNotIn("pre_start_check", self.task("list"))
+        self.task()
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_a_pre_start_check_line_in_the_goal_gates_that_card_and_the_stricter_of_both_names_counts(self):
+        self.write_config()
+        lines = {"new": "- **Pre-start check: require**", "wide": "Pre-start check：require",
+                 "both": "Pre-start check: warn\nReadiness: require", "other": "Readiness: off\nPre-start check: require"}
+        held = [self.new("ok", title) for title in lines]
+        fenced = self.new("ok", "fenced")
+        for tid, line in zip(held, lines.values()):
+            self.add_goal_line(tid, line)
+        self.add_goal_line(fenced, "```\nPre-start check: require\n```")
+        for tid in (*held, fenced):
+            self.move(tid, "Ready")
+        out = self.task()
+        self.assertEqual(self.wait(fenced), "In review")
+        for tid in held:
+            self.assertEqual(self.status(tid), "Ready")
+            self.assertIn(f"pre-start check: its Goal was never checked (`task check {tid}`)", out)
+
+    def test_a_pre_start_check_line_does_not_loosen_require(self):
+        self.write_config(readiness="", pre_start_check="require")
+        tid = self.new("ok")
+        self.add_goal_line(tid, "Pre-start check: off")
+        self.move(tid, "Ready")
+        self.task()
+        self.assertEqual(self.status(tid), "Ready")
+
+    def add_check_field(self, name):
+        """What a person, or another machine's task-hub, does on GitHub: a single-select field for the verdict."""
+        db = self.gh()
+        fid = "F_" + name.lower().replace(" ", "_")
+        db["fields"].append({"id": fid, "name": name, "type": "ProjectV2SingleSelectField", "dataType": "SINGLE_SELECT",
+                             "options": [{"id": f"{fid}_{n}", "name": n} for n in ("GO", "NO-GO")]})
+        self.save_db(db)
+
+    def check_fields(self):
+        return [f["name"] for f in self.gh()["fields"] if f["name"] in ("Readiness", "Pre-start check")]
+
+    def test_check_makes_one_pre_start_check_field_on_a_board_without_one(self):
+        first, second = self.new("ok READY=go", "first"), self.new("ok READY=nogo", "second")
+        self.assertEqual(self.check_fields(), [])
+        self.assertIn("written: comment on the Issue, Pre-start check field", self.task("check", first))
+        self.task("check", second)
+        self.assertEqual(self.check_fields(), ["Pre-start check"])
+        self.assertEqual((self.readiness_field(first), self.readiness_field(second)), ("GO", "NO-GO"))
+        self.assertIn("\n\n## Pre-start check\n\n", self.readiness_comments(first)[0])
+
+    def test_check_keeps_the_readiness_field_a_board_has_and_follows_its_new_name(self):
+        self.add_check_field("Readiness")
+        tid = self.new("ok READY=go")
+        self.assertIn("written: comment on the Issue, Readiness field", self.task("check", tid))
+        self.assertEqual(self.check_fields(), ["Readiness"])
+        values = self.gh()["items"][f"PVTI_{tid}"]["values"]
+        self.assertEqual((values.get("readiness"), values.get("pre-start check")), ("GO", None))
+        db = self.gh()  # the human renames it on GitHub: the same field, with the values it has
+        next(f for f in db["fields"] if f["name"] == "Readiness")["name"] = "Pre-start check"
+        values = db["items"][f"PVTI_{tid}"]["values"]
+        values["pre-start check"] = values.pop("readiness")
+        self.save_db(db)
+        (self.root / "goldfish-calls.txt.mode").write_text("nogo")
+        self.assertIn("written: comment on the Issue, Pre-start check field", self.task("check", tid))
+        self.assertEqual(self.check_fields(), ["Pre-start check"])
+        self.assertEqual(self.readiness_field(tid), "NO-GO")
+        self.assertNotIn("field-create", self.gh()["gh_calls"])
+
+    def test_check_makes_no_second_field_when_one_appears_while_it_runs(self):
+        """A check takes minutes: another machine's task-hub, an earlier version, may make Readiness meanwhile."""
+        tid = self.new("ok READY=go")
+        (self.root / "goldfish").rename(self.root / "goldfish-itself")
+        field = {"id": "F_readiness", "name": "Readiness", "type": "ProjectV2SingleSelectField",
+                 "dataType": "SINGLE_SELECT", "options": [{"id": f"F_readiness_{n}", "name": n} for n in ("GO", "NO-GO")]}
+        (self.root / "goldfish").write_text(
+            f"#!{sys.executable}\nimport json, os, sys\nif '# Implementation Readiness' in sys.argv[-1]:\n"
+            f"    db = json.load(open({str(self.db)!r}))\n    db['fields'].append({field!r})\n"
+            f"    json.dump(db, open({str(self.db)!r}, 'w'))\n"
+            f"os.execv({str(self.root / 'goldfish-itself')!r}, sys.argv)\n")
+        (self.root / "goldfish").chmod(0o755)
+        self.task("check", tid)
+        self.assertEqual(self.check_fields(), ["Readiness"])
+        self.assertEqual(self.gh()["items"][f"PVTI_{tid}"]["values"].get("readiness"), "GO")
 
     def test_settings_in_fenced_code_are_left_out_as_commonmark_reads_fences(self):
         import importlib.util

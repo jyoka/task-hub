@@ -98,10 +98,15 @@ SHARE_NOTICE = "> task-hub overwrites this body from a personal task board. Plea
 # the team's column for a personal Status, when [share] names none and the team has no column of the same name
 SHARE_STATUS = {BACKLOG: "Todo", READY: IN_PROGRESS, IN_PROGRESS: IN_PROGRESS, IN_REVIEW: IN_PROGRESS,
                 WAIT_FOR_MERGE: IN_PROGRESS, BLOCKED: IN_PROGRESS, DONE: DONE}
-READINESS_FIELD = "Readiness"  # the Project's single-select field `task check` fills (made when missing)
+# The people who use it know it as the pre-start check; "readiness" is its earlier name. The code, readiness.json, the
+# comment's mark and the `readiness` event keep that one, for what reads them (task-rs, past comments, `task events`)
+READINESS_FIELD = "Pre-start check"  # the Project's single-select field `task check` fills (made when missing)
+READINESS_FIELD_OLD = "Readiness"  # a Project that has this one keeps it: task-hub renames no field and makes no second
 READINESS_VERDICTS = ["GO", "NO-GO"]  # its options; a blocked check clears it
-READINESS_MODES = ("off", "warn", "require")  # [runner] readiness: what starting a Ready card asks of its Goal
-READINESS_DEFAULT = "warn"  # [runner] readiness left out (docs/task-format.md, the one place it is defined)
+READINESS_MODES = ("off", "warn", "require")  # [runner] pre_start_check: what starting a Ready card asks of its Goal
+READINESS_KEYS = ("pre_start_check", "readiness")  # its names in [runner]; the first one that is set counts
+READINESS_LINES = ("pre-start check", "readiness")  # its names on a line of the Goal; the stricter line counts
+READINESS_DEFAULT = "warn"  # [runner] pre_start_check left out (docs/task-format.md, the one place it is defined)
 REVIEW_FIELD = "Review"  # the Project's single-select field a run's last automated review fills (made when missing)
 REVIEW_VERDICTS = ["pass", "needs changes", "blocked"]  # its options; a run without a review clears it
 DEFAULT_REVIEWER = "agent"  # [runner] reviewer left out: the task's own agent, in a fresh context (off: none)
@@ -135,7 +140,7 @@ ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
 # and keep it: compiling them all at every start took about 10 ms on an efficiency core (docs/benchmark.md)
 AUTOPILOT_OFF = r"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_`]*autopilot[*_`]*:[*_`]*[ \t]*[*_`]*off[*_`]*\.?[*_`]*[ \t]*$"
 # a line of the Goal that sets one [runner] key for this one card, written as AUTOPILOT_OFF is: `Review: goldfish`,
-# `Readiness: require` (docs/task-format.md), with a full-width colon too. {key} and {values} are filled in by
+# `Pre-start check: require` (docs/task-format.md), with a full-width colon too. {key} and {values} are filled in by
 # goal_setting, which leaves out fenced code blocks (a pasted example is no setting)
 GOAL_SETTING = r"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_`]*{key}[*_`]*[:：][*_`]*[ \t\u3000]*[*_`]*({values})[*_`]*\.?[*_`]*[ \t]*$"
 # a live run is "slow" once it runs SLOW_TIMES the median of its agent's finished runs, at least SLOW_FLOOR;
@@ -994,7 +999,7 @@ def config():
     # no reviewer here: left out, it is DEFAULT_REVIEWER (helper_agent), and review_default_notice tells it apart
     c.read_dict({"runner": {"agent": "claude", "replanner": "", "pass_env": "",
                             "parallel": str(PARALLEL), "review_retries": str(REVIEW_RETRIES),
-                            "review_stop_blocking": str(REVIEW_STOP_BLOCKING), "readiness": READINESS_DEFAULT,
+                            "review_stop_blocking": str(REVIEW_STOP_BLOCKING), **dict.fromkeys(READINESS_KEYS, ""),
                             "checker": "", "review_mode": "agent", "re_review": "delta",
                             "light_review": "docs", "limit_resume": "on", "fallback": ""},
                  "agents": DEFAULT_AGENTS, "check": {}, "board": {}, "share": {},
@@ -1545,8 +1550,9 @@ def board(saved_ok=False):
     if missing:
         fail(f"the Project is missing: {', '.join(missing)}",
              f"add them in the Project's settings ({project.get('url', '')}); see docs/setup.md")
-    # optional: `task check` makes Readiness when it is missing, a run's review Review
-    selects = {key: by_name.get(name.lower()) for key, name in (("readiness", READINESS_FIELD), ("review", REVIEW_FIELD))}
+    # optional: `task check` makes Pre-start check when neither of its names is there, a run's review Review
+    selects = {"readiness": by_name.get(READINESS_FIELD_OLD.lower()) or by_name.get(READINESS_FIELD.lower()),
+               "review": by_name.get(REVIEW_FIELD.lower())}
     _board.update(owner=owner, number=number, issues=issues, id=project["id"], url=project.get("url", ""),
                   status_field=status["id"], status_options=options,
                   text_fields={n: by_name[n.lower()]["id"] for n in TEXT_FIELDS},
@@ -1692,7 +1698,7 @@ def tasks(include_done=False, max_age=0):
         t["mentioned"] = mentioned_blockers(content.get("body") or "")
         t["autopilot_off"] = bool(re.search(AUTOPILOT_OFF, content.get("body") or ""))
         t["review_mode"] = goal_setting(content.get("body"), "review", REVIEW_MODES)  # over [runner] review_mode
-        t["readiness_mode"] = goal_setting(content.get("body"), "readiness", READINESS_MODES)  # only stricter (card_readiness)
+        t["readiness_mode"] = goal_readiness(content.get("body"))  # only stricter (card_readiness)
         t["goal_hash"] = goal_hash(content.get("body") or "")  # a readiness verdict counts for this Goal only
         result.append({**load_run(t["id"]), **t})
     statuses = {t["id"]: t["status"] for t in result}
@@ -5221,7 +5227,7 @@ def run_replan(t, report, say, usage=None):
     return decision
 
 
-# ---------- readiness: `task check`, the Goldfish's GO / NO-GO on a Goal before it starts (docs/task-format.md) ----------
+# ---------- the pre-start check: `task check`, the Goldfish's GO / NO-GO on a Goal (docs/task-format.md) ----------
 
 def goal_hash(body):
     """The Goal a readiness verdict was given for: 16 hex characters of the SHA-256 of the Issue body, its line ends
@@ -5260,7 +5266,7 @@ class ReadinessResult:
         self.additions = none_text(section(self.markdown, "Goal additions"))
         self.why = blocked
         if not blocked and said not in READINESS_VERDICTS:
-            self.why = f"the readiness agent wrote no verdict GO or NO-GO (it wrote {said or 'none'})"
+            self.why = f"the last Goldfish wrote no verdict GO or NO-GO (it wrote {said or 'none'})"
         if self.why:
             self.verdict = "blocked"
         elif said == "NO-GO" and not self.blocking and self.minor:  # nothing blocking: what it lists can wait
@@ -5272,7 +5278,7 @@ class ReadinessResult:
 
     def comment(self, tid, hash_, about, comprehension=""):
         """The Issue comment: READINESS_MARK, then the two lines task-hub reads back (parse_readiness), then the rest."""
-        parts = [f"{READINESS_MARK}\nVerdict: {self.verdict}\nGoal: {hash_}", "## Readiness", about]
+        parts = [f"{READINESS_MARK}\nVerdict: {self.verdict}\nGoal: {hash_}", f"## {READINESS_FIELD}", about]
         if self.why:
             return "\n\n".join(parts + [f"Blocked: {self.why}.", f"Fix that, then run `task check {tid}` again."])
         parts += [self.summary] * bool(self.summary)
@@ -5321,12 +5327,21 @@ def latest_readiness_comment(comments):
 
 
 def readiness_mode():
-    """[runner] readiness: off, warn (READINESS_DEFAULT), or require."""
-    mode = config()["runner"].get("readiness", "").strip().lower() or READINESS_DEFAULT
+    """[runner] pre_start_check, or its earlier name readiness: off, warn (READINESS_DEFAULT), or require."""
+    set_ = {key: config()["runner"].get(key, "").strip().lower() for key in READINESS_KEYS}
+    key = next((k for k in READINESS_KEYS if set_[k]), READINESS_KEYS[0])
+    mode = set_[key] or READINESS_DEFAULT
     if mode not in READINESS_MODES:
-        fail(f"[runner] readiness must be off, warn or require; got {mode!r}",
+        fail(f"[runner] {key} must be off, warn or require; got {mode!r}",
              f"fix it in {home(CONFIG)} (see docs/task-format.md)")
     return mode
+
+
+def goal_readiness(body):
+    """The mode a Goal asks for itself: its `Pre-start check:` line or, under the earlier name, its `Readiness:` line,
+    the stricter of the two when it has both; "" with neither."""
+    return max(("", *(goal_setting(body, key, READINESS_MODES) for key in READINESS_LINES)),
+               key=("", *READINESS_MODES).index)
 
 
 def readiness_cards():
@@ -5345,7 +5360,8 @@ def note_readiness(tid, entry):
 
 READINESS_WHY = {"NO-GO": "its Goal got NO-GO", "blocked": "its last check was blocked",
                  "stale": "its Goal changed since its last check", "none": "its Goal was never checked",
-                 "unknown": "its readiness was not read on this machine yet"}
+                 "unknown": "its pre-start check was not read on this machine yet"}
+READINESS_SHOWN = {"none": "not checked", "stale": "goal changed"}  # `task list`'s words for readiness_of; others as is
 
 
 def readiness_of(t, entry):
@@ -5362,12 +5378,12 @@ def readiness_of(t, entry):
 
 
 def readiness_gate(board_, mode, repos=(), read=True, errors=None):
-    """[runner] readiness on the board just read. Each Ready card's readiness goes into t["readiness"], and that of
+    """[runner] pre_start_check on the board just read. Each Ready card's readiness goes into t["readiness"], and that of
     the Backlog cards of autopilot's repos: with require, a card without a GO for its current Goal then waits, the
     reason in its waits_for as a blocker's would be, so it is neither started nor moved to Ready.
     read: the Issue's comments and labels are read (one call) when the card's Goal or the card itself changed since
     the last read (`task`, `task watch`); False for the read-only `task list`, which shows what was last read.
-    A card's own `Readiness:` line (t["readiness_mode"]) can only make [runner] readiness stricter (card_readiness).
+    A card's own line (t["readiness_mode"]) can only make [runner] pre_start_check stricter (card_readiness).
     Off: nothing is read, and nothing changes. task-hub never moves a card for its readiness."""
     if all(card_readiness(t, mode) == "off" for t in board_):
         return
@@ -5384,25 +5400,27 @@ def readiness_gate(board_, mode, repos=(), read=True, errors=None):
                 i = issue(t)
             except RuntimeError as e:  # unknown until the next check reads it: never a GO meanwhile
                 if errors is not None:
-                    errors.append({"id": t["id"], "error": f"readiness: {e}"})
+                    errors.append({"id": t["id"], "error": f"pre-start check: {e}"})
             else:
                 entry = {"read": key, "research": i["research"], "verdict": i["readiness"].get("verdict", ""),
                          "hash": i["readiness"].get("hash", "")}
                 note_readiness(t["id"], entry)
         t["readiness"] = readiness_of(t, entry)
         if card_readiness(t, mode) == "require" and t["readiness"] not in ("GO", "research"):
-            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], f"readiness: {READINESS_WHY[t['readiness']]} "
-                                                                     f"(`task check {t['id']}`)"]))
+            why = f"pre-start check: {READINESS_WHY[t['readiness']]} (`task check {t['id']}`)"
+            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], why]))
 
 
 def card_readiness(t, mode):
-    """The card's readiness mode: the stricter of its Goal's `Readiness:` line and mode ([runner] readiness). A line
-    only tightens the gate: anyone who can edit the Issue could otherwise take a card past `require` (decision 44)."""
+    """The card's readiness mode: the stricter of its Goal's line (goal_readiness) and mode ([runner]
+    pre_start_check). A line only tightens the gate: anyone who can edit the Issue could otherwise take a card past
+    `require` (decision 44)."""
     return max(t.get("readiness_mode") or mode, mode, key=READINESS_MODES.index)
 
 
 def set_readiness(t, verdict):
-    """The card's Readiness field: GO or NO-GO, cleared for a blocked check."""
+    """The card's Pre-start check field (Readiness on a Project that has that one): GO or NO-GO, cleared for a
+    blocked check."""
     set_select(t, "readiness", READINESS_FIELD, READINESS_VERDICTS, verdict)
 
 
@@ -5418,12 +5436,16 @@ def set_select(t, key, name, options, value):
     made, with all options, when the Project has none; one of another type, or without the option, is the human's
     to fix."""
     b = board()
+    if not b.get(key):  # read again: `task check` read the Project minutes ago, and another machine may have made it
+        forget_board()
+        b = board()
     if not b.get(key):
         gh("project", "field-create", b["number"], "--owner", b["owner"], "--name", name,
            "--data-type", "SINGLE_SELECT", "--single-select-options", ",".join(options))
         forget_board()
         b = board()
     field = b.get(key) or {}
+    name = field.get("name") or name
     if field.get("type") != "SINGLE_SELECT":
         raise RuntimeError(f'the Project\'s "{name}" field is {field.get("type") or "missing"}, not a '
                            f"single select with the options {', '.join(options)}")
@@ -5564,8 +5586,8 @@ def readiness_check(t, goal, agent, repo_dir, ref, say, usage):
 
 def cmd_check(a):
     """`task check <id>`: Goldfish read only the card's Goal and its repository's base branch, and say GO or NO-GO.
-    The verdict goes on the Issue (READINESS_MARK) and in the Project's Readiness field; --no-write prints it and
-    writes nothing (any card: past cards for a trial, with --ref at the commit before their change)."""
+    The verdict goes on the Issue (READINESS_MARK) and in the Project's Pre-start check field; --no-write prints
+    it and writes nothing (any card: past cards for a trial, with --ref at the commit before their change)."""
     t = get(a["id"])
     write = not a["no_write"]
     if (a["goal_file"] or a["ref"]) and write:  # a verdict on the Issue is for its Goal at the base branch only
@@ -5638,7 +5660,8 @@ def cmd_check(a):
     out("check:", f"  id: {t['id']}", f"  verdict: {result.verdict}", f"  goal: {hash_}",
         f"  blocking: {len(result.blocking)}", f"  minor: {len(result.minor)}", f"  used: {q(spent)}",
         f"  log: {home(log)}", *([f"  why: {q(result.why)}"] if result.why else []),
-        f"  written: {'comment on the Issue, Readiness field' if write else 'nothing (--no-write)'}",
+        "  written: " + (f"comment on the Issue, {board()['readiness']['name']} field" if write else
+                         "nothing (--no-write)"),
         *(["comment:", body] if not write else []),
         "help[1]:", "  " + ("NO-GO: add what the blocking findings need to the Goal, then check again; moving the card "
                             "is yours to decide" if result.verdict == "NO-GO" else
@@ -7592,7 +7615,7 @@ def sync(started_here=False):
         if card_readiness(t, readiness) == "warn" and t.get("readiness") not in ("GO", "research"):  # only said
             why = f"started without a GO for its current Goal: {READINESS_WHY[t.get('readiness') or 'unknown']}"
             emit(t, "readiness", reason=why)
-            lines.append(f"readiness: task {t['id']} {why} (`task check {t['id']}`)")
+            lines.append(f"pre-start check: task {t['id']} {why} (`task check {t['id']}`)")
     if started:
         lines += table("started", started, ["id", "agent", "where"])
         lines += review_default_notice()
@@ -8532,8 +8555,8 @@ def cmd_list(a):
 
 
 def listed(board_):
-    """The board as `task list` shows it: with [runner] readiness on, each Ready card's readiness as this machine last
-    read it (never read here: `task` or `task watch` reads it), and with require why it waits; each card's last
+    """The board as `task list` shows it: with [runner] pre_start_check on, each Ready card's verdict as this machine
+    last read it (never read here: `task` or `task watch` reads it), and with require why it waits; each card's last
     review (review_findings)."""
     readiness_gate(board_, readiness_mode(), autopilot_repos(), read=False)
     review_findings(board_)
@@ -8634,15 +8657,17 @@ def decide_lines(board_):
 
 def list_lines(board_):
     """`task list`'s lines below decide_lines; the row of board_[i] is line i + 2 here (list_watch marks it before it
-    puts the others above). A readiness column only with readiness on, in [runner] or a card's Goal, a review column
-    only when the Project has the Review field (a run's review makes it)."""
+    puts the others above). A pre_start_check column only with it on, in [runner] or a card's Goal, a review
+    column only when the Project has the Review field (a run's review makes it)."""
     counts = {s: sum(t["status"] == s for t in board_) for s in STATUSES if s != DONE}
     mode = readiness_mode()
     cols = ["id", "title", "status", "repo", "agent", "waits_for",
-            *["readiness"] * any(card_readiness(t, mode) != "off" for t in board_),
+            *["pre_start_check"] * any(card_readiness(t, mode) != "off" for t in board_),
             *["review"] * bool(board(saved_ok=True).get("review"))]
     return ["counts: " + ", ".join(f"{s}={n}" for s, n in counts.items()),
-            *(table("tasks", [{**t, "status": shown_status(t)} for t in board_], cols)
+            *(table("tasks", [{**t, "status": shown_status(t),
+                                "pre_start_check": READINESS_SHOWN.get(t.get("readiness"), t.get("readiness", ""))}
+                               for t in board_], cols)
               if board_ else ["tasks: 0 open tasks"]),
             f"needs_you: {StatusLifecycle.needs_user_count(counts)} (Backlog to approve, In review, Blocked)",
             *limit_lines()]
@@ -10215,8 +10240,8 @@ COMMANDS = {
               "its PR then closes both"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
-              "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Readiness field "
-              "([runner] readiness gates starting on it); --no-write prints the verdict and writes nothing (any card), "
+              "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "
+              "([runner] pre_start_check gates starting on it); --no-write prints the verdict and writes nothing (any card), "
               "--ref checks against that commit of the repo, --goal-file checks that text as the Goal (a past card's "
               "Goal before it was edited)"),
     "review": (cmd_review, ["id"], {"no-write": False, "ref": True, "base": True, "mode": True, "goal-file": True,
