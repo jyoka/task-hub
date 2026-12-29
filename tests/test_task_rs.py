@@ -1580,7 +1580,7 @@ class ActionsTest(DecisionViewCase):
             self.click(label)
             self.settle(0.4)
             self.assertNotIn("y yes · n or Esc no", self.screen.text(), label)
-            self.assertNotIn("Esc leaves the box", self.status(), label)
+            self.assertNotIn("Esc, then", self.status(), label)
         # nor is a click the answer to the question
         self.ask("task merge 5")
         self.click("y yes")
@@ -1689,6 +1689,7 @@ class ActionsTest(DecisionViewCase):
         # the letters of the actions are text here, and so is a paste with a y in it
         self.press("挨拶を大文字に。\rasqy: 二行目")
         self.wait_screen("│ asqy: 二行目")
+        self.assertIn("Esc, then s sends the card back with the text, m leaves it as a note", self.status())
         at = self.screen.text().split("\n").index(next(r for r in self.screen.text().split("\n") if "asqy" in r))
         self.assertEqual((self.screen.row, self.screen.col), (at, 2 + 6 + 6))  # the terminal's cursor, for an IME
         self.assertTrue(self.out.rindex(SHOW_CURSOR) > self.out.rindex("\x1b[?25l"))
@@ -1755,6 +1756,7 @@ class ActionsTest(DecisionViewCase):
         self.wait_screen("Comment on #7")
         self.press("note")
         self.wait_screen("│ note")
+        self.assertIn("Esc, then m leaves the text as a note", self.status())
         self.press("\x1b")
         self.wait_screen("not sent yet", self.status)
         self.ask("task comment 7", key="m")
