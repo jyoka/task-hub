@@ -86,7 +86,7 @@ flowchart LR
 - **着手前チェック**: Goal を書いた人は背景を知っているので、書き漏れに気づきにくい。`task check <番号>` で、Goal とコードだけを渡されたエージェント([Goldfish](https://egm.dev/))が読み、このまま始めてよいか(GO)、何を書き足すか(NO-GO)を答えます([詳しく](docs/task-format.md#着手前チェックtask-check))
 - **止まっても続きから**: クラッシュや再起動で止まった実行は 1 回だけ再開し、利用の上限で止まった実行は上限が戻るのを待ちます([詳しく](docs/operations.md#利用の上限で止まった))
 - **通知**: 見張らなくても、In review、Blocked、予算超えを、LLM を使わずに OS かスマートフォンに知らせます([詳しく](docs/notifications.md))
-- **マージキュー**: `task merge` で承認した PR を、base に追いつかせ、チェックを待ってマージします。1 つのリポジトリで 1 度に 1 本です([詳しく](docs/operations.md#マージキュー))
+- **マージキュー**: `task merge` で承認した PR を、base に追いつかせ、チェックを待ってマージします。1 つのリポジトリで 1 度に 1 本です([詳しく](docs/operations.md#マージキュー))。GitHub の runner が付かないときだけ、このマシンのテストで代わりにもできます(既定はオフ)
 - **前後関係**: GitHub の「Blocked by」の待ち先が終わるまで、カードは始まりません
 - **コードが残す記録**: git、PR、Issue へのコメントは、エージェントではなく task-hub のコードが行うので、どのエージェント CLI でも同じ形で残ります。`task stats` がトークンと費用を集計します([詳しく](docs/task-format.md#task-hub-のレポートコメント))
 - **軽い**: Python 標準ライブラリだけ。インストールするのは clone 1 つです

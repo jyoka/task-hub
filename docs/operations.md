@@ -189,7 +189,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 `replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
 止まった実行を続けたときの `resumed`、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
-`ci-rerun-result`、`no-runner`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))です。`reason`(Blocked の 1 行、`slow` では
+`ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))です。`reason`(Blocked の 1 行、`slow` では
 `running 40 min, usually 8 min for kiro` のような経過時間といつもの時間)、`pr`、`decision`、`digest` は、あるときだけ
 入ります。マシンごとのファイルで、そのマシンの task-hub が動かしたものだけが書かれます。
 GitHub が Done にしたカード(PR のマージで Issue が閉じたときの「Item closed」や、GitHub 上で手で閉じたとき)も、
@@ -487,6 +487,8 @@ revert = on         ; 既定は on。キューがマージしたあとの base �
 resume = green      ; green(既定): 止めたキューは base が緑に戻るか task merge --resume で再開。ack: task merge --resume だけ
 ```
 
+GitHub の Mac が付かないときだけ、このマシンでテストして進める設定もあります([手元のマシンで代わりにテストする](#手元のマシンで代わりにテストする))。
+
 ### キューに入れる
 
 キューに入るのは、あなたが承認した PR だけです。入れ方は 2 つです。
@@ -583,6 +585,61 @@ task-hub は失敗に数えず、もう一度動かします。PR のチェッ�
 GitHub に聞くのは、結果ごとに 1 回だけです。新しい push の run が止めた `cancelled`(`concurrency`)の扱いは変わりません。
 base が先に進んでいたら動かし直しません。新しいコミットの CI がこのマージも確かめるうえ、`concurrency` があると新しい方を止めてしまうからです。
 
+### 手元のマシンで代わりにテストする
+
+GitHub の Mac が足りないと、テストが始まらないまま、1 枚のマージが 1 時間以上止まることがあります。
+リポジトリごとにコマンドを書いておくと、そのときだけ task-hub を動かしているマシンでテストし、通ればキューを進めます。
+既定はオフです。macOS と Linux で、`[sandbox] mode = off` のときだけ使えます。
+
+```ini
+[merge]
+queue = on
+jyoka/task-hub.local_ci = python3 tests/ci/local.py   ; 動かすコマンド。リポジトリの一番上で動く
+jyoka/task-hub.local_ci_check = macos/test            ; 代わりになるチェック(ワークフロー名/チェック名)
+local_ci_minutes = 60                                 ; 時間の上限(分)。既定は 60
+```
+
+値の中の空白のあとの `;` と `#` は、設定ファイルのコメントになります。コマンドをつなぐときは `&&` を使います。
+
+使う前に確かめること:
+
+- コマンドが使う道具(task-hub なら `cargo`、`node`、`npm`、`ruff`)が、`task watch` の `PATH` にある。
+  足りないと、手元のテストは失敗になります
+- PR のコードを、あなたのマシンであなたの権限で動かしてよい。`gh` のログインなど、ホームのファイルはテストからも読めます
+
+進み方:
+
+1. キューの先頭の PR で、`local_ci_check` のチェックに runner が付かなかったら、手元のテストを始めます(`local-ci-start`)。
+   GitHub の動かし直しは今までどおり同時に行い、先に緑が出たほうで進みます
+2. 手元で通ったら、そのチェックだけを済んだものとします。ほかのチェック(`windows` など)は GitHub の緑を待ちます
+3. 手元で落ちても Blocked にはしません。GitHub の結果を待ち、GitHub も 3 回で終わったら Blocked にして、
+   手元で落ちたテストの名前を理由に足します
+4. どちらの結果も、コミット、コマンド、件数、時間を PR に 1 回コメントします
+
+次のときは、手元の結果を使いません。
+
+- PR に新しいコミットが入った、または base が進んだ。GitHub の動かし直しにも runner が付かなければ、base を取り込んでやり直します
+- そのチェックが、同じコミットで GitHub で動いて落ちた
+- GitHub がマージを断った(ブランチの保護など)。GitHub の CI を待ちます
+
+次の PR では始めません。理由は `task merge` の `local_ci` の表に出ます。
+
+- fork からの PR、`task/<番号>` でないブランチの PR、`gh` にログインしている人のほかが作った PR
+- `.github/` か `tests/ci/` を変えた PR。テストの決まりが変わるため
+- worktree のパスに空白がある(ホームのパスに空白がある)とき
+
+テストの動き方:
+
+- `~/.local/share/task-hub/worktrees/local-ci-*` の専用の worktree で、低い優先度(`nice`)で動きます。1 台で同時に 1 つだけで、終わったら消します
+- 環境変数は `PATH`、`HOME`、`LANG` など決めた名前だけを渡します。ほかに要るものはコマンドの中に書きます
+  (`NAME=value command`。コメントでは値を `***` にします)。`TASK_LOCAL_CI_BASE` に base のコミットが入ります
+- `task watch` を止めても続き、次の `task watch` が結果を使います。マシンの再起動などで消えたら、1 回だけやり直します
+- 時間の上限を過ぎたとき、`task merge <番号> --cancel` のとき、GitHub が先に終わったときは、始めたプロセスを子も含めて止めます
+- 出力は `~/.local/state/task-hub/logs/local-ci-<番号>.log` に残ります(カードごとに最後の 1 回)
+- 件数は、出力の `4 passed, 0 failed, 2 skipped` の形の最後の行から読みます(pytest も同じ形)。通ったかは終了コードで決めます
+
+マージのあとの base の CI の見方と revert は変わりません。手元の結果で base を緑とは数えません。
+
 ### 承認していない PR の競合
 
 キューに入れていない In review の PR が base と競合したら、`conflict` の出来事を 1 回書いて通知します(PR のコミットごとに
@@ -599,7 +656,9 @@ base が先に進んでいたら動かし直しません。新しいコミット
 | `ci-wait` | チェックを待ち始めた(コミットごとに 1 回) | 待っているチェック(GitHub がまだ `UNSTABLE` のときは `waiting for GitHub to count its finished checks`) |
 | `ci-rerun` | 落ちたチェックを走らせ直した(コミットごとに 1 回。`sha` にそのコミット) | 落ちたチェックとコミット |
 | `no-runner` | GitHub の runner が付かなかった CI を、もう一度動かした(`sha` にそのコミット) | チェックかワークフローの名前、何回目か |
-| `merged` | マージした(すぐあとに `Done` も出る) | マージ先 |
+| `local-ci-start` | GitHub の runner が付かず、手元のマシンでテストを始めた(`sha` にそのコミット) | チェックの名前とコミット |
+| `local-ci-passed`、`local-ci-failed` | 手元のテストが通った、落ちた(時間切れも。`tests` に落ちたテスト) | 件数、時間、落ちたわけ |
+| `merged` | マージした(すぐあとに `Done` も出る) | マージ先。手元のテストで進めたときは、そのチェック |
 | `Blocked` | 止めた(いつもの Status の出来事) | `merge queue: ...` |
 | `conflict` | キューにない In review の PR が競合した | 競合した base |
 | `reverted` | キューのマージで base の CI が赤くなり、revert の PR を作った(`pr` がその PR) | 落ちた base、元の PR、落ちた実行のリンク |
@@ -607,7 +666,7 @@ base が先に進んでいたら動かし直しません。新しいコミット
 | `branch` | マージした PR の `task/<番号>` を GitHub から消した、または残した(`action` が `deleted`、`kept`、`failed`) | 何をしたか、残したわけ |
 
 どれも `task events`、`/chief`(`--only` に足したもの)、ntfy(`[notify] events` に足したもの)から見えます。通知の既定には
-`conflict` と(いつもの)`Blocked`、`Done` が入っています(`ci-rerun` と `no-runner` は入っていません)。`reverted` と `base-unchecked` は `[notify] events` に関係なくいつも通知します。
+`conflict` と(いつもの)`Blocked`、`Done` が入っています(`ci-rerun`、`no-runner`、`local-ci-*` は入っていません)。`reverted` と `base-unchecked` は `[notify] events` に関係なくいつも通知します。
 
 ### 止まったとき
 
@@ -618,6 +677,7 @@ base が先に進んでいたら動かし直しません。新しいコミット
 | `check <名前> failed: <リンク>` | リンクのチェックを直します。PR に push すれば、`task merge` でまた入れられます |
 | `check <名前> failed twice: <リンク> (ran again once on the same commit)` | 走らせ直しても落ちました。揺れるだけのテストでないか、リンクの 2 回目の結果を読んで直します。直して push してから `task merge` |
 | `GitHub had no runner for <名前>, 3 reruns included; it never ran: ...` | GitHub の runner が足りず、チェックが一度も動いていません。[GitHub の状態](https://www.githubstatus.com/)を見て、時間をおいてから `task merge` |
+| `...; tested on this machine meanwhile, it failed: ...` | 手元のテストも落ちました。`~/.local/state/task-hub/logs/local-ci-<番号>.log` を読み、環境の違いか、変更のせいかを確かめます |
 | `...; rerun failed: ...` | 落ちたチェックを走らせ直せませんでした(権限、古すぎる run など)。手で `gh run rerun <run id> --failed` をするか、直して push してから `task merge` |
 | `its checks did not finish in N min: ...` | チェックが止まっていないか確かめます。長いなら `[merge] ci_minutes` を延ばします |
 | `GitHub does not allow the merge (BLOCKED: ...)` | 必須のレビューやブランチのルールが足りません。満たしてから `task merge` |
@@ -811,6 +871,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | 実行中の情報 | `~/.local/state/task-hub/runs/<番号>.json`(このマシンだけ) |
 | エージェントの利用の上限が戻る時刻([利用の上限で止まった](#利用の上限で止まった)) | `~/.local/state/task-hub/limits/<エージェント>.json` |
 | マージキュー(キュー、CI を見ているマージ、止めたリポジトリ) | `~/.local/state/task-hub/merge-queue.json`(このマシンだけ) |
+| 手元のマシンでのテスト([手元のマシンで代わりにテストする](#手元のマシンで代わりにテストする)) | `~/.local/state/task-hub/local-ci/`(動いている間と結果を読むまで)、`logs/local-ci-<番号>.log` |
 | 作業先のリポジトリの「マージしたらブランチを消す」設定(1 日 1 回読む) | `~/.local/state/task-hub/repo-settings.json` |
 | ログ | `~/.local/state/task-hub/logs/<番号>.log` |
 | 実行ごとの記録(`task stats` が集計) | `~/.local/state/task-hub/metrics.jsonl` |

@@ -359,7 +359,10 @@
     落ちた CI のままマージしてしまうからです。キューに入れていない In review の PR が競合したことは、毎分すでに読んでいる
     マージの確認(REST)の `mergeable_state` から分かるので、呼び出しを増やさずに `conflict` で 1 回知らせます(PR の
     コミットごとに 1 回)。`[merge] prefix = on` なら承認の前に解いておきますが、マージはしません
-    ([operations.md](operations.md#マージキュー))。
+    ([operations.md](operations.md#マージキュー))。GitHub の runner が付かずにチェックが動かなかったときだけは、
+    `[merge] <repo>.local_ci` を書いたリポジトリで、同じテストをこのマシンで動かして代わりにします。ふだんの CI は
+    GitHub のままです。手元で落ちても Blocked にしないのは、環境の違いかもしれないからです
+    ([local-ci.md](architecture/designs/local-ci.md))。
 27. **スマートフォンからの承認は、In review の通知のボタンで、PR とコミットごとの使い捨てのトークンで受け付けます。**
     マシンが 1 日中開発を続けても、マージを決めるのは人のままにしたいからです。それまでは /chief の会話か GitHub の画面が
     要りました。ntfy の通知に Merge(マージキューに入れる)、Reject、View PR のボタンを付け、Merge と Reject は
