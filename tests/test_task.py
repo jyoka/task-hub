@@ -1616,6 +1616,12 @@ finish("All done.\nAdded hello.txt and wrote the report.\n\nThe last line of the
 STATUS_OPTIONS = ["Backlog", "Ready", "In progress", "In review", "Blocked", "Done"]  # GitHub's spelling
 
 
+def heed_ctrl_c():
+    """preexec_fn of a program a test sends SIGINT to: Ctrl-C ends it, as in a terminal. A shell without job control
+    starts `python3 tests/run.py &` with SIGINT ignored, and what the tests start inherits that."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def process_gone(pid):
     """No such process, or only its exit status left for its parent to collect (a zombie)."""
     r = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
@@ -1867,7 +1873,8 @@ class TaskTest(unittest.TestCase):
         """Wait for the run's process to end: wait returns once the card moved, and the run still writes its record,
         its stage and METRICS after that, runs the replanner of a Blocked card, and moves the team's card. Before a
         check reads them, before a check that nothing more came, or before the next step needs the run gone (`task
-        done`, a start, a Done card's cleanup). Never a sleep: on a busy machine (CI) the run takes longer."""
+        done`, `task merge`, a start, a Done card's cleanup). Never a sleep: on a busy machine (CI) the run takes
+        longer."""
         self.wait_for(lambda: (pid := self.run_state(tid).get("pid")) and process_gone(int(pid)),
                       what=lambda: f"the run of task {tid} to end; run record: {self.run_state(tid)}")
 
@@ -2173,7 +2180,7 @@ class TaskTest(unittest.TestCase):
         for sig, left in ((signal.SIGINT, False), (signal.SIGTERM, True)):
             (self.root / ".local/state/task-hub/watch.json").unlink(missing_ok=True)
             p = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, preexec_fn=heed_ctrl_c)
             try:
                 self.wait_for(lambda: self.watch_json().get("checked_at"))
                 p.send_signal(sig)
@@ -2239,7 +2246,7 @@ os.execv(real, [real, *sys.argv[1:]])
         self.hanging_gh("items(first: 100", skip=1)  # the cards query of the check
         del self.env["TASK_NET_SECONDS"]  # so the time limit is far off: only Ctrl-C can stop it
         p = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, stdin=subprocess.DEVNULL)
+                             text=True, stdin=subprocess.DEVNULL, preexec_fn=heed_ctrl_c)
         try:
             self.wait_for(self.hung_pids)
             p.send_signal(signal.SIGINT)
@@ -5758,6 +5765,7 @@ wait
         for tid in (first, second):
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)  # the Merge button refuses a run still finishing
         self.wait_for(lambda: len(self.ntfy_posts) == 2)
         review = {p["json"]["title"].split(" ")[0]: p["json"] for p in self.ntfy_posts}
         buttons = {b["label"]: b for b in review[f"#{first}"]["actions"]}
@@ -5814,6 +5822,7 @@ wait
         tid = self.new("ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # the Reject button refuses a run still finishing
         self.wait_for(lambda: len(self.ntfy_posts) == 1)
         buttons = {b["label"]: b for b in self.ntfy_posts[0]["json"]["actions"]}
         self.assertEqual(list(buttons), ["Reject", "View PR"])  # the merge queue is off: no Merge button
@@ -8219,7 +8228,8 @@ wait
         tid = self.new("ok NOTES=ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
-        self.wait_for(lambda: not self.notes_file(tid).exists())
+        self.wait_ended(tid)  # a run still finishing is not started again: the card would stay Ready
+        self.assertFalse(self.notes_file(tid).exists())
         self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "hello.txt"])
         self.move(tid, "Ready")
         self.task()
@@ -9006,6 +9016,7 @@ wait
         tid = self.new("ok", "Add hello", "jyoka/app", "--base", "feat/x")
         self.task("start", tid)
         self.wait(tid)
+        self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         self.move(tid, "wait for merge")
         db = self.gh()
         db["prs"][f"jyoka/app task/{tid}"].update(state="MERGED", merged=True)
@@ -9086,6 +9097,7 @@ wait
         for t in (tid, other):
             self.task("start", t)
             self.wait(t)
+            self.wait_ended(t)  # the cleanup of a Done card refuses a run still finishing
         db = self.gh()
         db["broken_repos"] = ["jyoka/app"]  # its PR check fails
         db["prs"][f"jyoka/other task/{other}"].update(state="MERGED", merged=True)
@@ -9934,11 +9946,13 @@ sys.exit(code)
         self.write_config("[merge]\nqueue = on\n" + extra)
 
     def in_review(self, *modes):
-        """One card per mode, each run to In review: every one writes hello.txt, so any two PRs conflict."""
+        """One card per mode, each run to In review and ended (`task merge` refuses a run still finishing): every one
+        writes hello.txt, so any two PRs conflict."""
         ids = [self.new(mode, f"Task {mode.split()[0]}") for mode in modes]
         for tid in ids:
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
         return ids
 
     def push_to_main(self, filename, text):
@@ -11155,6 +11169,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         self.task()
         self.assertEqual(self.status(tid), "In review")  # its PR is open: the branch is its work
         self.assertNotEqual(self.branch_on_origin(tid), "")
@@ -11169,6 +11184,7 @@ sys.exit(code)
         for tid in (moved, base):
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         merged_head = self.branch_on_origin(moved)
         self.merge_on_github(moved, head_sha=merged_head)
         seed = self.root / "seed-moved"  # someone pushed to the branch after the merge
@@ -12387,6 +12403,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task()
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # autopilot does not merge the PR of a run still finishing
         out = self.task()  # queued, then the queue merges it: no checks on this PR, so the review is the only gate
         self.assertIn("merged", out)
         self.assertEqual(self.status(tid), "Done")
@@ -12402,6 +12419,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task()
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # autopilot does not merge the PR of a run still finishing
         self.assertIn("reviewed by the agent itself", self.comments(tid)[-1])
         self.task()
         self.assertEqual(self.status(tid), "Done")
