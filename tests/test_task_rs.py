@@ -1427,6 +1427,7 @@ echo "$*" >> "$T/ended"
 if [ -f "$T/code" ]; then exit "$(cat "$T/code")"; fi
 """
 PASTE = "\x1b[200~{}\x1b[201~"  # a bracketed paste, as a terminal sends it
+CTRL_N, CTRL_S = "\x0e", "\x13"  # the bytes a terminal sends for them
 
 
 class ActionsTest(DecisionViewCase):
@@ -1580,7 +1581,7 @@ class ActionsTest(DecisionViewCase):
             self.click(label)
             self.settle(0.4)
             self.assertNotIn("y yes · n or Esc no", self.screen.text(), label)
-            self.assertNotIn("Esc leaves the box", self.status(), label)
+            self.assertNotIn("Esc, then", self.status(), label)
         # nor is a click the answer to the question
         self.ask("task merge 5")
         self.click("y yes")
@@ -1689,6 +1690,7 @@ class ActionsTest(DecisionViewCase):
         # the letters of the actions are text here, and so is a paste with a y in it
         self.press("挨拶を大文字に。\rasqy: 二行目")
         self.wait_screen("│ asqy: 二行目")
+        self.assertIn("Ctrl-S sends the card back, Ctrl-N leaves a note (or Esc, then s or m)", self.status())
         at = self.screen.text().split("\n").index(next(r for r in self.screen.text().split("\n") if "asqy" in r))
         self.assertEqual((self.screen.row, self.screen.col), (at, 2 + 6 + 6))  # the terminal's cursor, for an IME
         self.assertTrue(self.out.rindex(SHOW_CURSOR) > self.out.rindex("\x1b[?25l"))
@@ -1755,6 +1757,7 @@ class ActionsTest(DecisionViewCase):
         self.wait_screen("Comment on #7")
         self.press("note")
         self.wait_screen("│ note")
+        self.assertIn("Ctrl-N leaves the text as a note (or Esc, then m)", self.status())
         self.press("\x1b")
         self.wait_screen("not sent yet", self.status)
         self.ask("task comment 7", key="m")
@@ -1765,6 +1768,128 @@ class ActionsTest(DecisionViewCase):
         self.assertNotIn("Comment on #7", self.screen.text())
         self.assertEqual(self.ran(), ["comment 5 -", "comment 7 -"])
         self.assertEqual(self.quit(), 0)
+
+    def test_ctrl_s_and_ctrl_n_in_the_box_send_its_text_once_after_y(self):
+        self.open_first()
+        self.press("e")
+        self.wait_screen("write here")
+        # the terminal's flow control would keep Ctrl-S for itself: it is off, as in every raw mode
+        self.assertFalse(termios.tcgetattr(self.fd)[0] & termios.IXON)
+        self.press("挨拶を大文字に。\r二行目です")
+        self.wait_screen("│ 二行目です")
+        self.press("\x1b[D" * 2)  # ← twice: before the last two characters
+        self.settle(0.3)
+        # n and Esc leave it: nothing ran, and the next character goes where the cursor was
+        for key, no, command, typed in ((CTRL_S, "n", "task send-back 5", "A"), (CTRL_S, "\x1b", "task send-back 5", "B"),
+                                        (CTRL_N, "n", "task comment 5", "C"), (CTRL_N, "\x1b", "task comment 5", "D")):
+            self.ask(command, key=key)
+            self.assertIn("#5 Alpha", self.body())
+            self.assertIn("▎ 挨拶を大文字に。", self.body())
+            self.press(no)
+            self.wait_screen(f"not done: {command}", self.status)
+            self.assertNotIn("y yes", self.screen.text())
+            self.press(typed)
+            self.wait_screen(f"{typed}です")
+        self.assertIn("│ 二行目ABCDです", self.body())
+        self.assertEqual(self.ran(), [])
+
+        text = "挨拶を大文字に。\n二行目ABCDです"
+        self.ask("task comment 5", key=CTRL_N)
+        self.press("y")
+        self.wait_screen("task comment 5: done")
+        self.assertIn("#5 Alpha", self.header())
+        self.assertEqual((self.ran(), (self.t / "stdin").read_text(encoding="utf-8")), (["comment 5 -"], text))
+        self.assertIn("e to write", self.body())  # it was sent: the box is empty, and the keys are out of it
+
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("挨拶を大文字に。\r二行目です")
+        self.wait_screen("│ 二行目です")
+        self.assertIn("Ctrl-S sends the card back, Ctrl-N leaves a note", self.status())
+        self.press(CTRL_S + "y")  # a y that comes with it is no answer
+        self.wait_screen("y yes · n or Esc no")
+        self.settle(1)
+        self.assertEqual(self.ran(), ["comment 5 -"])
+        self.press("y")
+        self.wait_screen("#6 Beta", self.header)
+        self.wait_screen("task send-back 5: done")
+        self.settle(1)
+        self.assertEqual(self.ran(), ["comment 5 -", "send-back 5 -"])
+        self.assertEqual((self.t / "stdin").read_text(encoding="utf-8"), "挨拶を大文字に。\n二行目です")
+        self.assertNotIn("mutation", "\n".join(self.calls()))
+        self.assertEqual(self.quit(), 0)
+
+    def test_ctrl_s_that_cannot_send_says_why_and_the_text_stays_in_the_box(self):
+        (self.t / "wait").write_text("")
+        self.open_first()
+        # nothing written yet
+        self.press("e")
+        self.wait_screen("write here")
+        self.press(CTRL_S)
+        self.wait_screen("a send-back needs a text: write what to change", self.status)
+        self.press(CTRL_N)
+        self.wait_screen("write the note, then Esc and m", self.status)
+        self.press("\x1b")
+        self.wait_screen("nothing written", self.status)
+        # another action runs
+        self.ask("task merge 5")
+        self.press("y")
+        self.wait_ran(1)
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("直して")
+        self.wait_screen("│ 直して")
+        for key in (CTRL_S, CTRL_N):
+            self.press(key)
+            self.wait_screen("wait: task merge 5 is still running", self.status)
+            self.assertNotIn("y yes", self.screen.text())
+            self.press("。")  # still in the box
+        self.wait_screen("│ 直して。。")
+        (self.t / "wait").unlink()
+        self.wait_screen("task merge 5: done")
+        self.assertIn("│ 直して。。", self.body())
+        self.wait_screen("fetch failed", self.status)  # the fake gh has no board; its line would replace the next one
+        # a Backlog card cannot be sent back
+        self.press("\x1b")
+        self.wait_screen("not sent yet", self.status)
+        self.press("\x1b")
+        self.wait_screen(" Board ")
+        self.press("jjj\r")
+        self.wait_screen("BACKLOG-GOAL")
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("後で")
+        self.wait_screen("│ 後で")
+        self.assertIn("Ctrl-N leaves the text as a note", self.status())
+        self.assertNotIn("Ctrl-S", self.status())
+        self.press(CTRL_S)
+        self.wait_screen("#8 is Backlog: nothing to send back", self.status)
+        self.press("。")
+        self.wait_screen("│ 後で。")
+        self.assertEqual(self.ran(), ["merge 5"])
+
+    def test_ctrl_s_and_ctrl_n_do_nothing_outside_the_box(self):
+        self.start()
+        for where in ("the board", "the decision view", "the decision view with a text", "the question"):
+            before = self.screen.text()
+            for key in (CTRL_S, CTRL_N):
+                self.press(key)
+                self.settle(0.5)
+                self.assertEqual(self.screen.text(), before, where)
+            if where == "the board":
+                self.press("\r")
+                self.wait_screen("3 files, +120 −40")
+                self.wait_screen("a runs task merge 5")
+            elif where == "the decision view":
+                self.press("e")
+                self.wait_screen("write here")
+                self.press("text")
+                self.wait_screen("│ text")
+                self.press("\x1b")
+                self.wait_screen("not sent yet", self.status)
+            elif where == "the decision view with a text":
+                self.ask("task merge 5")
+        self.assertEqual(self.ran(), [])
 
     def test_a_failed_send_back_keeps_the_text_and_q_asks_before_it_is_lost(self):
         (self.t / "out").write_text("error: task 5 is still running (agent)\nhelp: send it back once it has finished\n")
