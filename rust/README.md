@@ -68,20 +68,21 @@ what it waits for and its last event.
 | Line | What it says | Examples |
 |---|---|---|
 | `autopilot` | `on` when the card's Target repo is in `[autopilot] repos` of config.ini (in any case) and its Goal has no `Autopilot: off` line, read as `bin/task` reads it ([docs/autopilot.md](../docs/autopilot.md)). Else `off`, and why | `on（[autopilot] repos にある）`, `off（Goal に Autopilot: off）`, `off（repo が [autopilot] repos に無い）` |
-| `readiness` | The gate's mode: the stricter of the Goal's `Readiness:` line and `[runner] readiness` (a line only tightens the gate, as in `bin/task`), else `off`. Then the verdict, and what it means for the card | `require・NO-GO（task check で GO が要る）`, `warn・未 check（GO がなくても始まる）`, `対象外（--research のカード）` |
+| `pre-start check` | The gate's mode: the stricter of the Goal's `Pre-start check:` line and `[runner] pre_start_check` (a line only tightens the gate, as in `bin/task`; the earlier names, `Readiness:` and `readiness`, work too), else `off`. Then the verdict, and what it means for the card | `require・NO-GO（task check で GO が要る）`, `warn・not checked（GO がなくても始まる）`, `対象外（--research のカード）` |
 
 - `autopilot` looks only at the repo and the Goal. An `on` card that has left Backlog also waits for you, as
   [docs/autopilot.md](../docs/autopilot.md) says.
-- With neither a `Readiness:` line nor `[runner] readiness`, this line says `off` and that nothing was set. `bin/task`
-  itself treats a missing `[runner] readiness` as `warn`: such a card starts without a GO all the same.
+- With neither a `Pre-start check:` line nor `[runner] pre_start_check`, this line says `off` and that nothing was set.
+  `bin/task` itself treats a missing `[runner] pre_start_check` as `warn`: such a card starts without a GO all the same.
 - The verdict comes from `~/.local/state/task-hub/readiness.json`, the last one `bin/task` read on this machine (`task
-  list` shows the same one). It is `GO`, `NO-GO`, `blocked` (the last check was blocked), `stale` (given to an earlier
-  Goal, so it counts as no GO) or `未 check`. The local board has no Readiness field: `bin/task` does not read that
-  field or the Issue's labels with the board.
-- `未 check` also covers a card this machine has not read yet: `bin/task` reads the verdicts of Ready cards and of the
-  Backlog cards of autopilot's repos, and notes the result of a `task check` run here.
+  list` shows the same one). It is `GO`, `NO-GO`, `blocked` (the last check was blocked), `goal changed` (given
+  to an earlier Goal, so it counts as no GO), `not checked` or `unknown`: the words of the `pre_start_check` column of
+  `task list` and `task-rs list`. The local board has no Pre-start check field: `bin/task` does not read that field or
+  the Issue's labels with the board.
+- `unknown` is a card this machine has not read yet: `bin/task` reads the verdicts of Ready cards and of the Backlog
+  cards of autopilot's repos, and notes the result of a `task check` run here.
 - A research card shows `対象外` once this machine knows it is one: from `readiness.json` or from a run here. Before
-  that, it shows `未 check`.
+  that, it shows `unknown`.
 
 These lines follow config.ini and `readiness.json` as they change, and never call GitHub.
 
@@ -295,7 +296,8 @@ columns the details go under the board.
 
   It runs the `task-rs` on your login shell's `PATH` (`--env PATH=...` did not change which one). `q` quits it and
   closes the pane. An agent working in a Rex pane can run just `task-rs tui`: with no terminal of its own, it
-  [opens beside the agent](#the-tui) by itself. This is not the [Rex block](../rex/README.md), a separate plugin.
+  [opens beside the agent](#the-tui) by itself. The [Rex block](../rex/README.md), a separate plugin, shows this same
+  screen and can tell an agent which card you are on.
 - **iPad**: connect to the Mac that runs task-hub with SSH or mosh (Blink, for example) and type `task-rs tui`. The
   browser that `b` opens is the Mac's: tap the PR's URL instead, if your terminal opens links.
 
@@ -322,9 +324,9 @@ with a made-up board and a fake `task`. Typing, pasting and clicking in the Rex 
 
 ## The screen for another program (--frames)
 
-`task-rs tui --frames` is `task-rs tui` without a terminal: another program (a block of a Rex plugin, say) draws the
+`task-rs tui --frames` is `task-rs tui` without a terminal: another program (the [Rex block](../rex/README.md)) draws the
 screen and passes on the keys. The screen, the keys and the question before an action are the same code, so both look
-and act the same. It never opens a herdr pane or a Rex block.
+and act the same. It never opens a herdr pane or a Rex block. It is there from `task-rs-v0.4.3` on.
 
 One JSON object per line, in UTF-8: what happened on its stdin, the screens on its stdout. Nothing else is on stdout.
 Columns and rows are counted from 0, at the top left. A wide character (Japanese) takes two columns.
@@ -340,6 +342,9 @@ Columns and rows are counted from 0, at the top left. A wide character (Japanese
 | `{"type":"paste","text":"two\nlines"}` | A paste, all of it in one line. Never send a paste as keys |
 | `{"type":"mouse","action":"press","x":4,"y":7}` | A press of the left button |
 | `{"type":"mouse","action":"wheel","x":4,"y":7,"dy":1}` | The wheel, in notches: `dy` above 0 is down, `dx` above 0 is right |
+| `{"type":"select","id":"5"}` | Go to the board, on this card. Nothing happens while the comment box has the keys or a question is on the screen, or when the card is not on the board |
+| `{"type":"open","id":"5"}` | The same, and into the card, as Enter does |
+| `{"type":"cards"}`, `{"type":"detail"}` | A question, answered on stdout with a line of the same type |
 | `{"type":"end"}` | The same as closing its stdin |
 
 A broken line, and one of a kind it does not know, is skipped.
@@ -348,8 +353,10 @@ A broken line, and one of a kind it does not know, is skipped.
 
 | Line | What it is |
 |---|---|
-| `{"type":"hello","version":1,"task_rs":"0.4.2"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
-| `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys |
+| `{"type":"hello","version":1,"task_rs":"0.4.3"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
+| `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys. What the screen is of comes along, only the fields that apply: `card` (the number of the card the keys act on), `open` (`true` when that card is open), `busy` (`"writing"` in the comment box, `"question"` before an action) and `running` (the action under way, `"task merge 5"`) |
+| `{"type":"cards","cards":[...]}` | The answer: the open cards in the board's order, each with `id`, `title`, `status`, `repo`, `agent`, `waits_for` and `review`. With `error` when the board could not be read |
+| `{"type":"detail","id":"5","goal":"...","report":"...","loading":false}` | The answer: the open card's Goal and its latest report as they were written (`null` without one). `loading` is `true` while GitHub is asked. With `error` when that failed, and without `id` when no card is open |
 | `{"type":"end"}` | The last line. With `error` and `help` when it could not start (exit code 1) |
 
 `lines` has one list per row, and a row is a list of spans: `{"text":"#5 Alpha","fg":"green","bold":true}`. A span has
@@ -455,7 +462,7 @@ installs it: it follows only `v1.2.3` tags, so other task-hub users do not get t
 
 ```sh
 uname -m    # must print arm64
-gh release download task-rs-v0.4.2 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
+gh release download task-rs-v0.4.3 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
   -O ~/.local/bin/task-rs.new --clobber &&
   chmod +x ~/.local/bin/task-rs.new &&
   mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs

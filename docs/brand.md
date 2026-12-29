@@ -136,7 +136,7 @@ LP の見出し、フッター、`site/llms.txt` は [`tests/test_site.py`](../t
 
 | 柱 | 感じてほしいこと | 答える困りごと | 支える機能(3 節のカード) |
 |---|---|---|---|
-| 安心 / Peace of mind | 「任せても大丈夫」 | 目を離すと変なものができる | 届ける前の確かめ、Goal の確認、Blocked の仕分け |
+| 安心 / Peace of mind | 「任せても大丈夫」 | 目を離すと変なものができる | 届ける前の確かめ、着手前チェック、Blocked の仕分け |
 | 軽さ / Focus | 「自分は判断に集中できる」 | セッションの見張りに張り付く | 止まった後の再開、通知、マージキュー |
 | 信頼 / Trust | 「全部たどれる」 | 何をどこまで頼んだか分からなくなる | カードごとの作業場所、コードが残す記録 |
 
@@ -186,7 +186,7 @@ LP の見出し、フッター、`site/llms.txt` は [`tests/test_site.py`](../t
 | # | 見出し | 説明(日本語) | Heading | Description | 詳しく | 柱 |
 |---|---|---|---|---|---|---|
 | 1 | 届ける前の確かめ | 実装を見ていない新しい文脈のエージェントが、受け入れ条件を 1 つずつ確かめ、足りなければ差し戻す。<br>既定で入り、PR を開く前に動く。差し戻しは既定で 2 回まで。`review_mode = goldfish` では、レポートを読まない 2 つの視点が見る。 | Check before delivery | An agent in a fresh context, one that did not build the work, checks each acceptance criterion and sends the work back if one fails.<br>On by default, before the PR opens. 2 send-backs at most by default. With `review_mode = goldfish`, two viewpoints that skip the report check it. | [agents.md](agents.md#自動レビュー) | 安心 |
-| 2 | Goal の確認 | `task check <番号>` で、Goal とコードだけを知るエージェントが GO / NO-GO を出す。<br>NO-GO には Goal に足す文言が付く。`readiness = require` なら、GO のないカードは始まらない。 | Goal check | `task check <id>` has agents that know only the Goal and the code say GO or NO-GO.<br>A NO-GO comes with wording to add. With `readiness = require`, a card without a GO does not start. | [task-format.md](task-format.md#ready-の前の確かめtask-check) | 安心 |
+| 2 | 着手前チェック | `task check <番号>` で、Goal とコードだけを知るエージェントが、書いた人の気づきにくい書き漏れを探し、GO / NO-GO を出す。<br>NO-GO には Goal に足す文言が付く。`pre_start_check = require` なら、GO のないカードは始まらない。 | Pre-start check | `task check <id>` has agents that know only the Goal and the code look for gaps its writer easily misses, and say GO or NO-GO.<br>A NO-GO comes with wording to add. With `pre_start_check = require`, a card without a GO does not start. | [task-format.md](task-format.md#着手前チェックtask-check) | 安心 |
 | 3 | Blocked の仕分け | 確かめに通らない実行は、出来上がりとして届けず、理由を付けて止める。理由はボードと Issue に出る。<br>`replanner` を入れると、エージェントが理由を仕分けて Issue にコメントする。Goal に答えを足して Ready に戻すと、同じ PR で続く。 | Blocked triage | A run that fails the check stops with its reason instead of reaching you. The reason shows on the board and the Issue.<br>With `replanner`, an agent sorts out why and comments on the Issue. Add the answer to the Goal, move the card to Ready, and the same PR continues. | [agents.md](agents.md#blocked-の仕分けreplanner) | 安心 |
 | 4 | 止まった後の再開 | クラッシュや再起動で止まった実行を、止まった所から 1 回だけ再開する。<br>利用の上限で止まったら、戻る時刻を書いて待ち、戻ったら同じ所から続ける。 | Stop recovery | A run that stops on a crash or a restart resumes once, from where it stopped.<br>A run that hits the usage limit waits for the reset time, then goes on from the same place. | [operations.md](operations.md#利用の上限で止まった) | 軽さ |
 | 5 | 通知 | 見張らなくても、In review、Blocked、長い実行、予算超えを知らせる。<br>OS の通知と ntfy(スマートフォン)に届く。知らせるかどうかはコードが決め、LLM は使わない。 | Alerts | You need not watch: In review, Blocked, long runs, and runs over budget come to you.<br>They show as OS notifications and on ntfy (your phone). Code decides when to notify; no LLM is used. | [operations.md](operations.md#通知llm-なし) | 軽さ |

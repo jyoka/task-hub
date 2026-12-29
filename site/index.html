@@ -221,14 +221,14 @@
       <p><span data-lang="en">On by default, before the PR opens. 2 send-backs at most by default. With <code>review_mode = goldfish</code>, two viewpoints that skip the report check it.</span><span data-lang="ja">既定で入り、PR を開く前に動く。差し戻しは既定で 2 回まで。<code>review_mode = goldfish</code> では、レポートを読まない 2 つの視点が見る。</span></p>
     </li>
     <li class="card">
-      <a class="card-shot card-type shot" href="https://github.com/jyoka/task-hub/blob/main/docs/task-format.md#ready-の前の確かめtask-check" aria-label="Docs: Goal check" data-ja-aria-label="docs: Goal の確認">
+      <a class="card-shot card-type shot" href="https://github.com/jyoka/task-hub/blob/main/docs/task-format.md#着手前チェックtask-check" aria-label="Docs: Pre-start check" data-ja-aria-label="docs: 着手前チェック">
         <code>task check 12</code>
         <span class="type-row"><span class="tag tag-ok">GO</span><span class="tag tag-warn">NO-GO</span></span>
       </a>
       <p class="card-pillar"><span data-lang="en">Peace of mind</span><span data-lang="ja">安心</span></p>
-      <h3><span data-lang="en">Goal check</span><span data-lang="ja">Goal の確認</span></h3>
-      <p><span data-lang="en"><code>task check &lt;id&gt;</code> has agents that know only the Goal and the code say GO or NO-GO.</span><span data-lang="ja"><code>task check &lt;番号&gt;</code> で、Goal とコードだけを知るエージェントが GO / NO-GO を出す。</span></p>
-      <p><span data-lang="en">A NO-GO comes with wording to add. With <code>readiness = require</code>, a card without a GO does not start.</span><span data-lang="ja">NO-GO には Goal に足す文言が付く。<code>readiness = require</code> なら、GO のないカードは始まらない。</span></p>
+      <h3><span data-lang="en">Pre-start check</span><span data-lang="ja">着手前チェック</span></h3>
+      <p><span data-lang="en"><code>task check &lt;id&gt;</code> has agents that know only the Goal and the code look for gaps its writer easily misses, and say GO or NO-GO.</span><span data-lang="ja"><code>task check &lt;番号&gt;</code> で、Goal とコードだけを知るエージェントが、書いた人の気づきにくい書き漏れを探し、GO / NO-GO を出す。</span></p>
+      <p><span data-lang="en">A NO-GO comes with wording to add. With <code>pre_start_check = require</code>, a card without a GO does not start.</span><span data-lang="ja">NO-GO には Goal に足す文言が付く。<code>pre_start_check = require</code> なら、GO のないカードは始まらない。</span></p>
     </li>
     <li class="card">
       <a class="card-shot shot crop crop-claude" href="https://github.com/jyoka/task-hub/blob/main/docs/agents.md#blocked-の仕分けreplanner">

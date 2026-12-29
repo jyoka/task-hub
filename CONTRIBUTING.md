@@ -54,7 +54,7 @@ kiro/board-extension/  Kiro IDE の拡張: ボードをサイドバーとステ�
 slack-triage/          Slackトリアージ: スレッドをコピーして ⌃⌥S でタスクを提案する(docs/slack-triage.md)
 .kiro/steering/        このリポジトリを Kiro で開いたときの約束(「セットアップして」でインストーラを動かす)
 durable/               実験: B の実行役(Pi Durable、Node)。[agents] durable で動くエージェントの 1 つ(durable/README.md)
-rex/                   実験: ボードを Rex の block で出す Lua のプラグイン(task コマンドを呼ぶだけの画面)。task には組み込まない(rex/README.md)
+rex/                   実験: ボードを Rex の block で出す Lua のプラグイン(task-rs の画面を描くだけ)。task には組み込まない(rex/README.md)
 rust/                  実験: task-rs(Rust の一覧と TUI。TUI に判断の画面があり、承認、差し戻し、メモは `task` を呼ぶだけ)。task には組み込まない。配布は task-rs-v* の pre-release(rust/README.md)
 gpui/                  実験: task-gpui(GPUI の窓のアプリ。ボードと判断の画面。承認、差し戻し、メモは `task` を呼ぶだけ)。task には組み込まない。Mac 用のバイナリはリリースごとに .github/workflows/release.yml が作る(gpui/README.md)
 assets/brand/          伝え方の見た目: 色と字の CSS の変数(tokens.css)とバナー(docs/brand.md)
@@ -133,8 +133,8 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更と rust だけの変更がそう数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、どの変更でも名前を変えずに結果を返す作りと、どのステップがどの変更で動くか |
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
 | `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
-| `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `readiness`、読む画面(`i`、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)、判断の画面(Enter、チェックの保存、`gh pr view`、Esc で戻る先)、承認、差し戻し、メモ(`a` `s` `m` と `y`、コメント欄、貼り付け、失敗、ターミナルを閉じたとき)、クリック(チェック、畳んだ見出し、PR。操作は動かない)、端末がないときに herdr か Rex の横に開くこと(偽物の `herdr` と `rex`)、`task-rs tui --frames`(端末と同じ文字と飾り、キー、貼り付け、クリック、大きさ、終わり方)、本物の `bin/task` と `tests/test_task.py` の偽物の GitHub を使う差し戻しの E2E 1 本。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh、偽物の `task` と一時的な HOME で動かす。cargo がない、または Windows では skip |
-| `tests/test_rex.py` | `rex/` の block(実験)と、Rex のタブに実行のログを出す表示役(`RexDisplay`)。テスト用に別に立てた本物の Rex サーバーの中で、本物の `bin/task` と偽物の gh を使い、一覧、詳しい表示、確認、承認、差し戻し、メモ、失敗の表示を確かめる。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md)) |
+| `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `pre-start check`、`task-rs list` の `pre_start_check` の列が `task list` と同じこと、読む画面(`i`、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)、判断の画面(Enter、チェックの保存、`gh pr view`、Esc で戻る先)、承認、差し戻し、メモ(`a` `s` `m` と `y`、コメント欄、貼り付け、失敗、ターミナルを閉じたとき)、クリック(チェック、畳んだ見出し、PR。操作は動かない)、端末がないときに herdr か Rex の横に開くこと(偽物の `herdr` と `rex`)、`task-rs tui --frames`(端末と同じ文字と飾り、キー、貼り付け、クリック、大きさ、カードへの移動と問い合わせ、終わり方)、本物の `bin/task` と `tests/test_task.py` の偽物の GitHub を使う差し戻しの E2E 1 本。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh、偽物の `task` と一時的な HOME で動かす。cargo がない、または Windows では skip |
+| `tests/test_rex.py` | `rex/` の block(実験)と、Rex のタブに実行のログを出す表示役(`RexDisplay`)。テスト用に別に立てた本物の Rex サーバーの中で動かす。block は、cargo でビルドした task-rs を使い、端末の `task-rs tui` と同じ文字と飾り、続けて打ったキーの順、貼り付け、クリック、閉じたあとに残るプロセスがないこと、task-rs がないときや落ちたときの表示を確かめる。差し戻しの E2E 1 本は、本物の `bin/task` と偽物の gh を使う。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md))。block のテストは cargo も要る |
 | `durable` の `npm test` | B の実行役(実験)。pi-ai の faux provider で、ツールの途中の kill -9 からの再開、ロック、`restart_limit`、ログイン。Node.js 22.19 以上で、先に `npm ci --ignore-scripts`([durable/README.md](durable/README.md)) |
 | `kiro/board-extension` の `npm test` | Kiro IDE の拡張。Node.js 22.18 以上か 23.6 以上([docs/kiro-ide.md](docs/kiro-ide.md)) |
 

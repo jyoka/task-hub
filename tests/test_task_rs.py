@@ -2408,11 +2408,73 @@ class FramesTest(DecisionViewCase):
         time.sleep(0.5)
         self.assertFalse(self.fake_ran())
 
+    # ---------- what the screen is of ----------
+
+    def answered(self, kind, timeout=10):
+        """The next line of this kind that comes after the question for it."""
+        count = len([line for line in self.lines() if line["type"] == kind])
+        self.tell({"type": kind})
+        end = time.time() + timeout
+        while True:
+            found = [line for line in self.lines() if line["type"] == kind]
+            if len(found) > count:
+                return found[-1]
+            self.assertLess(time.time(), end, f"no answer to {kind}")
+            time.sleep(0.02)
+
+    def test_it_says_which_card_it_shows_and_goes_to_another_one(self):
+        self.frames()
+        frame = self.wait_text("▶ #5 ")
+        self.assertEqual(frame["card"], "5")
+        self.assertFalse({"open", "busy", "running"} & set(frame))
+        cards = self.answered("cards")
+        self.assertEqual([(c["id"], c["title"], c["status"], c["repo"]) for c in cards["cards"]][:2],
+                         [("5", "Alpha", "In review", "someone/app"), ("6", "Beta", "Blocked", "someone/app")])
+        self.assertNotIn("error", cards)
+        self.assertEqual(self.answered("detail"), {"type": "detail"})  # no card is open
+        self.tell({"type": "select", "id": "8"})
+        self.assertEqual(self.wait_text("▶ #8 ")["card"], "8")
+        self.tell({"type": "open", "id": "5"})
+        frame = self.wait_text("3 files, +120 −40")
+        self.assertEqual((frame["card"], frame["open"]), ("5", True))
+        detail = self.answered("detail")
+        self.assertEqual((detail["id"], detail["loading"], detail["goal"]), ("5", False, "GOAL-LINE"))
+        self.assertIn("SUMMARY-TEXT", detail["report"])
+        self.tell({"type": "open", "id": "999"}, {"type": "select"}, {"type": "open", "id": "7"})
+        self.wait_text("READY-GOAL")  # a Ready card's Issue, as with Enter; the other two are nothing
+        self.tell({"type": "select", "id": "5"})
+        self.assertNotIn("open", self.wait_text("▶ #5 "))
+
+    def test_it_does_not_leave_a_person_who_writes_or_is_asked_and_says_what_runs(self):
+        self.decide()
+        self.keys("e", "途中")
+        self.assertEqual(self.wait_text("│ 途中")["busy"], "writing")
+        self.tell({"type": "select", "id": "8"}, {"type": "open", "id": "6"})
+        self.keys("の文")
+        self.wait_text("│ 途中の文")
+        self.tell(self.key("n", ctrl=True))
+        self.assertEqual(self.wait_text("y yes · n or Esc no")["busy"], "question")
+        time.sleep(0.5)
+        self.tell({"type": "open", "id": "6"})
+        self.assertEqual(len(self.answered("cards")["cards"]), 4)  # it goes on answering
+        (self.t / "wait").touch()
+        self.keys("y")
+        frame = self.wait_text("running: task comment 5")
+        self.assertEqual((frame["card"], frame["running"]), ("5", "task comment 5"))
+        self.assertNotIn("busy", frame)
+        (self.t / "wait").unlink()
+        self.assertNotIn("running", self.wait_text("task comment 5: done"))
+        self.assertEqual(self.ran(), ["comment 5 -"])
+
     # ---------- sizes, broken lines, the end ----------
 
     def test_nothing_is_drawn_before_a_size_and_only_what_changed_after_it(self):
         self.frames(size=None)
         self.keys("enter")
+        end = time.time() + 15
+        while not self.lines():
+            self.assertLess(time.time(), end, "no hello")
+            time.sleep(0.05)
         time.sleep(1)
         self.assertEqual([line["type"] for line in self.lines()], ["hello"])
         self.size(COLS, ROWS)
@@ -2591,6 +2653,41 @@ class SendBackEndToEndTest(TuiCase):
         self.assertEqual(self.hub.wait(tid), "In review")
         self.hub.wait_ended(tid)
         self.assertEqual(self.quit(), 0)
+
+
+class ListIsTaskListTest(TuiCase):
+    """`task-rs list` prints what `task list` prints, on the board and files the real bin/task leaves."""
+
+    def test_the_pre_start_check_column_and_its_words_are_bin_tasks(self):
+        hub = test_task.TaskTest("task")
+        hub.setUp()
+        self.addCleanup(hub.tearDown)
+        tids = never, go, edited, nogo, unread = [hub.new(f"ok READY={mode}", title) for mode, title in (
+            ("go", "never"), ("go", "go"), ("go", "edited"), ("nogo", "nogo"), ("go", "unread"))]
+        for tid in (go, edited, nogo):
+            hub.task("check", tid)
+        hub.add_goal_line(edited, "One more line.")
+        hub.add_goal_line(nogo, "Readiness: require")  # an edit too: checked again below
+        hub.task("check", nogo)
+        for tid in tids[:-1]:
+            hub.move(tid, "Ready")
+        for names in ({"readiness": "require"}, {"readiness": "off", "pre_start_check": "require"}):
+            hub.write_config(**names)
+            hub.task()  # reads each Ready card's verdict; require starts only the one with a GO
+            self.assertEqual(hub.wait(go), "In review")
+            hub.wait_ended(go)
+            if hub.status(unread) == "Backlog":
+                hub.move(unread, "Ready")
+            for config in (names, {"readiness": "", "pre_start_check": "warn"}, {}):  # {}: off, but for nogo's own line
+                hub.write_config(**config)
+                listed = hub.task("list")
+                r = subprocess.run([str(self.binary), "list"], capture_output=True, text=True, timeout=30, env=hub.env)
+                self.assertEqual(r.stdout.splitlines(), listed.splitlines(), r.stderr)
+                self.assertIn("waits_for,pre_start_check}", listed)
+                self.assertIn(",NO-GO", listed)
+                if config:
+                    self.assertIn(",not checked", listed)
+                    self.assertIn(",goal changed", listed)
 
 
 class NoTerminalCase(TuiCase):
@@ -2777,7 +2874,7 @@ class OutsideDisplayTest(unittest.TestCase):
 
 
 class DetailsGateTest(TuiCase):
-    """The details say whether a card moves by itself: autopilot and the Readiness gate, from config.ini, the Goal and
+    """The details say whether a card moves by itself: autopilot and the pre-start check, from config.ini, the Goal and
     readiness.json, and they change when those files do. Nothing is asked of GitHub."""
 
     def card(self, number, title, status, body, repo="someone/app"):
@@ -2811,11 +2908,11 @@ class DetailsGateTest(TuiCase):
 
         self.wait_screen("#5 Gated")
         self.wait_screen("autopilot on（[autopilot] repos にある）", self.details)
-        self.wait_screen("readiness require・NO-GO（task check で GO が要る）", self.details)
+        self.wait_screen("pre-start check require・NO-GO（task check で GO が要る）", self.details)
         self.press("j")
         self.wait_screen("#6 Kept")
         self.wait_screen("autopilot off（Goal に Autopilot: off）", self.details)
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.press("j")
         self.wait_screen("#7 Elsewhere")
         self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
@@ -2824,20 +2921,20 @@ class DetailsGateTest(TuiCase):
         self.press("k")
         self.wait_screen("#6 Kept")
         self.readiness(_6=("GO", off))
-        self.wait_screen("readiness warn・GO（GO があるので始められる）", self.details)
+        self.wait_screen("pre-start check warn・GO（GO があるので始められる）", self.details)
         self.readiness(_6=("GO", "### Goal\nbefore an edit"))
-        self.wait_screen("readiness warn・stale（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・goal changed（GO がなくても始まる）", self.details)
         self.readiness(key=("someone", "8", "someone/tasks"), _6=("GO", off))
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.readiness(_6=("research", off))
-        self.wait_screen("readiness 対象外（--research のカード）", self.details)
+        self.wait_screen("pre-start check 対象外（--research のカード）", self.details)
 
         # with no key: the config changes
         self.press("k")
         self.wait_screen("#5 Gated")
         self.config("[runner]", "readiness = off")
         self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
-        self.wait_screen("readiness require・未 check（task check で GO が要る）", self.details)
+        self.wait_screen("pre-start check require・unknown（task check で GO が要る）", self.details)
         self.assertEqual(self.quit(), 0)
         self.assertFalse(self.gh_calls.exists(), "the details asked GitHub")
 
@@ -2850,16 +2947,16 @@ class DetailsGateTest(TuiCase):
         self.write_board(self.card(5, "Alpha", "In review", required), self.card(6, "Beta", "Backlog", off),
                          self.card(7, "Gamma", "Backlog", "", repo="someone/lib"))
         self.start()
-        self.wait_screen("autopilot on（[autopilot] repos にある）")
-        self.wait_screen("readiness require・NO-GO（task check で GO が要る）")
+        self.wait_screen("autopilot on（[autopilot] repos にある）", self.details)
+        self.wait_screen("pre-start check require・NO-GO（task check で GO が要る）", self.details)
         self.press("j")  # the order of the board: In review, then Backlog as updated last first
         self.wait_screen("#7 Gamma")
-        self.wait_screen("autopilot off（repo が [autopilot] repos に無い）")
-        self.wait_screen("readiness 対象外（--research のカード）")
+        self.wait_screen("autopilot off（repo が [autopilot] repos に無い）", self.details)
+        self.wait_screen("pre-start check 対象外（--research のカード）", self.details)
         self.press("j")
         self.wait_screen("#6 Beta")
-        self.wait_screen("autopilot off（Goal に Autopilot: off）")
-        self.wait_screen("readiness warn・未 check（GO がなくても始まる）")
+        self.wait_screen("autopilot off（Goal に Autopilot: off）", self.details)
+        self.wait_screen("pre-start check warn・unknown（GO がなくても始まる）", self.details)
         self.assertEqual(self.quit(), 0)
 
     def test_the_board_stays_as_it_was(self):

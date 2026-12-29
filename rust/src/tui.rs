@@ -1236,7 +1236,7 @@ struct App {
     alert: bool, // the status is a Lazygit failure: shown in yellow until the next key
     offset: i64,
     seen: [Option<SystemTime>; 5],
-    gate: Gate, // autopilot and the Readiness gate, for the details
+    gate: Gate, // autopilot and the pre-start check, for the details
     loaded_at: f64,
     fetching: Option<Receiver<Result<(usize, bool), String>>>,
     after_action: bool, // that fetch follows an action: only its failure is said
@@ -1378,6 +1378,20 @@ impl App {
         self.tell(&mut r);
         r.fill(self.age);
         self.reader = Some(r);
+    }
+
+    /// To this card on the board, or into it as Enter does: another program's word for it (frames.rs). Not while the
+    /// person writes or is asked something, and not to a card that is not there.
+    fn go(&mut self, id: &str, open: bool) {
+        let at = self.board.iter().position(|t| t.id == id);
+        if let Some(i) = at.filter(|_| !self.writing && self.ask.is_none()) {
+            self.close();
+            self.selected.select(Some(i));
+            self.details = 0;
+            if open {
+                self.read(self.current().map_or(View::Issue, Reader::first_view));
+            }
+        }
     }
 
     /// Back to the overview, on the reader's card while it is on the board.
@@ -1942,17 +1956,17 @@ impl App {
             f.render_widget(Paragraph::new("no open cards").block(Block::bordered().title(" Details ")), area);
             return;
         };
-        // ten columns: "autopilot", "readiness" and "waits for" need the gap after their nine
-        let field = |k: &str, v: String| Line::from(vec![Span::styled(format!("{k:<10}"), Style::new().dim()), v.into()]);
+        // sixteen columns: "pre-start check" needs the gap after its fifteen
+        let field = |k: &str, v: String| Line::from(vec![Span::styled(format!("{k:<16}"), Style::new().dim()), v.into()]);
         let mut lines = vec![
             Line::from(format!("#{} {}", t.id, t.title)).bold(),
             Line::default(),
-            Line::from(vec![Span::styled(format!("{:<10}", "status"), Style::new().dim()),
+            Line::from(vec![Span::styled(format!("{:<16}", "status"), Style::new().dim()),
                             Span::styled(shown_status(t), Style::new().fg(color(&t.status)))]),
             field("repo", t.repo.clone()),
             field("agent", if t.agent.is_empty() { "default".into() } else { t.agent.clone() }),
             field("autopilot", self.gate.autopilot(t)),
-            field("readiness", self.gate.readiness(t)),
+            field("pre-start check", self.gate.readiness(t)),
             field("issue", t.url.clone()),
         ];
         if let Some(pr) = self.pr_of(t) {
@@ -2478,10 +2492,10 @@ mod tests {
             "choices": ["1. Block it and show an error under the field (recommended)", "2. 名前を「無題」にして保存する"],
             "check": "Open the signup page", "review": ["the form"]});
         assert_eq!(digest_rows(digest.clone(), 80), [
-            "reason    Should an empty name block saving?",
+            "reason          Should an empty name block saving?",
             "1. Block it and show an error under the field (recommended)",
             "2. 名前を「無題」にして保存する",
-            "check     Open the signup page",
+            "check           Open the signup page",
             "• the form"]);
         // in a narrow pane a long option goes on under its text
         let rows = digest_rows(digest, 42);
@@ -2494,7 +2508,7 @@ mod tests {
     fn the_details_of_a_digest_without_options_are_only_its_other_lines() {
         let digest = serde_json::json!({"verdict": "pass", "reason": "need a key", "check": "Open the page",
                                         "review": ["the form", "the key"]});
-        assert_eq!(digest_rows(digest, 80), ["verdict   pass", "reason    need a key", "check     Open the page",
+        assert_eq!(digest_rows(digest, 80), ["verdict         pass", "reason          need a key", "check           Open the page",
                                              "• the form", "• the key"]);
     }
 

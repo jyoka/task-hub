@@ -197,7 +197,7 @@ git の履歴と [design.md](design.md) にあります。直し終えて、ほ�
 
 ## Ready の前の Goldfish を過去のカードで試す (2026-10-27、タスク 252)
 
-`task check`(Goal とコードしか知らない Goldfish の GO / NO-GO。[task-format.md](task-format.md#ready-の前の確かめtask-check))を、
+`task check`(Goal とコードしか知らない Goldfish の GO / NO-GO。[task-format.md](task-format.md#着手前チェックtask-check))を、
 自動レビューに通らなかった過去のカード 5 枚にかけました。問いは「NO-GO の指摘は、実際の不合格の理由と重なるか」です。
 
 **結論: 5 枚とも、実際の不合格の理由は Goal の曖昧さではありませんでした。** blocking の指摘が不合格の理由と重なったのは

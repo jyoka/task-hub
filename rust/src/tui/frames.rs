@@ -6,7 +6,7 @@
 //! terminal, so both look and act the same.
 
 use super::{App, Events};
-use crate::children;
+use crate::{children, report, shown_status};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -29,10 +29,20 @@ const NO_LAZYGIT: &str = "Lazygit needs a terminal: run `task-rs tui` in one and
 
 // ---------- in: what the other program says ----------
 
+#[derive(Clone, Copy)]
+enum About {
+    Cards,
+    Detail,
+}
+
 enum Said {
     Size(u16, u16),
     /// Together, so that the first letter of a text knows that more came with it.
     Events(Vec<Event>),
+    /// Go to this card: on the board, or (true) open, as Enter on it does.
+    Go(String, bool),
+    /// It wants to know something that is no screen.
+    Asks(About),
     End,
     /// Not the other program but our writer: the screen of this number, or a newer one, is on stdout.
     Written(u64),
@@ -73,6 +83,9 @@ fn read_line(line: &[u8]) -> Option<Said> {
             };
             Some(Said::Events(kinds.into_iter().map(|kind| Event::Mouse(MouseEvent { kind, column, row, modifiers })).collect()))
         }
+        kind @ ("select" | "open") => Some(Said::Go(v["id"].as_str()?.to_string(), kind == "open")),
+        "cards" => Some(Said::Asks(About::Cards)),
+        "detail" => Some(Said::Asks(About::Detail)),
         "end" => Some(Said::End),
         _ => None,
     }
@@ -127,25 +140,35 @@ fn listen(say: Sender<Said>) {
 enum Step {
     Size(u16, u16),
     Event(Event),
+    Go(String, bool),
+}
+
+/// What App is told to do.
+enum Told {
+    Event(Event),
+    Go(String, bool),
 }
 
 struct Input {
     said: Receiver<Said>,
     steps: VecDeque<Step>, // in the order they were said: a click before a new size is one on the old screen
     size: Option<(u16, u16)>,
+    asked: Vec<About>, // not answered yet
     ended: bool,
     written: u64, // the number of the newest screen that is on stdout
 }
 
 impl Input {
     fn new(said: Receiver<Said>) -> Input {
-        Input { said, steps: VecDeque::new(), size: None, ended: false, written: 0 }
+        Input { said, steps: VecDeque::new(), size: None, asked: vec![], ended: false, written: 0 }
     }
 
     fn hear(&mut self, said: Said) {
         match said {
             Said::Size(cols, rows) => self.steps.push_back(Step::Size(cols, rows)),
             Said::Events(events) => self.steps.extend(events.into_iter().map(Step::Event)),
+            Said::Go(id, open) => self.steps.push_back(Step::Go(id, open)),
+            Said::Asks(about) => self.asked.push(about),
             Said::End => self.ended = true,
             Said::Written(number) => self.written = number,
         }
@@ -171,10 +194,11 @@ impl Input {
         self.catch_up();
     }
 
-    /// The next key, click or paste. None: a new size, a screen that was written, the end, or nothing for as long as `wait`.
-    fn step(&mut self, wait: Duration) -> Option<Event> {
+    /// The next key, click, paste or card to go to. None: a new size, a question of the other program, a screen that
+    /// was written, the end, or nothing for as long as `wait`.
+    fn step(&mut self, wait: Duration) -> Option<Told> {
         self.catch_up();
-        if self.steps.is_empty() {
+        if self.steps.is_empty() && self.asked.is_empty() {
             self.listen(wait);
         }
         if self.ended {
@@ -185,7 +209,8 @@ impl Input {
                 self.size = Some((cols, rows));
                 None
             }
-            Step::Event(e) => Some(e),
+            Step::Event(e) => Some(Told::Event(e)),
+            Step::Go(id, open) => Some(Told::Go(id, open)),
         }
     }
 
@@ -222,6 +247,7 @@ impl Events for Input {
             match step {
                 Step::Size(cols, rows) => self.size = Some((cols, rows)),
                 Step::Event(e) => return Ok(e),
+                Step::Go(..) => {} // for a screen without the question that App asks now
             }
         }
         Err(io::ErrorKind::UnexpectedEof.into())
@@ -249,10 +275,14 @@ impl Output {
         let (done, closed) = mpsc::channel();
         thread::spawn(move || {
             let _done: Sender<()> = done;
-            let mut shown = String::new();
-            while let Ok(mut line) = next.recv() {
+            let (mut shown, mut after) = (String::new(), None);
+            while let Some(mut line) = after.take().or_else(|| next.recv().ok()) {
                 // only the newest screen, when several were drawn while the last one was being written
                 while let (Line::Frame(..), Ok(newer)) = (&line, next.try_recv()) {
+                    if let Line::Other(_) = newer {
+                        after = Some(newer);
+                        break;
+                    }
                     line = newer;
                 }
                 let (number, text) = match line {
@@ -377,11 +407,53 @@ fn spans(buf: &Buffer, y: u16) -> Vec<Value> {
     }).collect()
 }
 
-fn frame(buf: &Buffer, cursor: Option<Position>) -> String {
+/// What a screen is of, for a program that does not read its text: the card the keys act on, whether it is open, what
+/// has the keys instead (the comment box, a question), and the action under way.
+fn state(app: &App) -> Map<String, Value> {
+    let mut state = Map::new();
+    let mut tell = |name: &str, of: Option<Value>| of.map(|of| state.insert(name.into(), of));
+    tell("card", app.focused().map(|t| t.id.clone().into()));
+    tell("open", app.reader.as_ref().map(|_| true.into()));
+    tell("busy", if app.ask.is_some() { Some("question".into()) } else { app.writing.then(|| "writing".into()) });
+    tell("running", app.running.as_ref().map(|run| run.action.command(&run.id).into()));
+    state
+}
+
+/// The cards on the board, in its order, and why it could not be read.
+fn cards(app: &App) -> Value {
+    let cards: Vec<Value> = app.board.iter().map(|t| {
+        json!({"id": t.id, "title": t.title, "status": shown_status(t), "repo": t.repo, "agent": t.agent,
+               "waits_for": t.waits_for, "review": t.review})
+    }).collect();
+    with_error(json!({"type": "cards", "cards": cards}), &app.error)
+}
+
+/// The open card's Goal and latest report, as far as they were read; without an id when no card is open.
+fn detail(app: &App) -> Value {
+    let Some(r) = &app.reader else { return json!({"type": "detail"}) };
+    let read = r.comments.as_ref();
+    let comments = read.and_then(|c| report::comments_from(&c.saved, &r.decide.issues, r.task.num));
+    let latest = comments.as_ref().and_then(|c| c.latest_report()).map(|c| &c.body);
+    let v = json!({"type": "detail", "id": r.task.id, "goal": r.task.body, "report": latest,
+                   "loading": read.is_some_and(|c| c.reading.is_some())});
+    with_error(v, read.map_or("", |c| &c.error))
+}
+
+fn with_error(mut v: Value, error: &str) -> Value {
+    if !error.is_empty() {
+        v["error"] = error.into();
+    }
+    v
+}
+
+fn frame(buf: &Buffer, cursor: Option<Position>, state: Map<String, Value>) -> String {
     let lines: Vec<Vec<Value>> = (0..buf.area.height).map(|y| spans(buf, y)).collect();
     let mut frame = json!({"type": "frame", "cols": buf.area.width, "rows": buf.area.height, "lines": lines});
     if let Some(at) = cursor {
         frame["cursor"] = json!({"x": at.x, "y": at.y});
+    }
+    if let Value::Object(fields) = &mut frame {
+        fields.extend(state);
     }
     frame.to_string()
 }
@@ -394,7 +466,8 @@ pub(super) fn draw(app: &mut App, screen: &mut Terminal<TestBackend>, (cols, row
     let Ok(drawn) = screen.draw(|f| app.draw(f)); // memory does not fail
     let buf = drawn.buffer.clone();
     let cursor = screen.backend();
-    frame(&buf, cursor.cursor_visible().then(|| cursor.cursor_position()))
+    let cursor = cursor.cursor_visible().then(|| cursor.cursor_position());
+    frame(&buf, cursor, state(app))
 }
 
 // ---------- the loop ----------
@@ -410,6 +483,12 @@ fn serve(input: &mut Input, output: &mut Output) {
     let mut asked = None; // how the last screen has the question: not at all, cut off (false) or whole (true)
     let mut unseen = None; // the first screen that has it so, until that one (or a newer one) is on stdout
     while !app.quit && !input.ended {
+        for about in std::mem::take(&mut input.asked) {
+            output.say(match about {
+                About::Cards => cards(&app),
+                About::Detail => detail(&app),
+            });
+        }
         let number = output.frame(draw(&mut app, &mut screen, input.size.unwrap_or(size)));
         let asks = app.ask.as_ref().map(|ask| ask.fits);
         if asks != asked {
@@ -422,10 +501,16 @@ fn serve(input: &mut Input, output: &mut Output) {
                 ask.disturb(Instant::now());
                 unseen = None;
             }
-        } else if let Some(event) = input.step(TICK) {
-            let _ = app.take(event, input);
-            if app.confirm.take().is_some() {
-                app.warn(NO_LAZYGIT.into());
+        } else {
+            match input.step(TICK) {
+                Some(Told::Event(event)) => {
+                    let _ = app.take(event, input);
+                    if app.confirm.take().is_some() {
+                        app.warn(NO_LAZYGIT.into());
+                    }
+                }
+                Some(Told::Go(id, open)) => app.go(&id, open),
+                None => {}
             }
         }
         if !input.ended {
@@ -533,6 +618,22 @@ mod tests {
         say.send(Said::End).unwrap(); // and nobody waits for a screen after the end
         assert!(!input.sees(4, Duration::MAX) && input.ended);
         assert!(!input.sees(4, Duration::MAX));
+    }
+
+    #[test]
+    fn a_question_is_kept_for_its_answer_and_a_card_to_go_to_only_while_its_screen_is_there() {
+        let (say, said) = mpsc::channel();
+        let mut input = Input::new(said);
+        for line in [r#"{"type":"open","id":"5"}"#, r#"{"type":"cards"}"#, r#"{"type":"detail"}"#] {
+            say.send(read_line(line.as_bytes()).unwrap()).unwrap();
+        }
+        assert!(!input.waiting().unwrap()); // no key, so no paste either
+        input.forget();
+        assert!(input.steps.is_empty() && matches!(input.asked[..], [About::Cards, About::Detail]));
+        say.send(read_line(br#"{"type":"select","id":"5"}"#).unwrap()).unwrap();
+        assert!(matches!(input.step(TICK), Some(Told::Go(id, false)) if id == "5"));
+        assert!(input.step(Duration::MAX).is_none()); // the answers do not wait for something else to happen
+        assert!(read_line(br#"{"type":"open","id":5}"#).is_none());
     }
 
     #[test]
