@@ -194,6 +194,9 @@ Each key runs one `task` command, as you would type it:
 - Enter starts a new line, and a paste goes in with its lines. The arrows, Home and End move; the box grows with the
   text, up to a third of the screen.
 - Esc leaves the box, and the text stays. Then `s` or `m` sends it, to `task`'s standard input.
+- While you write, the bottom row starts with how to send the text: `Esc, then s sends the card back with the text, m
+  leaves it as a note`. Where `s` does not apply (a Backlog card, or any card's Issue), it names only `m`. In a narrow
+  terminal, the keys that move are cut off first.
 - Each card has its own text, in memory only: quitting loses it, so `q` asks for a second `q` while there is one.
 - The terminal's cursor is where the next character goes, for a Japanese input method to show its text there. Outside the
   box, turn the input method off: the keys may not reach task-rs otherwise.

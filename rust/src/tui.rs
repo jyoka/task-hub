@@ -955,6 +955,14 @@ impl Reader {
         }
     }
 
+    /// Why the action does not apply to the card, now or since it left the board; None when it does.
+    fn refusal(&self, action: Action) -> Option<String> {
+        if self.gone && action != Action::Note {
+            return Some("is no longer on the local board".into());
+        }
+        action.refusal(&self.task.status, self.decide.pr().is_some())
+    }
+
     /// Where Enter goes, on the board and from the diff or the log.
     fn first_view(task: &Task) -> View {
         if opens_decision(&task.status) { View::Decide } else { View::Issue }
@@ -1699,7 +1707,15 @@ impl App {
             // Enter on a card to decide opens the decision view
             None if self.current().is_some_and(|t| opens_decision(&t.status)) => KEYS.replace("⏎ issue", "⏎ decide  i issue"),
             None => KEYS.to_string(),
-            Some(_) if self.writing => "⏎ new line  ←→ ↑↓ Home End move  Esc leaves the box, the text stays".to_string(),
+            // how to send the text comes first: a narrow terminal cuts off the keys that move
+            Some(r) if self.writing => {
+                let send = if r.view == View::Decide && r.refusal(Action::SendBack).is_none() {
+                    "Esc, then s sends the card back with the text, m leaves it as a note"
+                } else {
+                    "Esc, then m leaves the text as a note"
+                };
+                format!("{send}  ⏎ new line  ←→ ↑↓ Home End move")
+            }
             Some(r) => {
                 let sideways = if r.view == View::Diff { "←→ sideways  " } else { "" };
                 let own = match r.view {
@@ -1799,16 +1815,14 @@ impl App {
 
     /// The decision view's actions, dimmed where they do not apply, then the one under way, or what `a` does.
     fn buttons(&self, r: &Reader) -> Line<'static> {
-        let refusal = |action: Action| if r.gone && action != Action::Note { Some("is no longer on the local board".into()) }
-            else { action.refusal(&r.task.status, r.decide.pr().is_some()) };
         let approve = Action::approval(&r.task.status);
         let mut spans = vec![Span::raw(" ")];
         for (key, action) in [('a', approve), ('s', Action::SendBack), ('m', Action::Note)] {
             let label = format!(" {key} {} ", action.label());
-            let usable = refusal(action).is_none() && self.running.is_none();
+            let usable = r.refusal(action).is_none() && self.running.is_none();
             spans.extend([if usable { label.bold().reversed() } else { label.dim() }, Span::raw("  ")]);
         }
-        spans.push(match (&self.running, refusal(approve)) {
+        spans.push(match (&self.running, r.refusal(approve)) {
             (Some(run), _) => run.line(),
             (None, Some(why)) => format!("#{} {why}", r.task.id).dim(),
             (None, None) => format!("a runs {}", approve.command(&r.task.id)).dim(),
@@ -2721,6 +2735,42 @@ mod tests {
         app.close();
         app.selected.select(Some(1));
         assert_eq!(app.unsent(), "#5");
+    }
+
+    #[test]
+    fn while_writing_the_footer_starts_with_how_to_send_the_text_and_names_only_what_the_card_allows() {
+        const BOTH: &str = " Esc, then s sends the card back with the text, m leaves it as a note  ";
+        const NOTE: &str = " Esc, then m leaves the text as a note  ";
+        // the rows under the box while a text is written, the first of them with the way to send it
+        let foot = |app: &mut App, width: u16| {
+            app.key(KeyCode::Char('e'), false);
+            type_in(app, "sm");
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            let mut rows = screen(term.draw(|f| app.draw(f)).unwrap().buffer);
+            assert!(rows.iter().any(|r| r.starts_with("│ sm")), "{rows:#?}");
+            let at = rows.iter().position(|r| r.starts_with(" Esc")).unwrap_or_else(|| panic!("{rows:#?}"));
+            rows.split_off(at)
+        };
+        for (status, hint) in [("In review", BOTH), ("Blocked", BOTH), ("wait for merge", BOTH), ("Backlog", NOTE)] {
+            let rows = foot(&mut deciding(vec![card(5, status)]), 80);
+            assert!(rows[0].starts_with(hint), "{status}: {rows:#?}"); // whole, in one row of 80 columns
+            assert!(rows.join(" ").contains("⏎ new line"), "{status}: {rows:#?}");
+        }
+        // on the Issue `s` does nothing, whatever the card
+        for status in ["In review", "Ready"] {
+            let mut app = deciding(vec![card(5, status)]);
+            app.reader.as_mut().unwrap().switch(View::Issue, 0.0);
+            let rows = foot(&mut app, 80);
+            assert!(rows[0].starts_with(NOTE), "{status}: {rows:#?}");
+        }
+        // nor for a card that left the board
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.reader.as_mut().unwrap().gone = true;
+        assert!(foot(&mut app, 80)[0].starts_with(NOTE));
+        // in a narrow terminal the keys that move are cut off first
+        let rows = foot(&mut deciding(vec![card(5, "In review")]), 30);
+        let shown = rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(shown.starts_with(BOTH.trim()) && !shown.contains("Home End"), "{rows:#?}");
     }
 
     #[test]
