@@ -66,7 +66,7 @@ tests/test_windows.py  Windows だけで動くテスト(GitHub Actions の windo
 tests/bench.py         弱い PC 向けの計測(テストではない。頼まれたときとリリースの前に動かす。docs/benchmark.md)
 tests/durable_bench.py 止まった実行の再開の A・B・C を本物のモデルで比べる実験(テストではない。頼まれたときだけ。docs/durable-runs-comparison.md)
 tests/media.py         README と LP の画像を、架空のカードを動かして撮る(テストではない。画面が変わったときに動かす。docs/media.md)
-tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)
+tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か、rust だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)
 .github/ISSUE_TEMPLATE/  Issue のフォーム(バグ報告、機能の要望)。task feedback が開く
 docs/                  セットアップ、エージェント、設計、形式、運用、リリース、教訓
 ```
@@ -81,6 +81,7 @@ docs/                  セットアップ、エージェント、設計、形式
 手元の Mac では、変えたところに関係する短いテストだけを動かします。
 PR(外の fork も含む)、main への push、Actions からの手動実行で動きます。
 docs だけの PR では、docs を読むテストだけを動かします([docs だけの PR](#docs-だけの-pr))。
+`rust/` だけの PR では、task-rs と docs のテストだけを動かします([rust だけの PR](#rust-だけの-pr))。
 同じ PR やブランチで新しい実行が始まると、古い実行は取り消します。
 
 - Python の全部のテスト(CLI、インストーラ、Rust TUI の PTY テストも含む)
@@ -129,7 +130,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_site.py` | LP([site/README.md](site/README.md)): ブラウザを使わずに読む。リンクと画像の先があり、外から読み込まず、`prefers-reduced-motion` で動かない作り。1 文、機能のカード 8 枚、8 つの層が brand.md と同じ。運営者の私的な名前が出ない |
 | `tests/test_media.py` | `assets/media/` の画像([docs/media.md](docs/media.md)): 全部あり、大きさが上限の内で、写る文字とメタデータに運営者のボード、手元のパス、日付、メールアドレスがない。画像の元の架空のカードが、2 回動かして同じ文字になる |
 | `tests/test_docs.py` | セットアップの docs: 新しい `config.ini` に入る `[merge] queue = on` で起きること(マージ、競合、revert、やめ方)と、マージキューへのリンクがある。リンクの先のファイルと見出しがある |
-| `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更が docs と数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、docs だけでも名前を変えずに結果を返す作り |
+| `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更と rust だけの変更がそう数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、どの変更でも名前を変えずに結果を返す作りと、どのステップがどの変更で動くか |
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
 | `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
 | `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `readiness`、読む画面(`i`、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)、判断の画面(Enter、チェックの保存、`gh pr view`、Esc で戻る先)、承認、差し戻し、メモ(`a` `s` `m` と `y`、コメント欄、貼り付け、失敗、ターミナルを閉じたとき)、クリック(チェック、畳んだ見出し、PR。操作は動かない)、端末がないときに herdr か Rex の横に開くこと(偽物の `herdr` と `rex`)、本物の `bin/task` と `tests/test_task.py` の偽物の GitHub を使う差し戻しの E2E 1 本。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh、偽物の `task` と一時的な HOME で動かす。cargo がない、または Windows では skip |
@@ -183,6 +184,36 @@ docs だけの PR も、マージした後の main で全部のテストを通�
 
 README、`docs/`、`site/`、`assets/` を読むテストを足したら、`tests/ci/scope.py` の `DOCS_TESTS` にも足します。
 足さないと、docs だけの PR ではそのテストが動かず、マージした後の main で初めて落ちます。
+
+### rust だけの PR
+
+`rust/`(task-rs)だけの PR では、task-rs のテストと docs を読むテストだけを動かします。
+全部のテストは約 30 分かかり、ほとんどは `rust/` を読まないためです(2026-12-29 の `macos` の実行 2 回)。
+
+「rust だけ」は、変わったファイルが全部、次のどれかに入り、docs でないファイルが 1 つ以上あるときです。
+
+- `rust/` の中のファイル(`rust/README.md` も)
+- `tests/test_task_rs.py`
+- docs(上の「docs だけ」のファイル)
+
+1 つでもほかのファイル(`bin/`、`tests/` のほかのファイル、`.github/`、`kiro/`、`claude/`、`gpui/` など)があれば、
+全部のテストを動かします。名前を変えたファイルは前と後の両方を数えるので、`rust/` から `bin/` などへ動かしたときも全部です。
+`tests/test_task_rs.py` を消したときも全部です。task-rs のテストが 0 件のまま通るのを防ぐためです。
+同じ理由で、このファイルを import できないときと、テストが 1 件もないときは、rust だけの PR でも失敗します。
+
+rust だけのときのステップ:
+
+| ジョブ | 動くもの | 動かないもの |
+|---|---|---|
+| `macos / test` | Rust の用意とキャッシュ、`cargo test` と `cargo build`、task-rs と docs のテスト(`python3 tests/ci/scope.py --tests rust` の名前)、Ruff、差分の空白、ログのアップロード | `durable/`、Kiro の拡張、残りの Python のテスト |
+| `windows / test`、`windows / standard-user` | 判定だけ(`rust/` を使うテストはない) | 残りの全部 |
+
+ジョブの名前、比べる相手、main への push と手動実行で全部を動かすことは、docs だけの PR と同じです。
+
+`rust/` を読むテストは `tests/test_task_rs.py` に足します。何も書き足さなくても、rust だけの PR で動きます。
+ほかのファイルに足したら、`tests/ci/scope.py` の `RUST_TESTS` にも足します。
+足さないと、rust だけの PR ではそのテストが動かず、マージした後の main で初めて落ちます。
+workflow にステップを足したら、`tests/test_ci.py` の `STEPS` に、どの変更で動くかを書きます。
 
 ## README と docs の書き方
 

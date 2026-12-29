@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""What a change needs from CI (CONTRIBUTING.md, テスト): all the tests, or only the docs tests.
+"""What a change needs from CI (CONTRIBUTING.md, テスト): all the tests, only the docs tests, or only task-rs's.
 
-python3 tests/ci/scope.py <base>   docs_only=true when every file changed since the merge base with <base> is docs
-                                   (is_doc), else docs_only=false; also appended to $GITHUB_OUTPUT when it is set.
-                                   No <base> (a push to main, a run by hand) or no change is never docs only.
-python3 tests/ci/scope.py --tests  the tests that read the docs, one per line, for tests/run.py
+python3 tests/ci/scope.py <base>        docs_only=true when every file changed since the merge base with <base> is
+                                        docs (is_doc), else docs_only=false; and rust_only=true after it when the
+                                        rest is all task-rs (is_rust). Also appended to $GITHUB_OUTPUT when it is set.
+                                        No <base> (a push to main, a run by hand) or no change is neither.
+python3 tests/ci/scope.py --tests       the tests that read the docs, one per line, for tests/run.py
+python3 tests/ci/scope.py --tests rust  the tests for a rust-only change: task-rs's and the docs tests
 
-The first step of each job in .github/workflows: a docs-only change runs only the docs tests, in the same jobs, so
-the checks the merge queue and the branch rules wait for (test, standard-user) report either way.
+The first step of each job in .github/workflows: a docs-only or rust-only change runs only its tests, in the same
+jobs, so the checks the merge queue and the branch rules wait for (test, standard-user) report either way.
 """
 import os
 import subprocess
@@ -31,9 +33,23 @@ DOCS_TESTS = (
     "test_task.ArchitectureBriefTest.",
 )
 
+# task-rs: its code, and the one test file that reads it. A new test that reads rust/ goes into RUST_TESTS, or a
+# rust-only PR does not run it; its file does not count as task-rs until it is in is_rust
+RUST_DIR = "rust/"
+RUST_TEST_FILE = "tests/test_task_rs.py"
+
+# with the docs tests: a rust-only change may change docs too. No dot after test_task_rs: a file that cannot be
+# imported is one failing test, unittest.loader._FailedTest.test_task_rs, and "test_task_rs." would leave it out. The
+# test in test_ci fails when the file has no tests left
+RUST_TESTS = ("test_task_rs", "test_ci.ScopeTest.test_the_task_rs_tests_are_all_there") + DOCS_TESTS
+
 
 def is_doc(path):
     return path.startswith(DOCS_DIRS) or "/" not in path and path.endswith(".md")
+
+
+def is_rust(path):
+    return path.startswith(RUST_DIR) or path == RUST_TEST_FILE
 
 
 def changed(base):
@@ -46,33 +62,40 @@ def changed(base):
     return [p for p in r.stdout.split("\0") if p]
 
 
-def docs_only(base):
-    """(docs only or not, why)"""
+def decide(base):
+    """(what to run: "docs", "rust" or "all", why)"""
     if not base:
-        return False, "no base to compare with (a push to main or a run by hand): all the tests"
+        return "all", "no base to compare with (a push to main or a run by hand): all the tests"
     files = changed(base)
     if not files:
-        return False, f"no change since {base}: all the tests"
+        return "all", f"no change since {base}: all the tests"
     code = [p for p in files if not is_doc(p)]
-    if code:
-        more = f" and {len(code) - 5} more" if len(code) > 5 else ""
-        return False, f"{len(files)} file(s) changed, not only docs ({', '.join(code[:5])}{more}): all the tests"
-    return True, f"{len(files)} file(s) changed, all docs: only the docs tests"
+    if not code:
+        return "docs", f"{len(files)} file(s) changed, all docs: only the docs tests"
+    # the test file gone: its name would match no test, and only the docs tests would run
+    if all(is_rust(p) for p in code) and os.path.exists(RUST_TEST_FILE):
+        return "rust", f"{len(files)} file(s) changed, all task-rs or docs: only the task-rs and docs tests"
+    more = f" and {len(code) - 5} more" if len(code) > 5 else ""
+    return "all", f"{len(files)} file(s) changed, not only docs ({', '.join(code[:5])}{more}): all the tests"
 
 
 def main(argv):
     if argv == ["--tests"]:
         print("\n".join(DOCS_TESTS))
         return 0
+    if argv == ["--tests", "rust"]:
+        print("\n".join(RUST_TESTS))
+        return 0
     if len(argv) > 1:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
-    only, why = docs_only(argv[0] if argv else "")
-    line = f"docs_only={'true' if only else 'false'}"
+    scope, why = decide(argv[0] if argv else "")
+    # rust_only only when true: a step that finds no rust_only runs, as on any other change
+    lines = [f"docs_only={'true' if scope == 'docs' else 'false'}"] + ["rust_only=true"] * (scope == "rust")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as out:  # no \r on Windows
-            out.write(line + "\n")
-    print(f"{line}  # {why}")
+            out.write("\n".join(lines) + "\n")
+    print(f"{' '.join(lines)}  # {why}")
     return 0
 
 
