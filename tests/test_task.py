@@ -6973,6 +6973,173 @@ wait
         self.assertNotIn(f"task/{tid}", self.local_branches())
         self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))  # the PR's branch stays
 
+    # --- git's lock on the clone's config, which every worktree of the clone shares ---
+
+    CLONE_GIT = ".local/share/task-hub/repos/jyoka/app/.git"
+
+    def git_calls(self, script):
+        """A git first on PATH that runs `script` (sh; $real is git, $lock the clone's config lock), then git itself."""
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        fake = self.root / "fakebin" / "git"
+        fake.write_text(f"#!/bin/sh\nreal={shlex.quote(shutil.which('git'))}\nlock={shlex.quote(str(self.config_lock))}\n"
+                        f"root={shlex.quote(str(self.root))}\n{script}\nexec \"$real\" \"$@\"\n")
+        fake.chmod(0o755)
+
+    def refuse_config_writes(self, times=1):
+        """Each kind of git call that writes the clone's config meets a lock another git holds, for its first `times`
+        attempts: git itself refuses them. config-writes.txt gets the kind of every attempt."""
+        self.git_calls(f"""kind=
+case " $* " in
+*" worktree add "*" -B "*) kind=worktree ;;
+*" push "*" -u "*|*" --set-upstream-to"*) kind=upstream ;;
+*" branch -D "*) kind=delete ;;
+*" config core.precomposeunicode false "*) kind=precompose ;;
+*" config --remove-section "*) kind=section ;;
+esac
+if [ -n "$kind" ]; then
+  echo "$kind" >> "$root/config-writes.txt"
+  if [ "$(grep -c "^$kind$" "$root/config-writes.txt")" -le {times} ]; then
+    : > "$lock"; "$real" "$@"; code=$?; rm -f "$lock"; exit $code
+  fi
+fi""")
+
+    def config_writes(self, kind):
+        f = self.root / "config-writes.txt"
+        return f.read_text().split().count(kind) if f.exists() else 0
+
+    def upstream(self, tid):
+        """What `git status` in the task's worktree names as the branch's upstream."""
+        wt = self.root / ".local/share/task-hub/worktrees" / tid
+        out = subprocess.run(["git", "-C", str(wt), "status", "-sb"], capture_output=True, text=True).stdout
+        return out.splitlines()[0]
+
+    def test_two_cards_of_one_repo_that_write_the_clones_config_at_once_both_run_to_their_end(self):
+        """The first card's git holds the config's lock (the upstream, at the end of its run) while the second card's
+        `git worktree add` wants it: git refuses that one at once, and the card was Blocked before it started."""
+        first, second = self.new("ok"), self.new("ok")
+        self.git_calls(f"""await() {{ n=0; while [ ! -e "$1" ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done; }}
+case " $* " in
+*"/worktrees/{first} push "*"-u "*|*"/worktrees/{first} branch "*"--set-upstream-to"*)
+  if [ ! -e "$root/held" ]; then : > "$lock"; : > "$root/held"; await "$root/refused"; rm -f "$lock"; fi ;;
+*" worktree add "*" -B task/{second} "*)
+  if [ ! -e "$root/refused" ]; then
+    await "$root/held"; "$real" "$@"; code=$?; echo $code > "$root/refused.tmp"
+    mv "$root/refused.tmp" "$root/refused"; exit $code
+  fi ;;
+esac""")
+        self.task("start", first)
+        self.task("start", second)
+        self.assertNotEqual((self.root / "refused").read_text().strip(), "0", "the two did not meet")
+        self.assertEqual([self.wait(first), self.wait(second)], ["In review", "In review"], self.comments(second))
+        for tid in (first, second):
+            self.wait_ended(tid)
+            self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
+            self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+
+    def test_every_write_of_the_clones_config_waits_for_a_git_that_holds_its_lock(self):
+        self.refuse_config_writes(times=2)
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review", self.comments(tid))
+        self.wait_ended(tid)
+        self.assertEqual(self.config_writes("worktree"), 3)
+        self.assertEqual(self.config_writes("precompose"), 3 if sys.platform == "darwin" else 0)
+        # git push -u says it could not write the upstream, but exits 0: the worktree went on naming origin/main
+        self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
+        self.task("done", tid)
+        self.assertNotIn(f"task/{tid}", self.local_branches())
+        # git branch -D too: it deletes the branch, exits 0, and left its section in the config
+        self.assertNotIn(f"task/{tid}", (self.root / self.CLONE_GIT / "config").read_text())
+        self.assertFalse(self.run_file(tid).exists())
+
+    def test_the_merge_queues_new_worktree_waits_for_the_configs_lock(self):
+        self.queue_on()
+        tid, = self.in_review("ok")
+        clone, wt = self.root / self.CLONE_GIT, self.root / ".local/share/task-hub/worktrees" / tid
+        subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(wt)], check=True)
+        self.push_to_main("other.txt", "someone else's\n")  # the branch is behind: the queue merges main into it
+        self.refuse_config_writes()
+        self.task("merge", tid)
+        self.task()
+        self.assertEqual(self.config_writes("worktree"), 2)
+        self.assertIn("other.txt", self.origin_files(f"task/{tid}"), self.comments(tid))
+
+    def test_a_config_lock_that_never_goes_blocks_the_card_with_gits_words_and_is_left_there(self):
+        earlier = self.new("ok")
+        self.task("start", earlier)  # makes the clone
+        self.wait_ended(earlier)
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1.5"
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        self.config_lock.write_text("left by a git that was killed")
+        tid, began = self.new("ok"), time.time()
+        self.task("start", tid)
+        self.assertGreaterEqual(time.time() - began, 1.5)
+        self.assertEqual(self.status(tid), "Blocked")
+        said = self.comments(tid)[-1]
+        self.assertIn("could not start: git -C", said)
+        self.assertIn("could not lock config file .git/config: File exists", said)
+        self.assertEqual(self.config_lock.read_text(), "left by a git that was killed")
+        self.config_lock.unlink()  # the human's to delete; then the card runs
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_a_config_lock_that_never_goes_costs_a_finished_run_only_its_upstream(self):
+        """The push itself went through: the card goes on to In review, and the log says what is missing."""
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1"
+        self.git_calls("""case " $* " in *" push "*) : > "$lock" ;; esac""")
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+        self.assertRegex(self.task("log", tid, "--full"),
+                         rf"== pushed, but could not set origin/task/{tid} as the branch's upstream: .*could not lock config")
+        self.assertTrue(self.config_lock.exists())
+
+    def test_a_git_refused_for_another_reason_is_not_run_again(self):
+        for said in ("fatal: not enough disk space", "fatal: Unable to create '.git/index.lock': File exists.",
+                     "error: could not lock config file .git/config: Permission denied"):
+            with self.subTest(said):
+                ran = self.root / "worktree-adds.txt"
+                ran.unlink(missing_ok=True)
+                self.git_calls(f"""case " $* " in *" worktree add "*)
+  echo x >> "$root/worktree-adds.txt"; echo {shlex.quote(said)} >&2; exit 128 ;; esac""")
+                tid = self.new("ok")
+                self.task("start", tid)
+                self.assertEqual(self.status(tid), "Blocked")
+                self.assertIn(said, self.comments(tid)[-1])
+                self.assertEqual(ran.read_text(), "x\n")
+
+    def test_the_sandbox_users_git_waits_for_the_configs_lock_too(self):
+        """No second user here: a sudo that passes on nothing of the environment, as a real one, and git's words. The
+        refusal must come in English to be known as one, whatever the language that user's git speaks."""
+        self.write_config("\n[sandbox]\nmode = user\nuser = task-agent\n")
+        ran = self.root / "ran.txt"
+        for name, text in (("sudo", 'while [ "$1" != "--" ]; do shift; done; shift; exec env -i PATH="$PATH" "$@"'),
+                           ("git", f"""echo "$LANGUAGE $*" >> {shlex.quote(str(ran))}
+[ $(wc -l < {shlex.quote(str(ran))}) -ge 3 ] || {{
+  echo 'error: could not lock config file .git/config: File exists' >&2; exit 255; }}""")):
+            (self.root / "fakebin" / name).write_text(f"#!/bin/sh\n{text}\n")
+            (self.root / "fakebin" / name).chmod(0o755)
+        task = self.load_bin()
+        with unittest.mock.patch.dict(os.environ, self.env):
+            self.assertEqual(task.git_config("/clone", "config", "a.b", "c", check=True).returncode, 0)
+        self.assertEqual(ran.read_text().splitlines(), ["C -C /clone config a.b c"] * 3)
+
+    def test_a_rerun_whose_upstream_is_already_set_does_not_write_the_config(self):
+        tid = self.new("blocked")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        self.config_lock.write_text("")  # any write now would wait for it, and say so in the end
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1"
+        (self.root / ".local/share/task-hub/worktrees" / tid / "more.txt").write_text("more\n")  # something to push
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertIn("more.txt", self.origin_files(f"task/{tid}"))
+        self.assertNotIn("could not lock config", self.task("log", tid, "--full"))
+        self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
+
     def test_cleanup_that_fails_keeps_the_record_and_is_retried(self):
         tid = self.new("ok")
         self.task("start", tid)
