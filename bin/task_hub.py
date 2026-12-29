@@ -163,6 +163,7 @@ NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
 # the same for the PR's size in `task show --json --files`: only an extra to the card, which must not wait for it until
 # the Kiro extension gives up on the whole command (60 seconds)
 PR_SECONDS = float(os.environ.get("TASK_PR_SECONDS") or 10)
+CONFIG_LOCK_SECONDS = float(os.environ.get("TASK_CONFIG_LOCK_SECONDS") or 10)  # how long git_config waits for the lock
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
@@ -408,16 +409,21 @@ def kill_call(proc):
         proc.wait(timeout=5)
 
 
-def run(*cmd, cwd=None, check=False, timeout=None):
+def call_failed(r):
+    """The error of a command that failed (a CompletedProcess), with what git or gh said."""
+    return RuntimeError(f"{' '.join(map(str, r.args[:3]))} failed: {git_said(r)}")
+
+
+def run(*cmd, cwd=None, check=False, timeout=None, env=None):
     """timeout: seconds; past it the call and its children are stopped and it raises RuntimeError. Ctrl-C stops them
     too, and goes on as Ctrl-C. The write it was making may have reached the other side all the same: callers read
     the state again, never repeat it at once."""
     watch_step_mark(timeout or 0)
     argv = [str(c) for c in cmd]
     if timeout is None:
-        r = subprocess.run(argv, cwd=cwd, capture_output=True)
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, env=env)
     else:
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **AGENT_GROUP)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **AGENT_GROUP)
         try:
             out_, err_ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -430,7 +436,7 @@ def run(*cmd, cwd=None, check=False, timeout=None):
     # not text=True: its universal newlines split a line git redraws with \r, which git_said keeps whole
     r.stdout, r.stderr = (b.decode(errors="replace").replace("\r\n", "\n") for b in (r.stdout, r.stderr))
     if check and r.returncode != 0:
-        raise RuntimeError(f"{' '.join(map(str, cmd[:3]))} failed: {git_said(r)}")
+        raise call_failed(r)
     return r
 
 
@@ -1399,14 +1405,42 @@ def git_wait(args):
     return NET_SECONDS * (5 if sub == "clone" else 1) if sub in GIT_NETWORK else None
 
 
-def git_shared(d, *args, check=False):
+def git_shared(d, *args, check=False, env=None):
     """git on one of task-hub's clones or worktrees. With [sandbox] on, the agent can write those, config and hooks
-    included, so git runs as the agent's user: what it set up runs with no more rights than the agent had."""
+    included, so git runs as the agent's user: what it set up runs with no more rights than the agent had.
+    env: variables to set for it, on top of what it gets anyway."""
     wait = git_wait(args)
     if sandbox_mode() == "off":
         refuse_after_user()
-        return run("git", "-C", d, *args, check=check, timeout=wait)
-    return run(*as_agent(["git", "-C", d, *args]), check=check, timeout=wait)
+        return run("git", "-C", d, *args, check=check, timeout=wait, env={**os.environ, **env} if env else None)
+    given = ["env", *(f"{k}={v}" for k, v in env.items())] if env else []  # sudo passes none of ours on
+    return run(*as_agent([*given, "git", "-C", d, *args]), check=check, timeout=wait)
+
+
+# `git config --remove-section` names the file but not why; every other write ends in why: a refusal for another reason
+# (Permission denied, a full disk) must not wait
+CONFIG_LOCKED = r"(?m)could not lock config file .*(: File exists|config)$"
+
+
+def git_config(d, *args, check=False):
+    """git_shared for a call that writes the clone's .git/config: a new branch's upstream, a deleted branch's section.
+    All worktrees of a clone share that file, and git does not wait for its lock: when another git is writing it (another
+    card's run, an agent, a person in a worktree) it refuses at once. So this one, and only this refusal, is tried
+    again for CONFIG_LOCK_SECONDS. The lock is never deleted: it may be another git's. args must be safe to run again
+    after they were refused. LANGUAGE=C: git and the system name the refusal in English, whatever the person's language."""
+    end, pause = time.monotonic() + CONFIG_LOCK_SECONDS, 0.05
+    while True:
+        r = git_shared(d, *args, env={"LANGUAGE": "C"})
+        left = end - time.monotonic()
+        if r.returncode == 0 or left <= 0 or not re.search(CONFIG_LOCKED, r.stderr):
+            break
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.5)
+    if r.returncode != 0:  # its hint (set the upstream by hand) could push the reason itself out of git_said
+        r.stderr = "\n".join(line for line in r.stderr.split("\n") if not line.startswith("hint:"))
+        if check:
+            raise call_failed(r)
+    return r
 
 
 def shared_read(path):
@@ -2717,7 +2751,7 @@ def ensure_clone(repo):
     if sys.platform == "darwin" and git_shared(d, "config", "--get", "core.precomposeunicode").stdout.strip() != "false":
         # git on macOS reads the names on disk as NFC (git clone sets this): a file the repo tracks under its NFD name
         # then looks untracked, and `add -A` adds it once more under its NFC name. Set on every clone, old ones too
-        git_shared(d, "config", "core.precomposeunicode", "false", check=True)
+        git_config(d, "config", "core.precomposeunicode", "false", check=True)
     git_shared(d, "fetch", "-q", "--prune", "origin", check=True)
     git_shared(d, "remote", "set-head", "origin", "--auto")
     return d
@@ -3117,7 +3151,7 @@ def ensure_worktree(t):
         base = f"origin/{branch}"
     else:
         base = base_ref(t, repo_dir)
-    git_shared(repo_dir, "worktree", "add", "-q", "-B", branch, wt, base, check=True)
+    git_config(repo_dir, "worktree", "add", "-q", "-B", branch, wt, base, check=True)
     t["worktree"] = str(wt)
     save_run(t)  # env files, Issue reads, or herdr may fail next: keep ownership for retries and cleanup
     ensure_internal_excludes(wt)
@@ -6002,7 +6036,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     if ahead and sandbox_mode() != "off":
         # the agent's user pushes with its own GitHub sign-in; what reached GitHub is then read from GitHub, never
         # from the git the agent could have set up (decision 28)
-        git_shared(wt, "push", "-q", "-u", "origin", f"HEAD:{t['branch']}", check=True)
+        push_branch(wt, t["branch"], say)
         ahead = (branch_compare(t, base) or {}).get("ahead_by", 0) > 0
 
     # the Watchdog stopped the last agent, after its one resume (run_worker); `interrupted` stays "silent" after a
@@ -6022,7 +6056,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     head = ""
     if ahead:
         if sandbox_mode() == "off":
-            git_shared(wt, "push", "-q", "-u", "origin", f"HEAD:{t['branch']}", check=True)
+            push_branch(wt, t["branch"], say)
         head = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
         body, kept_pr = fit_report(t, parsed, lambda p: p.pr_body(t))
         if kept_pr:
@@ -6043,6 +6077,19 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         say(f"== could not set the Project's {REVIEW_FIELD} field: {e}")
     set_status(t, status, reason=parsed.blocked, digest_=digest(report=body), sha=head if status == IN_REVIEW else "")
     return status
+
+
+def push_branch(wt, branch, say):
+    """Push the worktree's HEAD to the task's branch and make that its upstream, for a person's `git push` and `git
+    status` there. Not `git push -u`: it writes the clone's config each time, and when another git has it locked it
+    exits 0 with the old upstream (the base). Here only the write is tried again, not the push, and only when needed."""
+    git_shared(wt, "push", "-q", "origin", f"HEAD:{branch}", check=True)
+    if git_shared(wt, "rev-parse", "--symbolic-full-name", "@{u}").stdout.strip() == f"refs/remotes/origin/{branch}" \
+            or git_shared(wt, "symbolic-ref", "-q", "HEAD").returncode != 0:  # on no branch: nothing to set, as push -u
+        return
+    r = git_config(wt, "branch", "-q", f"--set-upstream-to=origin/{branch}")
+    if r.returncode != 0:  # what the card asked for is pushed: it goes on
+        say(f"== pushed, but could not set origin/{branch} as the branch's upstream: {git_said(r)}")
 
 
 def upsert_pr(t, body, draft, base):
@@ -6202,6 +6249,9 @@ def cleanup(t):
         git_shared(repo, "branch", "-D", t["branch"])
         if git_shared(repo, "rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}").returncode == 0:
             return f"branch {t['branch']} could not be deleted"
+        # git deletes the branch and exits 0 even when the config was locked: then its section is still there
+        if git_shared(repo, "config", "--get-regexp", rf"^branch\.{t['branch']}\.").returncode == 0:
+            git_config(repo, "config", "--remove-section", f"branch.{t['branch']}")
     (ASKED / f"{t['id']}.json").unlink(missing_ok=True)
     shutil.rmtree(commands_dir(t), ignore_errors=True)
     (RUNS / f"{t['id']}.json").unlink(missing_ok=True)
@@ -6551,7 +6601,7 @@ def merge_worktree(t, head):
     wt = Path(t.get("worktree") or DATA / "worktrees" / t["id"])
     if not (wt / ".git").exists():  # the task ran on another machine, or its worktree was removed
         git_shared(repo_dir, "worktree", "prune")
-        git_shared(repo_dir, "worktree", "add", "-q", "-B", head, wt, f"origin/{head}", check=True)
+        git_config(repo_dir, "worktree", "add", "-q", "-B", head, wt, f"origin/{head}", check=True)
         t.update(worktree=str(wt), branch=head)
         save_run(t)  # cleanup removes it with the card
         ensure_internal_excludes(wt)

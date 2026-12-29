@@ -33,7 +33,7 @@ flowchart TB
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
     readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
-    start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、shared_read、shared_write、Steps、agent_usage、over_budget"]
+    start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、git_config、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
     runstate["run state<br/>load_run、save_run、write_atomic、alive、check_slow、record_run、<br/>resumable、relaunch、stop_left_agent、<br/>usage_limit、limit_stop、limit_resumed、limit_relaunch、agent_limits"]
     boardl["board<br/>gh、graphql、board、tasks、fetch_items、shared_items、set_status、<br/>set_text、move_to_top、archive_overflow、emit、notify、comment、issue"]
@@ -509,7 +509,7 @@ NFC の名前のファイルに見え、`git add -A` が同じ中身をもう 1 
 
 - `ensure_clone` は、macOS で clone の `core.precomposeunicode` が `false` でなければ `false` にします。clone を作るたびではなく
   呼ぶたびに見るので、前からある clone も次の実行で直ります(`task update` での移行は要りません)。worktree は clone の設定を
-  共有するので、エージェント自身の `git status` にも重複は見えません。
+  共有するので、エージェント自身の `git status` にも重複は見えません。書くのは `git_config` です(6 の「clone の設定のロック」)。
 - worktree の `add -A` はすべて `stage_all` を通します。macOS では、足した後に、PR の分かれ目(`fork_point`。base との
   merge-base)になく足された非 ASCII の名前のうち、index にすでにある名前と NFC にすると同じになるものを index から外します
   (`update-index --force-remove`。名前はどちらも `-c core.precomposeunicode=false` で、index の形のまま読み書きする)。設定が `false` でも、エージェントが NFD の名前の
@@ -1168,6 +1168,34 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
   止まらなければ再開せず Blocked にします
 - キャッシュは正しさに関わりません。書けない、読めない、壊れているときは GitHub から読むだけです
 
+### clone の設定のロック(`git_config`)
+
+同じリポジトリの worktree は、1 つの clone の `.git/config` を共有します。git はこのファイルを書くとき、ロック
+(`.git/config.lock`)が取れないと、待たずにすぐあきらめます。同じリポジトリの 2 枚が重なると、これが起きます。
+
+clone の設定を書く git は、`git_config` を通します。ロックで断られたときだけ、少し待ってやり直します。
+
+| 書く所 | git | ロックで断られた git の終わり方 |
+|---|---|---|
+| `ensure_worktree`、`merge_worktree` | `worktree add -B`(追跡先) | 0 以外。worktree はまだ作られていない |
+| `push_branch`(`finish` の push の後) | `branch --set-upstream-to` | 0 以外。push は済んでいる |
+| `cleanup` | `config --remove-section`(`branch -D` が節を残したときだけ) | 0 以外。`branch -D` のほうは、ブランチを消して 0 で終わる |
+| `ensure_clone`(macOS) | `config core.precomposeunicode false` | 0 以外 |
+
+- 待つのは `CONFIG_LOCK_SECONDS`(10 秒。テストは `TASK_CONFIG_LOCK_SECONDS`)までです。間隔は 0.05 秒から倍にして
+  0.5 秒までです
+- 上限を過ぎたときの扱いは、書く所で違います。開始なら git の言葉を理由に Blocked にします。`push_branch` なら、
+  push は済んでいるので、ログに 1 行出して進みます。`cleanup` なら、使わない節が残るだけなので進みます
+- ロックのファイルは消しません。動いている別の git のものかもしれないためです
+- ほかの理由の失敗(`Permission denied`、`index.lock` など)はやり直しません。見分けるのは git の文(`CONFIG_LOCKED`)
+  なので、`LANGUAGE=C` を渡して英語にします
+- task-hub のロックで順番に並べないのは、同じ設定を、エージェントと人も worktree の中の git で書くためです。
+  `worktree add` は checkout も行うので、ロックを持つと、その間ほかのカードも待たせます
+- `finish` は `push -u` を使いません。`push -u` は毎回設定を書き、ロックで断られても 0 で終わります。追跡先は base の
+  ままになります。`push_branch` は push だけを行い、追跡先が違うときだけ書きます。やり直しに push は入りません
+- `worktree add --detach`、`worktree remove`、`worktree prune`、`fetch`、`remote set-head`、`commit` は、clone の設定を
+  書きません(git 2.50.1 で、ロックを置いて確かめた)
+
 ## 7. 外部の呼び出し
 
 | 呼び出し | API | 費用 | いつ |
@@ -1189,6 +1217,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |
 | Issue の作成、コメント、閉じる、PR の作成と更新 | `gh issue`、`gh pr`(gh の中で GraphQL) | gh 任せ(測っていない) | 登録、実行の終わり。research のカード(`task new --research`、`[triggers] drift_report`)は作る前に `gh label create --force` も |
 | `git fetch`、`push` | git | - | 開始、終わり |
+| `git worktree add -B`、`branch --set-upstream-to`、`config`(clone の設定を書く。`git_config`) | git(手元だけ) | - | 開始、マージキューが worktree を作るとき、最初の push の後、片付けで節が残ったとき。設定のロックで断られたときだけ、10 秒までやり直す(6 の「clone の設定のロック」) |
 | マージキュー: `gh pr view --json ...mergeable,mergeStateStatus`、`gh pr checks --json name,bucket,link`(`[merge] checks = required` なら `--required`)、`gh pr merge --merge --match-head-commit`、`gh run rerun <run id> --failed --repo <repo>`(落ちたチェックの run。コミットごとに 1 回)、`gh api repos/<repo>/actions/jobs/<job id>/logs`(落ちたジョブのログ。走らせ直すときだけ)、`gh api repos/<repo>/check-runs/<job id>/annotations`(cancel のチェックごとに 1 回)、`git fetch`、`merge`、`push` | gh(GraphQL、`run rerun` とジョブのログは REST)、git | キューのあるリポジトリごとに 1 分に GraphQL 2 前後(キューが空なら 0)。マージ 1 回につき 1。走らせ直しは落ちた run ごとに REST 1、落ちたジョブごとに REST 1 | `[merge] queue = on` の同期ごと。`conflict` の判定はマージの確認の REST の結果を使うので増えない |
 | revert: マージのあとの `gh pr view --json mergeCommit`、`gh run list --commit <sha>`(落ちたら直前のコミットにも 1 回)、`gh api repos/<repo>/actions/runs/<run id>/attempts/<n>/jobs`(`failure` の実行の attempt ごとに 1 回)、`gh run rerun --failed`(runner が付かなかったとき、run ごとに 3 回まで)、`gh run list --branch <base>`(止めたリポジトリ)、作るときだけ `gh pr list --head`、`git fetch`、`revert`、`push`(新しいブランチ)、`gh pr create`、`gh issue comment` | gh(REST)、git | マージごとに 1 + 見ている間 1 分に 1。止めたリポジトリごとに 1 分に 1 | `[merge] revert = on`(既定)のとき、マージのあと `ci_minutes` まで。`resume = ack` なら止めたリポジトリは読まない |
 | チームの `PROJECT_QUERY`、`gh issue create`、`gh issue comment`(task-hub のコメントの数)、`gh project item-add`、`item-edit`(Status と既定の欄の数)、個人の Issue へのコメント、開いている PR があれば `gh pr view` と `gh pr edit` | GraphQL、gh | 1 回あたり GraphQL 1 + 内容を作る要求が数回 | `task share` だけ。watch と実行の呼び出しは増えない |
@@ -1379,6 +1408,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | レポートが長すぎて GitHub が受け取らない | 送る前に `fit_report` が切り、全文を `share/reports/` に残す。カードの行き先は変わらない |
 | 競合の直しのレポートを Issue に書けない | `cmd_fix` が `share/reports/` に残し、ログに置き場所を出す |
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
+| clone の設定(`.git/config`)を別の git が書いている | `git_config` が 10 秒までやり直す。過ぎたら、開始なら Blocked(理由は git の `could not lock config file ...`)、実行の終わりと片付けなら進む。ロックのファイルは消さない |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
 | Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
 | Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
@@ -1594,6 +1624,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 51. Kiro の拡張の出来事のビューは、`events.jsonl` の最新 50 を新しい順に出す。カードで絞ると、そのカードのものを 50 より古くても
     全部出す。読めない行は飛ばし、ファイルがなければ空にする。`events.jsonl` に行が足されると描き直す。ビューのために
     子プロセスを起動しない(`extension.test.ts` の「出来事のビュー: ...」、「素の task を呼ぶコードがない: ...」)
+52. 同じリポジトリの 2 枚が clone の設定を書く瞬間に重なっても、2 枚とも始まり、終わりまで進む。ロックが外れなければ、
+    上限の時間で git の言葉を理由に Blocked にし、ロックのファイルは消さない。ほかの理由で落ちた git はやり直さない
+    (`test_two_cards_of_one_repo_that_write_the_clones_config_at_once_both_run_to_their_end`、`test_a_config_lock_that_...`、
+    `test_a_git_refused_for_another_reason_is_not_run_again`)
 
 ## 10. テストの仕組み
 
