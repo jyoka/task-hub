@@ -94,7 +94,8 @@ const fakeVscode = () => {
     activeTextEditor: undefined as any,
     visibleTextEditors: [] as any[],
     createTreeView: (id: string, { treeDataProvider }: any) => {
-      const tree = { id, provider: treeDataProvider, description: '', badge: undefined as unknown, dispose() {} }
+      const tree = { id, provider: treeDataProvider, description: '', message: undefined as string | undefined, visible: true,
+        badge: undefined as unknown, dispose() {} }
       seen.trees.push(tree)
       return tree
     },
@@ -591,7 +592,8 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test('船のビュー: ボードの上の Webview、CSP つきで同梱のスクリプトだけ、場面は mod の ship.ts から', async () => {
   const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.deepEqual(p.contributes.views.taskHub.map((v: any) => [v.id, v.type]), [['taskHub.ship', 'webview'], ['taskHub.board', undefined]])
+  assert.deepEqual(p.contributes.views.taskHub.map((v: any) => [v.id, v.type]), [['taskHub.ship', 'webview'], ['taskHub.board', undefined],
+    ['taskHub.events', undefined]])
   const { stop, ship, refresh } = start(async () => ({ exitCode: 0, stdout: LIST, stderr: '' }))
   try {
     await refresh()
@@ -972,6 +974,150 @@ test('手元のファイル: 拡張を閉じると見るのをやめ、タイマ
       for (const s of spies) s.mock.restore()
     }
   })
+})
+
+// ---------- the events, under the board ----------
+
+// events.jsonl as task-hub appends to it: line n (from 1) is of card `id`, one minute after the line before.
+const eventLine = (n: number, id: string, event = 'Ready', more = {}): string => JSON.stringify({
+  time: new Date(Date.now() - (1000 - n) * 60_000).toISOString().replace(/\.\d+Z$/, 'Z'), id, title: `card ${id} line ${n}`,
+  repo: 'jyoka/task-hub', event, ...more }) + '\n'
+const readOf = (events: string) => async () => ({ events, metrics: '', ini: '' })
+const eventsView = (b: ReturnType<typeof start>) => {
+  const tree = b.seen.trees.find((t: any) => t.id === 'taskHub.events')
+  assert.ok(tree, 'the events view')
+  const items = (): any[] => tree.provider.getChildren().map((n: unknown) => tree.provider.getTreeItem(n))
+  return { tree, items, lines: (): number[] => items().map(i => Number(i.tooltip.match(/ line (\d+)/)[1])) }
+}
+const down = (from: number, to: number): number[] => Array.from({ length: from - to + 1 }, (_, i) => from - i)
+
+test('出来事のビュー: ボードの下に、最新 50 を新しい順に出す', async () => {
+  const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  assert.deepEqual(p.contributes.views.taskHub.map((v: any) => v.id), ['taskHub.ship', 'taskHub.board', 'taskHub.events'])
+  const text = down(60, 1).reverse().map(n => eventLine(n, String(n % 2 ? 75 : 110))).join('') +
+    eventLine(998, '110', 'Blocked', { reason: 'needs a key\nfrom you', pr: 'https://github.com/jyoka/task-hub/pull/26' })
+  const b = start(listRun, readOf(text))
+  try {
+    await b.refresh()
+    const { items, lines, tree } = eventsView(b)
+    assert.deepEqual(lines(), [998, ...down(60, 12)]) // 50 of them
+    const [first, second] = items()
+    assert.equal(first.label, '#110 Blocked')
+    assert.equal(first.description, '2分前 · card 110 line 998 · needs a key from you · PR #26')
+    assert.match(first.tooltip, /^#110 card 110 line 998\nBlocked · \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\nneeds a key\nfrom you\nhttps:\/\/github\.com\/jyoka\/task-hub\/pull\/26$/)
+    assert.deepEqual([first.iconPath.id, first.iconPath.color.id, first.collapsibleState], ['error', 'charts.red', 0])
+    assert.deepEqual([second.label, second.description], ['#110 Ready', '15時間前 · card 110 line 60'])
+    assert.equal(new Set(items().map(i => i.id)).size, 50)
+    assert.deepEqual([tree.description, tree.message], ['', undefined])
+  } finally {
+    b.stop()
+  }
+})
+
+test('出来事のビュー: カードで絞ると、そのカードのものだけを 50 より古くても出し、戻すと全部のカードに戻る', async () => {
+  const p = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  const { menus, commands } = p.contributes
+  assert.deepEqual(menus['view/item/context'].filter((m: any) => m.command === 'taskHub.events.only').map((m: any) => [m.when, m.group]),
+    [['view == taskHub.board && viewItem =~ /^taskHub\\.card/', 'task@5']]) // the right-click menu, on every card
+  assert.deepEqual(menus['view/title'].filter((m: any) => m.command === 'taskHub.events.all').map((m: any) => [m.when, m.group]),
+    [['view == taskHub.events && taskHub.eventsFiltered', 'navigation']])
+  assert.ok(commands.find((c: any) => c.command === 'taskHub.events.all').icon) // a button
+  // card 11 is not card 110; card 75 has 60 events, all older than the newest 50
+  const text = eventLine(1, '110') + down(61, 2).reverse().map(n => eventLine(n, '75')).join('') +
+    down(121, 62).reverse().map(n => eventLine(n, '11')).join('') + eventLine(122, '110')
+  const b = start(listRun, readOf(text))
+  try {
+    await b.refresh()
+    const { items, lines, tree } = eventsView(b)
+    const all = [122, ...down(121, 73)]
+    assert.deepEqual(lines(), all)
+    assert.equal(b.seen.context.get('taskHub.eventsFiltered'), false)
+    let drawn = 0
+    tree.provider.onDidChangeTreeData(() => { drawn++ })
+    await b.seen.commands.get('taskHub.events.only')!(cardNode(b, '110'))
+    assert.equal(drawn, 1)
+    assert.deepEqual(lines(), [122, 1])
+    assert.equal(items()[0].description, '14時間前') // the title is the card's own: not on every row
+    assert.equal(tree.description, '#110 だけ')
+    assert.equal(b.seen.context.get('taskHub.eventsFiltered'), true)
+    await b.refresh() // the filter stays
+    assert.deepEqual(lines(), [122, 1])
+    await b.seen.commands.get('taskHub.events.only')!(cardNode(b, '75')) // another card, without going back first
+    assert.deepEqual(lines(), down(61, 2)) // all 60 of them
+    await b.seen.commands.get('taskHub.events.only')!(cardNode(b, '111'))
+    assert.deepEqual([lines(), tree.message], [[], '#111 の出来事は、このマシンにはまだありません。'])
+    await b.seen.commands.get('taskHub.events.all')!()
+    assert.deepEqual(lines(), all)
+    assert.deepEqual([tree.description, tree.message], ['', undefined])
+    assert.equal(b.seen.context.get('taskHub.eventsFiltered'), false)
+  } finally {
+    b.stop()
+  }
+})
+
+test('出来事のビュー: 畳んであるときに絞ると、開いて見せる。見えていればフォーカスを動かさない', async () => {
+  const b = start(listRun, readOf(eventLine(1, '110')))
+  try {
+    await b.refresh()
+    const { tree } = eventsView(b)
+    const focused = () => b.seen.executed.filter(([id]) => id === 'taskHub.events.focus').length
+    await b.seen.commands.get('taskHub.events.only')!(cardNode(b, '110'))
+    assert.equal(focused(), 0)
+    tree.visible = false
+    await b.seen.commands.get('taskHub.events.only')!(cardNode(b, '110'))
+    assert.equal(focused(), 1)
+  } finally {
+    b.stop()
+  }
+})
+
+test('出来事のビュー: 壊れた行、出来事でない行は飛ばし、残りを出す。読めない時刻はそのまま出す', async () => {
+  const text = eventLine(1, '75') + '{"time": "2026-10-04T10:1\n1\n[]\nnull\n\n{}\n{"id": 5, "event": ["Ready"]}\n' +
+    eventLine(2, '75', 'merged', { time: 'soon', title: null, reason: { a: 1 }, pr: 7 }) + eventLine(3, '110') + '{"time": "2026-1'
+  const b = start(listRun, readOf(text))
+  try {
+    await b.refresh()
+    const { items } = eventsView(b)
+    assert.deepEqual(items().map(i => i.label), ['#110 Ready', '#75 merged', '#75 Ready'])
+    assert.deepEqual([items()[1].description, items()[1].tooltip], ['soon', '#75\nmerged · soon'])
+  } finally {
+    b.stop()
+  }
+})
+
+test('出来事のビュー: ファイルがなければ空。できて、行が足されると、見張りが描き直す', async () => {
+  await watched(async state => {
+    const { readFiles } = load(fakeVscode().vscode) // the real one: it reads this HOME
+    const b = start(listRun, readFiles, memento(), NO_EXEC, WATCH_MS)
+    try {
+      const { tree, items, lines } = eventsView(b)
+      await until(() => tree.message !== undefined)
+      assert.deepEqual([items(), tree.message], [[], '出来事はまだありません。'])
+      await sleep(WATCH_MS * 3)
+      mkdirSync(state, { recursive: true })
+      writeFileSync(join(state, 'events.jsonl'), eventLine(1, '75'))
+      await until(() => lines().length === 1)
+      assert.equal(tree.message, undefined)
+      let drawn = 0
+      tree.provider.onDidChangeTreeData(() => { drawn++ })
+      appendFileSync(join(state, 'events.jsonl'), eventLine(2, '110'))
+      touch(join(state, 'events.jsonl')) // a file system may keep a time too coarse for two writes in a row
+      await until(() => drawn > 0)
+      assert.deepEqual(lines(), [2, 1])
+    } finally {
+      b.stop()
+    }
+  }, false)
+})
+
+test('出来事のビュー: task list が失敗しても出す', async () => {
+  const b = start(async () => ({ exitCode: 1, stdout: 'error: no\n', stderr: '' }), readOf(eventLine(1, '75')))
+  try {
+    await b.refresh()
+    assert.deepEqual(eventsView(b).lines(), [1])
+  } finally {
+    b.stop()
+  }
 })
 
 test('カードの行に Goal・変更・ログの操作が出て、PR の行はこれまでどおりブラウザで開く', async () => {

@@ -48,15 +48,16 @@ exports.run = async () => {
     const commands = await vscode.commands.getCommands(true)
     for (const c of ['taskHub.task.goal', 'taskHub.task.changes', 'taskHub.task.log', 'taskHub.log.follow',
       'taskHub.log.pause', 'taskHub.board.show', 'taskHub.board.refresh', 'taskHub.task.decide', 'taskHub.task.start',
-      'taskHub.task.cancel']) {
+      'taskHub.task.cancel', 'taskHub.events.only', 'taskHub.events.all']) {
       check(`command ${c}`, commands.includes(c))
     }
     const menus = ext.packageJSON.contributes.menus['view/item/context']
     const count = (command, when) => menus.filter(m => m.command === command && m.when.includes(when)).length
-    check('card context actions', menus.filter(m => m.when.includes('viewItem =~ /^taskHub\\.card/')).length === 6 &&
+    check('card context actions', menus.filter(m => m.when.includes('viewItem =~ /^taskHub\\.card/')).length === 7 &&
       count('taskHub.task.decide', 'viewItem =~ /^taskHub\\.card\\.decide/') === 2 &&
       count('taskHub.task.start', 'viewItem == taskHub.card.backlog') === 2 &&
-      count('taskHub.task.cancel', 'viewItem =~ /^taskHub\\.card\\.(backlog|decide\\.blocked)$/') === 2)
+      count('taskHub.task.cancel', 'viewItem =~ /^taskHub\\.card\\.(backlog|decide\\.blocked)$/') === 2 &&
+      count('taskHub.events.only', 'viewItem =~ /^taskHub\\.card/') === 1)
     // The decision view draws Markdown with the IDE's own renderer when it has one (else as text)
     const rendered = await step('markdown.api.render', vscode.commands.executeCommand('markdown.api.render', '**x**'), 10000)
       .then(h => h, () => undefined)

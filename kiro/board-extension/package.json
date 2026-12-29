@@ -1,7 +1,7 @@
 {
   "name": "task-hub-board",
   "displayName": "task-hub board",
-  "description": "task-hub のボードを task list から読んで、サイドバーとステータスバーに出す。カードの Goal、変更、ログを読み取り専用のタブで開く。カードの行を押すと、要対応のカードはレポートを読んで承認、差し戻し、Backlog は Goal を読んで承認、どのカードにもメモができる。船の絵と実績バッジつき(LLM を使わない)",
+  "description": "task-hub のボードを task list から読んで、サイドバーとステータスバーに出す。カードの Goal、変更、ログを読み取り専用のタブで開く。ボードの下に出来事を新しい順に出す。カードの行を押すと、要対応のカードはレポートを読んで承認、差し戻し、Backlog は Goal を読んで承認、どのカードにもメモができる。船の絵と実績バッジつき(LLM を使わない)",
   "version": "0.0.0",
   "publisher": "jyoka",
   "license": "MIT",
@@ -20,7 +20,8 @@
       "activitybar": [{ "id": "taskHub", "title": "task-hub", "icon": "media/board.svg" }]
     },
     "views": {
-      "taskHub": [{ "type": "webview", "id": "taskHub.ship", "name": "船" }, { "id": "taskHub.board", "name": "ボード" }]
+      "taskHub": [{ "type": "webview", "id": "taskHub.ship", "name": "船" }, { "id": "taskHub.board", "name": "ボード" },
+        { "id": "taskHub.events", "name": "出来事" }]
     },
     "commands": [
       { "command": "taskHub.board.refresh", "title": "更新", "category": "task-hub", "icon": "$(refresh)" },
@@ -32,10 +33,15 @@
       { "command": "taskHub.task.log", "title": "ログを開く", "category": "task-hub", "icon": "$(output)" },
       { "command": "taskHub.log.follow", "title": "ログを追う", "category": "task-hub", "icon": "$(arrow-down)" },
       { "command": "taskHub.log.pause", "title": "ログを止める", "category": "task-hub", "icon": "$(debug-pause)" },
-      { "command": "taskHub.board.show", "title": "ボードに戻る", "category": "task-hub", "icon": "$(checklist)" }
+      { "command": "taskHub.board.show", "title": "ボードに戻る", "category": "task-hub", "icon": "$(checklist)" },
+      { "command": "taskHub.events.only", "title": "このカードの出来事だけを出す", "category": "task-hub", "icon": "$(filter)" },
+      { "command": "taskHub.events.all", "title": "すべての出来事に戻す", "category": "task-hub", "icon": "$(clear-all)" }
     ],
     "menus": {
-      "view/title": [{ "command": "taskHub.board.refresh", "when": "view == taskHub.board", "group": "navigation" }],
+      "view/title": [
+        { "command": "taskHub.board.refresh", "when": "view == taskHub.board", "group": "navigation" },
+        { "command": "taskHub.events.all", "when": "view == taskHub.events && taskHub.eventsFiltered", "group": "navigation" }
+      ],
       "view/item/context": [
         { "command": "taskHub.task.decide", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card\\.decide/", "group": "inline@0" },
         { "command": "taskHub.task.decide", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card\\.decide/", "group": "task@0" },
@@ -48,7 +54,8 @@
         { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "inline@3" },
         { "command": "taskHub.task.goal", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@1" },
         { "command": "taskHub.task.changes", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@2" },
-        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@3" }
+        { "command": "taskHub.task.log", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@3" },
+        { "command": "taskHub.events.only", "when": "view == taskHub.board && viewItem =~ /^taskHub\\.card/", "group": "task@5" }
       ],
       "editor/title": [
         { "command": "taskHub.log.pause", "when": "resourceScheme == taskhub-log && taskHub.logFollowing", "group": "navigation@1" },
@@ -56,6 +63,7 @@
         { "command": "taskHub.board.show", "when": "resourceScheme =~ /^taskhub-(goal|diff|log)$/", "group": "navigation@2" }
       ],
       "commandPalette": [
+        { "command": "taskHub.events.all", "when": "taskHub.eventsFiltered" },
         { "command": "taskHub.task.start", "when": "false" },
         { "command": "taskHub.task.cancel", "when": "false" },
         { "command": "taskHub.log.follow", "when": "resourceScheme == taskhub-log && !taskHub.logFollowing" },

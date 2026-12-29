@@ -1,6 +1,7 @@
 // The task-hub board in Kiro IDE (or VS Code): a view in its own activity bar container, and a status bar entry.
 // No LLM: it runs `task list` (read only) when task-hub's own files change, and every minute, and shows what it printed,
 // with what those files (events.jsonl, metrics.jsonl) say about the cards. Above the list, the Claude Code mod's ship and its badges.
+// Under the list, the events of events.jsonl (src/events.ts).
 // The cards waiting on you are read ahead with `task show` (src/decide.ts), so their decision view opens at once.
 // A card's Goal, Changes and Log open in read-only editor tabs (src/tabs.ts). A card's row opens the decision view
 // (src/decide.ts), whose buttons run `task merge`, `task start`, `task send-back`, `task comment` and `task done` when you press them.
@@ -16,6 +17,7 @@ import { badge, detailsOf, statusBar, toBoard, tree } from './board.ts'
 import { groups } from '../../../claude/task-board/hooks/panel.ts'
 import { FRAMES, shipHtml, shipState, unlock } from './picture.ts'
 import { registerTabs } from './tabs.ts'
+import { registerEvents } from './events.ts'
 import { DECIDE_COMMAND, registerDecide } from './decide.ts'
 import type { Exec } from './decide.ts'
 import { execTask } from './task.ts'
@@ -257,6 +259,7 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
       const now = Date.now()
       const board = toBoard(next, new Date(now).toTimeString().slice(0, 5))
       const files = await Promise.resolve().then(read).catch(() => ({ events: '', metrics: '', ini: '' }))
+      showEvents(files.events)
       let more: Details = {}
       try { more = detailsOf(board, files, now) } catch { /* the cards show without the details */ }
       await judge(files.metrics).catch(() => {})
@@ -301,6 +304,7 @@ export function activate(context: vscode.ExtensionContext, run: Run = runTaskLis
     vscode.window.registerWebviewViewProvider(SHIP, ship),
     { dispose: () => { closed = true; unwatch(); clearInterval(timer); clearInterval(frames) } })
   registerTabs(context, () => provider.board?.cards ?? [])
+  const showEvents = registerEvents(context, () => provider.board?.cards ?? [])
   const boardRead = registerDecide(context, () => groups(provider.board?.cards ?? [], provider.more).flatMap(g => g.cards), refreshAfter,
     async () => (await read()).events, exec)
   void refresh()
