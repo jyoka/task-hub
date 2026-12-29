@@ -399,7 +399,7 @@ installs it: it follows only `v1.2.3` tags, so other task-hub users do not get t
 
 ```sh
 uname -m    # must print arm64
-gh release download task-rs-v0.4.1 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
+gh release download task-rs-v0.4.2 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
   -O ~/.local/bin/task-rs.new --clobber &&
   chmod +x ~/.local/bin/task-rs.new &&
   mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs
