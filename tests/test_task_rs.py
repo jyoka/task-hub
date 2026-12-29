@@ -1,5 +1,6 @@
 """task-rs tui, driven the way a person does, in a real terminal (a PTY): `g` (Lazygit in the selected task's worktree)
-and the full-screen reader (Enter, i, d, l).
+and the full-screen reader (Enter, i, d, l). FramesTest drives `task-rs tui --frames` over pipes instead, next to one in
+a PTY to compare them.
 
 Each test builds task-rs (cargo, debug) once, then runs `task-rs tui` in a PTY with a temporary HOME: a config, a
 local board, runs/<id>.json, logs and real git worktrees. `lazygit` on PATH is a fake that records where and how it ran
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import unittest
@@ -1953,6 +1955,578 @@ class ActionsTest(DecisionViewCase):
         (self.t / "wait").unlink()
         self.assertEqual(self.wait_ran(1, "ended"), ["merge 5"])
         self.assertEqual(self.ran(), ["merge 5"])  # once, and it could still print
+
+
+class Styled(str):
+    """What a cell of the terminal shows, with how it looks: the fields a span of `--frames` has."""
+    look = {}
+
+
+class StyledScreen(Screen):
+    """A Screen that also reads colors and attributes (SGR), as crossterm writes them."""
+
+    SGR = re.compile(r"\x1b\[([0-9;]*)m")
+    NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+    ON = {1: "bold", 2: "dim", 3: "italic", 4: "underline", 7: "reverse", 9: "strikethrough"}
+    OFF = {22: ("bold", "dim"), 23: ("italic",), 24: ("underline",), 27: ("reverse",), 29: ("strikethrough",),
+           39: ("fg",), 49: ("bg",)}
+
+    def __init__(self, *size):
+        super().__init__(*size)
+        self.look, self.cut = {}, ""
+
+    def feed(self, data):
+        data = self.cut + data
+        self.cut = re.search(r"(?:\x1b(?:\[[0-9;?]*)?)?\Z", data).group()  # a sequence cut by the read
+        at = 0
+        data = data[:len(data) - len(self.cut)]
+        for m in self.SGR.finditer(data):
+            super().feed(data[at:m.start()])
+            self.sgr([int(n or 0) for n in m.group(1).split(";")])
+            at = m.end()
+        super().feed(data[at:])
+
+    def color(self, n):
+        """The name of one of the first 16, the usual value of another."""
+        if n < 16:
+            return ("bright_" if n > 7 else "") + self.NAMES[n % 8]
+        if n > 231:
+            return "#" + f"{8 + 10 * (n - 232):02x}" * 3
+        steps = (0, 95, 135, 175, 215, 255)
+        return "#%02x%02x%02x" % (steps[(n - 16) // 36], steps[(n - 16) // 6 % 6], steps[(n - 16) % 6])
+
+    def sgr(self, codes):
+        look = dict(self.look)
+        while codes:
+            code = codes.pop(0)
+            if code == 0:
+                look = {}
+            elif code in (38, 48) and codes.pop(0) == 5:
+                look["fg" if code == 38 else "bg"] = self.color(codes.pop(0))
+            elif code in (38, 48):
+                look["fg" if code == 38 else "bg"] = "#%02x%02x%02x" % tuple(codes.pop(0) for _ in range(3))
+            elif code in self.ON:
+                look[self.ON[code]] = True
+            else:
+                for name in self.OFF.get(code, ()):
+                    look.pop(name, None)
+        self.look = look
+
+    def put(self, c):
+        cell = Styled(c)
+        cell.look = self.look
+        super().put(cell)
+
+    def cells(self):
+        """Each row's characters with their looks; the second half of a wide one is left out."""
+        return [[(str(c), getattr(c, "look", {})) for c in row if c != ""] for row in self.grid]
+
+
+HANGING_GH = r"""#!/bin/sh
+# a gh that never answers, and has a child of its own
+sleep 300 &
+echo "$$ $!" >> "$PIDS"
+wait
+"""
+
+
+class FramesTest(DecisionViewCase):
+    """`task-rs tui --frames`: the same screen for a program that draws it (a Rex block), over pipes and without a
+    terminal. The protocol is in rust/README.md."""
+
+    ran, wait_ran = ActionsTest.ran, ActionsTest.wait_ran
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.tmp / "taskdir"
+        self.t.mkdir()
+        fake = self.tmp / "task"  # TASK_RS_TASK
+        fake.write_text(FAKE_TASK.replace("$T", str(self.t)))
+        fake.chmod(0o755)
+        self.p, self.said, self.new = None, [], threading.Condition()
+        self.reading = threading.Event()
+        self.reading.set()
+
+    # ---------- the other program ----------
+
+    def frames(self, size=(COLS, ROWS), read=True, **env):
+        self.p = subprocess.Popen([str(self.binary), "tui", "--frames"], cwd=self.tmp, env={**self.env(), **env},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop_frames, self.p)
+        if read:
+            self.reader = threading.Thread(target=self.listen, args=(self.p,), daemon=True)
+            self.reader.start()
+        if size:
+            self.size(*size)
+
+    def stop_frames(self, p):
+        self.reading.set()
+        if p.poll() is None:
+            p.kill()
+        p.wait(timeout=10)
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            try:
+                pipe.close()
+            except OSError:  # what was not written yet, to a process that is gone
+                pass
+
+    def listen(self, p):
+        for line in p.stdout:
+            self.reading.wait()
+            with self.new:
+                self.said.append(line)
+                self.new.notify_all()
+
+    def lines(self):
+        """All that came on stdout: nothing but JSON objects."""
+        with self.new:
+            return [json.loads(line) for line in self.said]
+
+    def shown(self):
+        return [line for line in self.lines() if line["type"] == "frame"]
+
+    def tell(self, *lines):
+        """The lines in one write, so that they are there together."""
+        self.p.stdin.write(b"".join((line if isinstance(line, bytes) else json.dumps(line).encode()) + b"\n" for line in lines))
+        self.p.stdin.flush()
+
+    def size(self, cols, rows):
+        self.tell({"type": "size", "cols": cols, "rows": rows})
+
+    def resize_to(self, cols, rows):
+        """The size, once the newest screen has it."""
+        self.size(cols, rows)
+        end = time.time() + 10
+        while (self.shown()[-1]["cols"], self.shown()[-1]["rows"]) != (cols, rows):
+            self.assertLess(time.time(), end, (cols, rows))
+            time.sleep(0.05)
+
+    @staticmethod
+    def key(key, **modifiers):
+        named = "name" if len(key) > 1 and key.isascii() and key.islower() else "text"
+        return {"type": "key", named: key, **modifiers}
+
+    def keys(self, *keys):
+        for key in keys:
+            self.tell(self.key(key))
+
+    def paste(self, text):
+        self.tell({"type": "paste", "text": text})
+
+    @staticmethod
+    def text(frame):
+        return "\n".join("".join(span["text"] for span in line) for line in frame["lines"])
+
+    def wait_text(self, text, gone=False, timeout=15):
+        """The newest screen, once it has (or no longer has) the text."""
+        end = time.time() + timeout
+        with self.new:
+            while True:
+                last = json.loads(self.said[-1]) if self.said else {"type": None}
+                if last["type"] == "frame" and (text in self.text(last)) != gone:
+                    return last
+                if time.time() > end:
+                    self.fail(f"{text!r} is {'still' if gone else 'not'} on the screen:\n"
+                              + (self.text(last) if last["type"] == "frame" else str(last)))
+                self.new.wait(0.2)
+
+    def place(self, text):
+        """Where the text starts on the newest screen: columns and rows from 0."""
+        for y, line in enumerate(self.text(self.shown()[-1]).split("\n")):
+            if text in line:
+                before = line[:line.index(text)]
+                return {"x": sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in before), "y": y}
+        self.fail(f"{text!r} is not on the screen")
+
+    def click_on(self, text):
+        self.tell({"type": "mouse", "action": "press", **self.place(text)})
+
+    def ended(self, timeout=10):
+        """Its exit code and last line."""
+        code = self.p.wait(timeout=timeout)
+        self.reader.join(timeout=10)
+        self.assertEqual(self.p.stderr.read(), b"")
+        return code, self.lines()[-1]
+
+    def decide(self):
+        self.frames()
+        self.wait_text(" Board ")
+        self.keys("enter")
+        self.wait_text("3 files, +120 −40")
+
+    # ---------- the same screen ----------
+
+    def cells(self, frame):
+        rows = []
+        for line in frame["lines"]:
+            row = [(c, {k: v for k, v in span.items() if k != "text"}) for span in line for c in span["text"]]
+            wide = sum(unicodedata.east_asian_width(c) in "WF" for c, _ in row)
+            rows.append(row + [(" ", {})] * (frame["cols"] - len(row) - wide))
+        return rows
+
+    def assert_same(self, *texts):
+        """Both show these texts, then the same screen, character by character, with the same looks and cursor."""
+        def clock(rows):  # when the comments were read is each one's own
+            texts = [re.sub(r"\b\d\d:\d\d\b", "00:00", "".join(c for c, _ in row)) for row in rows]
+            return [list(zip(text, (look for _, look in row))) for text, row in zip(texts, rows)]
+        for text in texts:
+            self.wait_screen(text)
+            self.wait_text(text)
+        end = time.time() + 10
+        while True:
+            self.settle(0.3)
+            frame = self.shown()[-1]
+            ours, terminals = clock(self.cells(frame)), clock(self.screen.cells())
+            visible = self.out.rindex(SHOW_CURSOR) > self.out.rindex("\x1b[?25l") if SHOW_CURSOR in self.out else False
+            cursor = {"x": self.screen.col, "y": self.screen.row} if visible else None
+            if ours == terminals and frame.get("cursor") == cursor:
+                return frame
+            if time.time() > end:
+                self.assertEqual(frame.get("cursor"), cursor)
+                self.assertEqual(len(ours), len(terminals))
+                for y, (a, b) in enumerate(zip(ours, terminals)):
+                    self.assertEqual(a, b, f"row {y}: {''.join(c for c, _ in a)!r}")
+
+    def test_the_screen_is_the_terminals_at_the_same_size(self):
+        board = json.loads((self.state / "board-cache.json").read_text())
+        board["fetched_at"] -= 2.5 * 3600  # "2h ago" for both, however long this takes
+        (self.state / "board-cache.json").write_text(json.dumps(board))
+        (self.state / "events.jsonl").write_text(json.dumps(
+            {"id": "5", "event": "In review", "title": "Alpha 日本語", "time": "2026-10-10T05:30:00Z",
+             "digest": {"verdict": "GO", "reason": "理由の文", "review": ["見る所"]}}) + "\n")
+        self.answer(self.HUMAN, self.report(body=self.BODY.replace(
+            "- SUMMARY-TEXT", "- SUMMARY-TEXT **太字** `code` ~~消す~~ *斜体* [link](https://example.com)")))
+        for rows, cols in ((40, 140), (24, 80)):
+            with self.subTest(rows=rows, cols=cols):
+                self.said, self.out, self.mark = [], "", 0
+                with unittest.mock.patch(f"{__name__}.Screen", StyledScreen):
+                    self.start(rows=rows, cols=cols)
+                self.frames((cols, rows))
+                board = self.assert_same(" Board ", "Alpha")
+                self.assertNotIn("cursor", board)
+                self.press("\r")
+                self.keys("enter")
+                self.assert_same(" Decide ", "SUMMARY-TEXT", "3 files, +120 −40")
+                self.press("e")
+                self.keys("e")
+                self.assert_same("write here")
+                self.press("一行目を直す\r二行目 asy")
+                self.keys("一行目を直す", "enter", "二行目 asy")
+                self.assertIn("cursor", self.assert_same("二行目 asy"))
+                self.press(CTRL_S)
+                self.tell(self.key("s", ctrl=True))
+                asked = self.assert_same("y yes · n or Esc no", "▎ 一行目を直す")
+                looks = [look for row in self.cells(asked) for _, look in row]
+                for look in ({"fg": "yellow"}, {"bold": True}, {"dim": True}):
+                    self.assertIn(look, looks)
+                # back to the text, out of the box, to the Issue and the board, and out
+                self.press("n")
+                self.keys("n")
+                self.assert_same("not done: task send-back 5")
+                self.settle(0.4)
+                for key, name, text in (("\x1b", "esc", "not sent yet"), ("i", "i", " Issue "), ("\x1b", "esc", " Decide ")):
+                    self.press(key)
+                    self.keys(name)
+                    self.assert_same(text)
+                self.press("q")
+                self.keys("q")
+                self.assert_same("press q again to quit")
+                self.press("q")
+                self.keys("q")
+                self.assertEqual(self.wait_exit(), 0)
+                self.assertEqual(self.ended(), (0, {"type": "end"}))
+                os.close(self.fd)
+                self.fd = None
+        self.assertEqual(self.ran(), [])
+
+    # ---------- keys, pastes, clicks ----------
+
+    def test_keys_alone_write_two_japanese_lines_and_send_the_card_back_once(self):
+        self.decide()
+        self.assertEqual(self.lines()[0]["type"], "hello")
+        self.assertEqual(self.lines()[0]["version"], 1)
+        self.keys("e", "挨拶を大文字に。", "enter", "asqy: 二行目")
+        self.wait_text("│ asqy: 二行目")
+        self.tell(self.key("s", ctrl=True))
+        self.assertNotIn("cursor", self.wait_text("y yes · n or Esc no"))
+        self.assertIn("task send-back 5", self.text(self.shown()[-1]))
+        time.sleep(0.5)
+        self.keys("n")
+        self.assertIn("cursor", self.wait_text("not done: task send-back 5"))  # in the box again
+        self.keys("、続き")
+        self.wait_text("│ asqy: 二行目、続き")
+        self.assertEqual(self.ran(), [])
+        self.tell(self.key("s", ctrl=True))
+        self.wait_text("y yes · n or Esc no")
+        time.sleep(0.5)
+        self.tell(self.key("y", shift=True))  # Y is no y
+        time.sleep(0.5)
+        self.wait_text("y yes · n or Esc no")
+        self.keys("y")
+        self.wait_text("y yes · n or Esc no", gone=True)
+        self.keys("y")
+        self.wait_text("task send-back 5: done")
+        self.wait_text("#6 Beta")
+        time.sleep(0.5)
+        self.assertEqual(self.ran(), ["send-back 5 -"])
+        self.assertEqual((self.t / "stdin").read_text(encoding="utf-8"), "挨拶を大文字に。\nasqy: 二行目、続き")
+        self.keys("q")
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+
+    def test_a_paste_and_keys_from_before_the_question_start_nothing(self):
+        self.frames()
+        self.wait_text(" Board ")
+        self.paste("\ra\ry\r")
+        self.wait_text("paste ignored")
+        self.keys("enter")
+        self.wait_text("a runs task merge 5")
+        self.paste("a\ny\ng\n")
+        self.wait_text("paste ignored: press e to write")
+        self.assertNotIn("y yes", self.text(self.shown()[-1]))
+        # the y is there before the question is on the screen: as lines of their own, and as one text
+        for together in ([self.key("a"), self.key("y")], [{"type": "key", "text": "ay"}]):
+            self.tell(*together)
+            self.wait_text("y yes · n or Esc no")
+            time.sleep(0.6)
+            for text in ("y", "\ny\n"):
+                self.paste(text)
+                time.sleep(0.4)
+            self.tell({"type": "key", "text": "yy"})
+            time.sleep(0.4)
+            self.wait_text("y yes · n or Esc no")
+            self.keys("n")
+            self.wait_text("not done: task merge 5")
+        self.keys("e")
+        self.wait_text("write here")
+        self.paste("一\r\ny\n")
+        self.keys("y")
+        time.sleep(0.5)
+        self.assertNotIn("y yes", self.text(self.shown()[-1]))
+        self.assertEqual(self.ran(), [])
+        self.keys("esc")
+        self.wait_text("not sent yet")
+        self.keys("m")
+        self.wait_text("y yes · n or Esc no")
+        time.sleep(0.5)
+        self.keys("y")
+        self.wait_text("task comment 5: done")
+        self.assertEqual((self.ran(), (self.t / "stdin").read_text(encoding="utf-8")), (["comment 5 -"], "一\ny\ny"))
+
+    def stop_reading(self, cols, rows):
+        """The other program is stuck: from here on the pipe is full, and nothing more is printed."""
+        self.reading.clear()
+        for n in range(100):  # far more than a pipe holds
+            self.size(cols - n % 2, rows)
+            time.sleep(0.01)
+        time.sleep(0.3)
+
+    def test_a_y_is_no_answer_before_the_question_was_printed(self):
+        self.decide()
+        self.stop_reading(COLS, ROWS)
+        self.keys("a")
+        time.sleep(1)  # far longer than the quiet time
+        for _ in range(2):
+            self.keys("y")
+            time.sleep(0.5)
+        self.paste("y")
+        self.size(COLS - 20, ROWS)  # a new size counts meanwhile
+        time.sleep(0.5)
+        self.keys("y")
+        time.sleep(0.5)
+        self.assertEqual(self.ran(), [])
+        self.assertFalse(any("y yes" in self.text(frame) for frame in self.shown()))
+        self.reading.set()
+        self.assertEqual(self.wait_text("y yes · n or Esc no")["cols"], COLS - 20)
+        time.sleep(0.6)
+        self.assertEqual(self.ran(), [])
+        self.keys("y")
+        self.wait_text("task merge 5: done")
+        self.assertEqual(self.ran(), ["merge 5"])
+
+    def test_a_y_is_no_answer_before_the_whole_question_was_printed(self):
+        self.decide()
+        self.resize_to(1000, 5)
+        self.keys("a")
+        time.sleep(0.6)
+        self.keys("y")
+        self.wait_text("make the terminal larger")
+        self.stop_reading(1000, 5)
+        self.size(COLS, ROWS)
+        time.sleep(1)
+        self.keys("y")
+        time.sleep(0.5)
+        self.assertEqual(self.ran(), [])
+        self.reading.set()
+        self.wait_text("y yes · n or Esc no")
+        time.sleep(0.6)
+        self.assertEqual(self.ran(), [])
+        self.keys("y")
+        self.wait_text("task merge 5: done")
+        self.assertEqual(self.ran(), ["merge 5"])
+
+    def test_the_end_of_stdin_ends_it_while_the_question_is_not_printed(self):
+        self.decide()
+        self.stop_reading(COLS, ROWS)
+        self.keys("a")
+        time.sleep(0.5)
+        self.keys("y")
+        self.p.stdin.close()
+        self.assertEqual(self.p.wait(timeout=10), 0)
+        self.assertEqual(self.ran(), [])
+
+    def test_clicks_tick_and_fold_and_the_wheel_scrolls(self):
+        self.decide()
+        self.click_on("☐ second item")
+        self.wait_text("▌ ☑ second item")
+        self.assertEqual(json.loads(self.checks.read_text())["cards"]["5"]["checked"], ["second item"])
+        self.click_on("▸ Details")
+        self.wait_text("DETAILS-TEXT")
+        self.click_on("▾ Details")
+        self.wait_text("DETAILS-TEXT", gone=True)
+        self.click_on("a Approve")
+        self.resize_to(COLS, 16)
+        before = self.text(self.shown()[-1])
+        self.tell({"type": "mouse", "action": "wheel", "x": 5, "y": 5, "dy": 1})
+        self.wait_text(before.split("\n")[1], gone=True)
+        self.tell({"type": "mouse", "action": "wheel", "x": 5, "y": 5, "dy": -1})
+        self.wait_text(before)
+        self.assertNotIn("y yes", before)
+        self.assertEqual(self.ran(), [])
+
+    def test_g_says_that_lazygit_needs_a_terminal(self):
+        self.run_file(5, self.worktree(5))
+        self.install_fake()
+        self.frames()
+        self.wait_text(" Board ")
+        self.keys("g", "g", "enter")
+        self.wait_text("#5 Alpha")
+        self.wait_text(" Decide ")
+        self.keys("g")
+        shown = self.text(self.wait_text("Lazygit needs a terminal"))
+        self.assertNotIn("Open Lazygit?", shown)
+        self.keys("g")
+        time.sleep(0.5)
+        self.assertFalse(self.fake_ran())
+
+    # ---------- sizes, broken lines, the end ----------
+
+    def test_nothing_is_drawn_before_a_size_and_only_what_changed_after_it(self):
+        self.frames(size=None)
+        self.keys("enter")
+        time.sleep(1)
+        self.assertEqual([line["type"] for line in self.lines()], ["hello"])
+        self.size(COLS, ROWS)
+        self.wait_text(" Board ")  # the Enter was for no screen
+        time.sleep(0.5)
+        count = len(self.lines())
+        self.size(COLS, ROWS)
+        time.sleep(1.5)
+        self.assertEqual(len(self.lines()), count)
+        self.keys("j")
+        self.wait_text("▶ #6")
+        self.assertEqual(len(self.lines()), count + 1)
+
+    def test_a_new_size_a_tiny_one_and_broken_lines(self):
+        self.decide()
+        self.keys("e", "書きかけ")
+        self.wait_text("│ 書きかけ")
+        for cols, rows in ((60, 20), (1, 1), (0, 0), (2, 40), (200, 1), (0, 9), (90.0, 30.0)):
+            self.resize_to(cols, rows)
+            self.assertEqual(len(self.shown()[-1]["lines"]), rows)
+        self.wait_text("│ 書きかけ")
+        count = len(self.lines())
+        self.tell(b"", b"{", b"\xff\xfe", b"[]", b"null", b"7", b'"key"', b'{"type":"key"}', b'{"type":7}', b'{"type":"later"}',
+                  b'{"type":"key","text":"\\ud800"}', b'{"type":"key","name":"f13"}', b'{"type":"key","text":7}',
+                  b'{"type":"size","cols":-1,"rows":5}', b'{"type":"size","cols":65535,"rows":65535}',
+                  b'{"type":"size","cols":"80","rows":24}', b'{"type":"size","cols":80.5,"rows":24}', b'{"type":"paste"}',
+                  b'{"type":"mouse","action":"press","x":-1,"y":2}', b'{"type":"mouse","action":"drag","x":1,"y":2}',
+                  b'{"type":"mouse","action":"press","button":"right","x":1,"y":2}',
+                  b'{"type":"mouse","action":"press","x":60000,"y":60000}', b"[" * 100000)
+        time.sleep(1)
+        self.assertEqual(len(self.lines()), count, self.lines()[-1])
+        self.keys("です")
+        self.wait_text("│ 書きかけです")
+        self.p.stdin.close()
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+
+    def assert_gone(self, pids):
+        end = time.time() + 5
+        for pid in pids:
+            while True:
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
+                if not state.strip() or state.strip().startswith("Z"):
+                    break
+                self.assertLess(time.time(), end, f"{pid} is still there")
+                time.sleep(0.1)
+
+    def hang(self, name):
+        """The fake `gh` or `task` never answers from here on; the file its numbers and its child's go to."""
+        pids = self.tmp / f"{name}-pids"
+        (self.tmp / name).write_text(HANGING_GH.replace("$PIDS", str(pids)))
+        return pids
+
+    def wait_pids(self, path, count):
+        end = time.time() + 15
+        while not path.exists() or len(path.read_text().split()) < 2 * count:
+            self.assertLess(time.time(), end, f"{path.name} did not run {count} time(s)")
+            time.sleep(0.05)
+        return [int(pid) for pid in path.read_text().split()]
+
+    def test_a_closed_stdin_ends_it_at_once_with_the_gh_and_the_task_open_it_waits_for(self):
+        gh, opened = self.hang("gh"), self.hang("task")
+        self.frames()
+        self.wait_text(" Board ")
+        self.keys("f", "enter")
+        pids = self.wait_pids(gh, 2)  # the board, and the comments
+        self.keys("o")  # the screen waits for this one
+        pids += self.wait_pids(opened, 1)
+        started = time.time()
+        self.p.stdin.close()
+        self.assertEqual(self.ended(timeout=5), (0, {"type": "end"}))
+        self.assertLess(time.time() - started, 4)
+        self.assert_gone(pids)
+
+    def test_an_end_line_and_a_stdout_nobody_reads(self):
+        self.decide()
+        self.keys("e", "書きかけ")
+        self.wait_text("│ 書きかけ")
+        self.tell({"type": "end"})  # not asked about the text: there may be nobody to ask
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+        self.said = []
+        self.frames(read=False)
+        for n in range(100):  # far more than a pipe holds
+            self.size(COLS + n % 2, ROWS)
+            time.sleep(0.01)
+        self.p.stdin.close()
+        self.assertEqual(self.p.wait(timeout=10), 0)
+
+    def test_a_closed_stdin_waits_for_the_action_under_way_as_q_does(self):
+        (self.t / "wait").write_text("")
+        self.decide()
+        self.keys("a")
+        self.wait_text("y yes · n or Esc no")
+        time.sleep(0.5)
+        self.keys("y")
+        self.wait_ran(1)
+        self.keys("q")
+        self.wait_text("wait: task merge 5 is still running")
+        self.p.stdin.close()
+        time.sleep(1)
+        self.assertIsNone(self.p.poll())
+        self.assertEqual(self.ran("ended"), [])
+        reads = len(self.calls())
+        (self.t / "wait").unlink()
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+        self.assertEqual((self.ran(), self.ran("ended")), (["merge 5"], ["merge 5"]))
+        self.assertEqual(len(self.calls()), reads)
+
+    def test_without_a_config_it_says_so_in_its_last_line(self):
+        (self.home / ".config" / "task-hub" / "config.ini").unlink()
+        self.frames(size=None)
+        code, last = self.ended()
+        self.assertEqual((code, last["type"]), (1, "end"))
+        self.assertIn("the board is not configured", last["error"])
+        self.assertIn("[board]", last["help"])
 
 
 COMMENTS_GH = """#!{python}

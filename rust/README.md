@@ -11,6 +11,7 @@ of task-hub and is not installed by `task update`.
 | `task-rs list --fetch` | `fetch`, then `list`. If the fetch fails, it shows the local board |
 | `task-rs events [--only "In review,Blocked"]` | The last 20 events, like `task events` |
 | `task-rs tui` | A live terminal view: the board, the selected card's details, and the events. Enter shows what you need to decide on a card, `a`, `s` and `m` there approve it, send it back or leave a note, and `i`, `d` and `l` its Issue, diff or log, full screen. `g` opens Lazygit in a task's worktree |
+| `task-rs tui --frames` | The same view for another program to draw, with no terminal ([below](#the-screen-for-another-program---frames)). Not for typing |
 
 `task-rs list` leaves out three things `task list` can show: when `task watch` last checked the board, usage limits
 (the `limit:` line and the cards they hold back), and the notice of a newer task-hub.
@@ -318,6 +319,61 @@ with a made-up board and a fake `task`. Typing, pasting and clicking in the Rex 
 - On an iPad, Esc is on the row above Blink's on-screen keyboard, or Ctrl-[ (a guess, not tried).
 - Where clicks or pastes do not work, the [keys](#the-decision-view) do everything, and
   [paste only in the comment box](#approve-send-back-note).
+
+## The screen for another program (--frames)
+
+`task-rs tui --frames` is `task-rs tui` without a terminal: another program (a block of a Rex plugin, say) draws the
+screen and passes on the keys. The screen, the keys and the question before an action are the same code, so both look
+and act the same. It never opens a herdr pane or a Rex block.
+
+One JSON object per line, in UTF-8: what happened on its stdin, the screens on its stdout. Nothing else is on stdout.
+Columns and rows are counted from 0, at the top left. A wide character (Japanese) takes two columns.
+
+### What it reads
+
+| Line | What it is |
+|---|---|
+| `{"type":"size","cols":100,"rows":40}` | The size, at the start and whenever it changes. Nothing is drawn before the first one, and keys before it do nothing. At most 1000 each |
+| `{"type":"key","text":"a"}` | What a key typed, with Shift already in it. An input method can give several characters at once |
+| `{"type":"key","name":"enter"}` | A key without a text: `enter`, `esc`, `tab`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space` |
+| `{"type":"key","text":"s","ctrl":true}` | `ctrl`, `alt` and `shift` go with any key or mouse line. Leave out a key pressed with another one (Command): it would count as the letter |
+| `{"type":"paste","text":"two\nlines"}` | A paste, all of it in one line. Never send a paste as keys |
+| `{"type":"mouse","action":"press","x":4,"y":7}` | A press of the left button |
+| `{"type":"mouse","action":"wheel","x":4,"y":7,"dy":1}` | The wheel, in notches: `dy` above 0 is down, `dx` above 0 is right |
+| `{"type":"end"}` | The same as closing its stdin |
+
+A broken line, and one of a kind it does not know, is skipped.
+
+### What it prints
+
+| Line | What it is |
+|---|---|
+| `{"type":"hello","version":1,"task_rs":"0.4.2"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
+| `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys |
+| `{"type":"end"}` | The last line. With `error` and `help` when it could not start (exit code 1) |
+
+`lines` has one list per row, and a row is a list of spans: `{"text":"#5 Alpha","fg":"green","bold":true}`. A span has
+its text, and only the fields that apply: `fg` and `bg` (`black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`,
+`white`, each also with `bright_` before it, or `#rrggbb`), `bold`, `dim`, `italic`, `underline`, `strikethrough` and
+`reverse` (all `true`). Plain spaces at the end of a row are left out. When the reader is slow, it gets the newest
+screen and not each one before it.
+
+### What is different from a terminal
+
+- `g` does not open Lazygit, which needs a terminal: the bottom row says so.
+- A `y` that came before the question was printed is never an answer, however long nobody read stdout: until then, keys,
+  clicks and pastes are left out. The 0.3 seconds start when it is printed, and again when a larger size shows a
+  question whole that was cut off. Printed is not read: task-rs cannot know when you drew it, so read stdout all the time.
+- When its stdin closes, it ends at once and stops the `gh`, `git` and `task open` it was waiting for. An approval, a
+  send-back or a note under way goes on to its end first, as with `q` (at most about 5 minutes). A text that was not sent is lost
+  without a question. (`q` as a key asks, as in a terminal.) Close its stdin rather than kill it: after a signal, what
+  it was waiting for goes on.
+
+To try it by hand:
+
+```sh
+(echo '{"type":"size","cols":80,"rows":24}'; sleep 1) | task-rs tui --frames
+```
 
 ## Lazygit in a task's worktree (g)
 

@@ -4,13 +4,14 @@
 //! presses `f`, and for the comments of a card opened in the reader and the size of its PR.
 //! It changes nothing itself: the reader's actions run the `task` CLI (actions.rs), after a `y`.
 //! `g` lends the terminal to Lazygit in the selected task's worktree: Lazygit is not read only, the board is.
+//! With `--frames` the same App runs without a terminal, for another program to draw (tui/frames.rs).
 
 use super::actions::{self, next_to_decide, Action, Answer, Ask};
 use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
 use super::markdown::{heading_line, markdown_lines, QUOTE};
 use super::text_box::TextBox;
-use super::{alive, ago, board_config, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
+use super::{alive, ago, board_config, children, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
                                 EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -34,6 +35,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
 use unicode_width::UnicodeWidthStr;
+
+mod frames;
 
 /// Columns in the order a person acts on them: what needs you first.
 const ORDER: [&str; 7] = ["In review", "Blocked", "In progress", "Ready", "wait for merge", "Backlog", "Done"];
@@ -179,7 +182,8 @@ fn open_url(url: &str) -> String {
     } else {
         Command::new("xdg-open")
     };
-    match cmd.arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    // no stdin: with --frames it is where the keys come from
+    match cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(_) => format!("opened {url}"),
         Err(e) => format!("cannot open {url}: {e}"),
     }
@@ -374,7 +378,7 @@ fn git_with(wt: &str, args: &[&str], index: Option<&Path>) -> Option<String> {
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    cmd.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    children::output(&mut cmd).ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// A copy of an index file in the temporary directory, made as a new file: never through a link someone left there.
@@ -1576,6 +1580,23 @@ impl App {
         self.warn(format!("paste ignored: {why}"));
     }
 
+    /// What a person did, from a terminal or from the program that draws the screen (frames.rs).
+    fn take(&mut self, event: Event, events: &mut impl Events) -> std::io::Result<()> {
+        match event {
+            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                let asked = self.ask.is_some();
+                self.press(k, events.waiting()?);
+                while !asked && self.ask.is_some() && events.waiting()? {
+                    events.next()?; // typed or pasted before the question was on the screen
+                }
+            }
+            Event::Paste(text) => self.paste(&text),
+            Event::Mouse(m) => self.mouse(m),
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// A failure in the status line, in yellow.
     fn warn(&mut self, message: String) {
         (self.status, self.alert) = (message, true);
@@ -1644,7 +1665,8 @@ impl App {
             }
             KeyCode::Char('o') => {
                 if let Some(id) = self.focused().map(|t| t.id.clone()) {
-                    self.status = match Command::new(actions::program()).args(["open", &id]).stdin(Stdio::null()).output() {
+                    let mut open = Command::new(actions::program());
+                    self.status = match children::output(open.args(["open", &id]).stdin(Stdio::null())) {
                         Ok(o) => String::from_utf8_lossy(&o.stdout).lines().find(|l| !l.trim().is_empty())
                             .unwrap_or("task open: no output").trim().to_string(),
                         Err(e) => format!("cannot run task open: {e}"),
@@ -2107,6 +2129,26 @@ fn lazygit(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> std::io::
     Ok(())
 }
 
+/// What comes after an event: the rest of a paste that is not marked as one, say.
+trait Events {
+    /// Another one is there already.
+    fn waiting(&mut self) -> std::io::Result<bool>;
+    fn next(&mut self) -> std::io::Result<Event>;
+}
+
+/// The terminal's own.
+struct Keyboard;
+
+impl Events for Keyboard {
+    fn waiting(&mut self) -> std::io::Result<bool> {
+        event::poll(Duration::ZERO)
+    }
+
+    fn next(&mut self) -> std::io::Result<Event> {
+        event::read()
+    }
+}
+
 fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     let mut app = App::new();
     // the terminal reports the wheel and clicks in the reader only: on the board it keeps its own mouse selection
@@ -2124,18 +2166,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         }
         terminal.draw(|f| app.draw(f))?;
         if event::poll(Duration::from_millis(500))? {
-            match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => {
-                    let asked = app.ask.is_some();
-                    app.press(k, event::poll(Duration::ZERO)?);
-                    while !asked && app.ask.is_some() && event::poll(Duration::ZERO)? {
-                        event::read()?; // typed or pasted before the question was on the screen
-                    }
-                }
-                Event::Paste(text) => app.paste(&text),
-                Event::Mouse(m) => app.mouse(m),
-                _ => {}
-            }
+            app.take(event::read()?, &mut Keyboard)?;
         }
         if let Some(id) = app.launch.take() {
             lazygit(terminal, &mut app, &id)?;
@@ -2147,7 +2178,11 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn run() {
+/// `frames`: for another program, without a terminal.
+pub fn run(frames: bool) {
+    if frames {
+        return frames::run();
+    }
     board_config(); // a missing config stops here, before the screen is taken over
     if open_in_herdr_pane() || open_in_rex_block() {
         return;
@@ -3104,6 +3139,39 @@ mod tests {
         let r = app.reader.as_mut().unwrap();
         for (right, url) in [(0, Some(PR)), (cols(PR) as u16 - 1, Some(PR)), (cols(PR) as u16, None)] {
             assert_eq!(r.click(place(&before, PR, right)).as_deref(), url, "{right}");
+        }
+    }
+
+    #[test]
+    fn every_screen_can_be_drawn_at_any_size_for_another_program() {
+        let screens: [(&str, fn(&mut App)); 6] = [ // what each shows, and how to get there
+            (" Board ", |app| app.close()),
+            (" Decide ", |_| {}),
+            ("│ 二行目", |app| type_in(app, "e日本語の行\n二行目")),
+            ("y yes · n or Esc no", |app| {
+                type_in(app, "e日本語の行\n二行目");
+                ctrl(app, 's');
+            }),
+            (" Issue ", |app| type_in(app, "i")),
+            ("失敗した理由", |app| app.notice = Some(Notice { lines: vec!["error: 失敗した理由 ".repeat(9)], ok: false })),
+        ];
+        for (name, prepare) in screens {
+            let mut app = deciding(vec![card(5, "In review"), card(6, "Blocked")]);
+            prepare(&mut app);
+            let mut screen = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            for (cols, rows) in (0..14).flat_map(|c| (0..14).map(move |r| (c, r))).chain([(300, 1), (1, 300), (80, 24)]) {
+                let frame: Value = serde_json::from_str(&frames::draw(&mut app, &mut screen, (cols, rows))).unwrap();
+                assert_eq!((frame["cols"].as_u64(), frame["rows"].as_u64()), (Some(cols.into()), Some(rows.into())));
+                assert_eq!(frame["lines"].as_array().unwrap().len(), rows as usize, "{name} {cols}x{rows}");
+                if let (Some(ask), true) = (&app.ask, cols < 14) {
+                    assert!(!ask.fits, "{cols}x{rows}: a y would count for a question nobody can read");
+                }
+                if (cols, rows) == (80, 24) {
+                    let text: String = frame["lines"].as_array().into_iter().flatten().flat_map(|l| l.as_array().unwrap())
+                        .map(|span| span["text"].as_str().unwrap()).collect();
+                    assert!(text.contains(name), "{name}: {text}");
+                }
+            }
         }
     }
 
