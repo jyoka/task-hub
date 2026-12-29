@@ -46,6 +46,13 @@ ul.checks .md > :last-child { margin-bottom: 0; }
 details { margin: 10px 0; scroll-margin-top: 2em; }
 summary { cursor: pointer; font-weight: 600; }
 .fold { padding-left: 14px; }
+.size, .cut { margin: 2px 0; }
+.size.failed { color: var(--vscode-errorForeground); }
+.cut { color: var(--vscode-charts-yellow); }
+.plus { color: var(--vscode-charts-green); }
+.minus { color: var(--vscode-charts-red); }
+ul.files { list-style: none; margin: 4px 0; padding-left: 0; }
+ul.files code { margin-left: 6px; overflow-wrap: anywhere; }
 .comment { margin: 10px 0; padding-left: 8px; border-left: 2px solid var(--vscode-panel-border); }
 footer {
   position: sticky; bottom: 0; margin-top: 16px; padding: 8px 0 10px;

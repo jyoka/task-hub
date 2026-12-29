@@ -153,6 +153,24 @@ test('task show --json を読む: カード、レポート、コメントの種�
   assert.deepEqual(parseShow(0, '{"body": "x"}'), { reason: 'task show --json の出力にカードがありません' })
 })
 
+test('task show --json --files を読む: 欄がない、読めない形、読めなかった理由、一部だけの一覧', () => {
+  const read = (pr_files: unknown) => {
+    const s = parseShow(0, JSON.stringify({ ...SHOW, pr_files }))
+    assert.ok(!('reason' in s))
+    return s.prFiles
+  }
+  const whole = { pr: 'https://github.com/you/app/pull/41', additions: 120, deletions: 40, changed: 1, truncated: false, error: '',
+    files: [{ path: 'a.py', additions: 120, deletions: 40 }] }
+  const { pr: _, ...kept } = whole
+  assert.deepEqual(read(whole), kept)
+  for (const none of [undefined, null, [], 'x', {}, { ...whole, changed: -1 }]) assert.equal(read(none), undefined)
+  assert.equal(read({ error: 'HTTP 502' })?.error, 'HTTP 502') // whatever else is missing
+  assert.equal(read({ ...whole, truncated: true, changed: 250 })?.truncated, true)
+  // a file it cannot read is left out, and the list then says that it is not all of them
+  const broken = read({ ...whole, changed: 2, files: [...whole.files, { path: 'b.py' }] })
+  assert.deepEqual([broken?.files, broken?.truncated], [whole.files, true])
+})
+
 test('操作: 引数、確かめ、文、どの列で使えるか(task send-back と同じ列)', () => {
   const all: Action[] = ['approve', 'sendBack', 'note', 'retry', 'finish', 'start', 'cancel']
   assert.deepEqual([...new Set([...ACTIONS, ...ROW_ACTIONS])].sort(), [...all].sort())

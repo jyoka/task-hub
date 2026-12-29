@@ -549,11 +549,11 @@ test('素の task を呼ぶコードがない: プロセスを起動するのは
   // the shell only on Windows, for task.cmd (cmd.exe); the arguments are what execTask is given
   assert.deepEqual(calls.filter(c => /^execFile\(WINDOWS \? `"\$\{task\}"` : task, args, \{$/.test(c)).length, 2)
   // and execTask (or the decision view's taskCli, which is execTask) is given only these: list [--max-age 0],
-  // show <id> --json, and argsOf()'s merge <id>, send-back <id> -, comment <id> -, start <id>, done <id>
+  // show <id> --json [--files], and argsOf()'s merge <id>, send-back <id> -, comment <id> -, start <id>, done <id>
   const given = sources.filter(f => f.endsWith('.ts')).flatMap(f =>
     readFileSync(f, 'utf8').match(/\b(?:execTask|taskCli)\((?!args:).*?(?=, (?:TIMEOUT_MS|SHOW_MS|ACTION_MS)\b)/g) ?? [])
   assert.deepEqual(given.sort(), ["execTask(['list', ...(fresh ? ['--max-age', '0'] : [])]",
-    "taskCli(['show', id, '--json']", 'taskCli(argsOf(action, given)', 'taskCli(argsOf(action, t.id)'])
+    "taskCli(['show', id, '--json', ...(files ? ['--files'] : [])]", 'taskCli(argsOf(action, given)', 'taskCli(argsOf(action, t.id)'])
   const report = createRequire(import.meta.url)(join(dir, 'report.js'))
   assert.deepEqual([...report.ACTIONS, ...report.ROW_ACTIONS].map((a: string) => report.argsOf(a, '12')),
     [['start', '12'], ['merge', '12'], ['send-back', '12', '-'], ['comment', '12', '-'], ['start', '12'], ['done', '12'],
@@ -1462,7 +1462,7 @@ const ready = async (b: ReturnType<typeof start>, task: ReturnType<typeof fakeTa
   await b.refresh()
   await eventually(() => task.calls.length === 3, 'read ahead')
   await settle()
-  assert.deepEqual(task.calls.map(c => c.args), ['110', '75', '90'].map(id => ['show', id, '--json']))
+  assert.deepEqual(task.calls.map(c => c.args), ['110', '75', '90'].map(id => ['show', id, '--json', '--files']))
   task.calls.length = 0
 }
 
@@ -1475,7 +1475,7 @@ test('判断の画面: 要対応のカードから開き、task show --json で�
   try {
     await ready(b, task)
     await b.seen.commands.get('taskHub.task.decide')!(cardNode(b, '75'))
-    assert.deepEqual(task.calls, [{ args: ['show', '75', '--json'], ms: 60_000 }])
+    assert.deepEqual(task.calls, [{ args: ['show', '75', '--json', '--files'], ms: 60_000 }])
     const [panel] = b.seen.panels
     assert.equal(panel.viewType, 'taskHub.decide')
     assert.equal(panel.title, '#75 判断')
@@ -1521,7 +1521,7 @@ test('判断の画面: コマンドパレットからは要対応のカードを
     await ready(b, task)
     await b.seen.commands.get('taskHub.task.decide')!()
     assert.deepEqual(offered.map(i => i.label), ['#110 画面, 検索', '#75 Test kiro automation workflow', '#90 merge を待つカード'])
-    assert.deepEqual(task.calls.map(c => c.args), [['show', '110', '--json']])
+    assert.deepEqual(task.calls.map(c => c.args), [['show', '110', '--json', '--files']])
     assert.match(b.seen.panels[0].webview.html, /まだレポートがありません/)
     await b.seen.commands.get('taskHub.task.decide')!('12; rm -rf ~')
     assert.equal(task.calls.length, 1)
@@ -1596,7 +1596,7 @@ test('判断の画面: 承認は確かめてから task merge、やめたら動�
     panel.send({ type: 'act', action: 'approve', text: 'ignored' })
     await eventually(() => task.calls.length === 3 && fresh.length === 3, 'the next card read')
     assert.deepEqual(task.calls[1], { args: ['merge', '75'], ms: 300_000 }) // no text on stdin for an approval
-    assert.deepEqual(task.calls[2].args, ['show', '90', '--json'])
+    assert.deepEqual(task.calls[2].args, ['show', '90', '--json', '--files'])
     assert.equal(panel.posted[1].kind, 'busy')
     assert.equal(panel.posted[1].busy, true)
     assert.deepEqual(fresh, [false, true, false]) // the board again, without --max-age 0: that is the refresh button's only
@@ -1666,7 +1666,7 @@ test('判断の画面: wait for merge の承認は動かさない。動いてい
     panel.send({ type: 'act', action: 'note', text: 'two' }) // pressed again while it runs
     panel.send({ type: 'command', name: 'reload' })
     await settle()
-    assert.deepEqual(task.calls.map(c => c.args), [['show', '90', '--json'], ['comment', '90', '-']])
+    assert.deepEqual(task.calls.map(c => c.args), [['show', '90', '--json', '--files'], ['comment', '90', '-']])
     panel.dispose()
     finish({ exitCode: 1, stdout: 'error: task 90 not found on the board\n', stderr: '' })
     await eventually(() => b.seen.warnings.length === 1)
@@ -1962,7 +1962,7 @@ const heldTask = () => {
   const asked: Array<{ id: string; answer: (ran: unknown) => void }> = []
   const count = { now: 0, most: 0 }
   const exec: Exec = args => {
-    assert.deepEqual([args[0], args[2]], ['show', '--json'])
+    assert.deepEqual([args[0], ...args.slice(2)], ['show', '--json', '--files'])
     count.most = Math.max(count.most, ++count.now)
     return new Promise(resolve => asked.push({ id: args[1], answer: ran => { count.now--; resolve(ran) } }))
   }
@@ -2756,10 +2756,14 @@ test('判断の画面: 失敗した操作より前に始めた読みの答えも
 
 const FULL = REPORT.replace('## Please review', '### Details\n\n細かいこと\n\n## Please review')
   .replace('- 二つ目\n', '- 二つ目\n- three\n- Learning route:\n  - Question: どこ?\n')
-// `task show` of a card whose report has every part, so that every key has something to do.
+// What `task show --json --files` says of a PR.
+const PR_FILES = { pr: 'https://github.com/jyoka/task-hub/pull/36', additions: 120, deletions: 40, changed: 3, truncated: false, error: '',
+  files: [{ path: 'bin/task_hub.py', additions: 100, deletions: 30 }, { path: 'docs/使い方.md', additions: 20, deletions: 0 },
+    { path: 'old.txt', additions: 0, deletions: 10 }] }
+// `task show` of a card whose report has every part, and whose PR could be read, so that every key has something to do.
 const fullOf = (id: string, status: string, over: any = {}): string => {
   const s = JSON.parse(showOf(id, status, '2026-11-03T00:00:00Z'))
-  return JSON.stringify({ ...s, report: FULL, comments: [s.comments[0], { ...s.comments[1], body: FULL }], ...over })
+  return JSON.stringify({ ...s, pr_files: PR_FILES, report: FULL, comments: [s.comments[0], { ...s.comments[1], body: FULL }], ...over })
 }
 const label = (key: string): string => key === ' ' ? 'Space' : key
 const tagsOff = (html: string): string => unesc(html.replace(/<[^>]*>/g, ''))
@@ -2824,15 +2828,16 @@ test('キー: 表の全部の操作が、画面の知らせか画面の中の動
   }
   const table = (pages as any).KEYS.flatMap((r: any) => r.keys.map((k: any) => JSON.stringify([k.key, k.do, k.arg ?? ''])))
   assert.deepEqual([...done].sort(), table.sort(), 'every key of the table was pressed')
-  assert.deepEqual([...new Set(table.map((t: string) => JSON.parse(t)[0]))].sort(), // the design's table, `f` left out
-    ['a', 's', 'm', 'e', 'n', 'N', 'x', 'd', 'L', 'c', 'i', 'l', 'b', 'r', 'j', 'k', ' ', 'g', 'G', '?'].sort())
+  assert.deepEqual([...new Set(table.map((t: string) => JSON.parse(t)[0]))].sort(), // the design's table
+    ['a', 's', 'm', 'e', 'n', 'N', 'x', 'f', 'd', 'L', 'c', 'i', 'l', 'b', 'r', 'j', 'k', ' ', 'g', 'G', '?'].sort())
 })
 
 test('キー: ? の一覧と下の 1 行は、同じ表の、そのカードで使える行から作る。使えない操作のキーは何もしない', async () => {
   const all = (pages as any).KEYS as Array<{ keys: Array<{ key: string }>; does: string; short?: string }>
   const none = { report: '', reported: '', comments: [] }
   for (const [status, over, without] of [
-    ['In review', {}, []], ['wait for merge', {}, ['a']], ['Backlog', { ...none }, ['s', 'n', 'N', 'x', 'd', 'L', 'c']],
+    ['In review', {}, []], ['In review', { pr_files: undefined }, ['f']], ['In review', { pr_files: { ...PR_FILES, files: [], error: 'x' } }, ['f']],
+    ['wait for merge', {}, ['a']], ['Backlog', { ...none }, ['s', 'n', 'N', 'x', 'd', 'L', 'c']],
     ['Ready', {}, ['a', 's', 'n', 'N', 'x', 'd', 'L']], ['In progress', { ...none }, ['a', 's', 'n', 'N', 'x', 'd', 'L', 'c']],
   ] as Array<[string, any, string[]]>) {
     const k = await keyed(status, over)
@@ -2847,7 +2852,7 @@ test('キー: ? の一覧と下の 1 行は、同じ表の、そのカードで�
         rows.filter(r => r.short).map(r => `${keysOf(r).join('/')} ${r.short}`).join(' · '), status)
       assert.deepEqual([...new Set(page.keys.map(x => x.key))], [...new Set(rows.flatMap(r => r.keys.map(x => x.key)))])
       page.posted.length = 0
-      for (const key of [...without, 'f', 'q', 'A', 'Enter']) assert.equal(page.press(key), false, `${status}: ${key}`)
+      for (const key of [...without, 'z', 'q', 'A', 'Enter']) assert.equal(page.press(key), false, `${status}: ${key}`)
       assert.deepEqual(page.posted, [], status)
     } finally {
       k.b.stop()
@@ -3026,6 +3031,145 @@ test('キー: i と l はタブを開き、b は PR(なければ Issue)をブラ
     } finally {
       k.b.stop()
     }
+  }
+})
+
+// ---------- the PR's size and its changed files ----------
+
+const sizeOf = (html: string): string | undefined => html.match(/<p class="size">(.*?)<\/p>/)?.[1]
+const filesOf = (html: string): string | undefined => html.match(/<details data-fold="files".*?<\/details>/s)?.[0]
+
+test('PR の大きさ: 見出しの下に 1 行と、畳んだファイルの一覧を出す。f で開いて畳み、描き直しても開いたまま', async () => {
+  for (const status of ['In review', 'Backlog', 'In progress']) {
+    const k = await keyed(status)
+    try {
+      const html = k.panel.webview.html
+      assert.equal(tagsOff(sizeOf(html)!), '3 files, +120 \u221240', status)
+      assert.ok(html.indexOf('</h1>') < html.indexOf('<p class="size">') && html.indexOf('<p class="size">') < html.indexOf('<main>'))
+      assert.doesNotMatch(filesOf(html)!, /<details[^>]* open/)
+      assert.match(filesOf(html)!, /<summary>変えたファイル 3 個<\/summary>/)
+      assert.deepEqual([...filesOf(html)!.matchAll(/<li>(.*?)<\/li>/g)].map(m => tagsOff(m[1])),
+        ['+100 \u221230 bin/task_hub.py', '+20 \u22120 docs/使い方.md', '+0 \u221210 old.txt'])
+      assert.doesNotMatch(html, /最初の|読めませんでした/)
+      const tab: { state?: any } = {}
+      const page = k.on(tab)
+      const fold = () => page.folds.find(f => f.dataset.fold === 'files')!
+      assert.equal(fold().open, false)
+      page.press('f')
+      assert.equal(fold().open, true)
+      page.fire('toggle') // as the browser tells it
+      assert.equal(k.on(tab).folds.find(f => f.dataset.fold === 'files')!.open, true)
+      page.press('f')
+      assert.equal(fold().open, false)
+    } finally {
+      k.b.stop()
+    }
+  }
+})
+
+test('PR の大きさ: 1 つ、0 個のとき。pr_files がない、読めない形のときは何も出さない', async () => {
+  for (const [files, line, listed] of [
+    [{ ...PR_FILES, changed: 1, additions: 2, deletions: 0, files: [{ path: 'a', additions: 2, deletions: 0 }] }, '1 file, +2 \u22120', true],
+    [{ ...PR_FILES, changed: 0, additions: 0, deletions: 0, files: [] }, '0 files, +0 \u22120', false],
+    [undefined, undefined, false], [null, undefined, false], [{ additions: '1' }, undefined, false],
+  ] as Array<[unknown, string | undefined, boolean]>) {
+    const k = await keyed('In review', { pr_files: files })
+    try {
+      const html = k.panel.webview.html
+      const size = sizeOf(html)
+      assert.equal(size === undefined ? size : tagsOff(size), line)
+      assert.equal(filesOf(html) !== undefined, listed)
+      assert.match(html, /挨拶を足した/)
+      assert.doesNotMatch(html, /PR の大きさ/)
+    } finally {
+      k.b.stop()
+    }
+  }
+})
+
+test('PR の大きさ: 読めなかったときは理由の 1 行だけを出し、レポートとボタンは残る', async () => {
+  const k = await keyed('In review', { pr_files: { pr: PR_FILES.pr, additions: 0, deletions: 0, changed: 0, files: [], truncated: false,
+    error: 'gh pr view timed out after 10s <b>' } })
+  try {
+    const html = k.panel.webview.html
+    assert.match(html, /<p class="size failed">PR の大きさを読めませんでした: gh pr view timed out after 10s &lt;b&gt;<\/p>/)
+    assert.equal(sizeOf(html), undefined) // no "0 files"
+    assert.equal(filesOf(html), undefined)
+    assert.match(html, /挨拶を足した/)
+    assert.deepEqual(buttonsOf(html), ['approve', 'sendBack', 'note'])
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('PR の大きさ: 一覧が全部ではないとき、そう 1 行で出す', async () => {
+  const files = Array.from({ length: 100 }, (_, n) => ({ path: `f${n}.py`, additions: 1, deletions: 0 }))
+  const k = await keyed('In review', { pr_files: { ...PR_FILES, changed: 250, files, truncated: true } })
+  try {
+    const html = k.panel.webview.html
+    assert.match(html, /<p class="cut">一覧は、変えたファイル 250 個のうち最初の 100 個だけです<\/p>/)
+    assert.equal(tagsOff(sizeOf(html)!), '250 files, +120 \u221240')
+    assert.equal(filesOf(html)!.match(/<li>/g)!.length, 100)
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('PR の大きさ: ファイルの名前は、HTML としても Markdown としても解釈されない', async () => {
+  const path = '<img src=x onerror=alert(1)>/</details><script>bad()</script> "q" & **b**.md'
+  const k = await keyed('In review', { pr_files: { ...PR_FILES, changed: 1, files: [{ path, additions: 1, deletions: 2 }] } })
+  try {
+    const html = k.panel.webview.html
+    const row = filesOf(html)!.match(/<li>(.*?)<\/li>/)![1]
+    assert.equal(tagsOff(row), `+1 \u22122 ${path}`)
+    assert.doesNotMatch(html, /<img|bad\(\)<\/script>/)
+    assert.equal(html.match(/<script/g)!.length, 1)
+  } finally {
+    k.b.stop()
+  }
+})
+
+test('PR の大きさ: 古い task が --files を知らなければ、付けずに読み直し、行を出さず、ほかは描く', async () => {
+  const calls: string[][] = []
+  const old: Exec = async args => {
+    calls.push(args)
+    return args.includes('--files')
+      ? { exitCode: 2, stdout: 'error: unknown flag --files for `show`\nhelp: usage: task show <id> [--full | --digest | --json]\n', stderr: '' }
+      : answered(args[1])
+  }
+  const b = start(async () => boardOf([['75', 'In review']]), NO_FILES, memento(), old)
+  const both = [['show', '75', '--json', '--files'], ['show', '75', '--json']]
+  try {
+    await b.refresh()
+    await eventually(() => calls.length === 2, 'read ahead')
+    assert.deepEqual(calls.splice(0), both)
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    const [panel] = b.seen.panels
+    assert.deepEqual(calls.splice(0), both)
+    assert.match(panel.webview.html, /挨拶を足した/)
+    assert.deepEqual(buttonsOf(panel.webview.html), ['approve', 'sendBack', 'note'])
+    assert.doesNotMatch(panel.webview.html, /class="size|data-fold="files"|読めませんでした|読み直せませんでした|unknown flag/)
+    panel.send({ type: 'command', name: 'reload' })
+    await eventually(() => calls.length === 2, 'read again')
+    assert.deepEqual(calls, both)
+  } finally {
+    b.stop()
+  }
+})
+
+test('PR の大きさ: ほかの失敗では、--files なしで読み直さない', async () => {
+  const calls: string[][] = []
+  const b = start(async () => boardOf([['75', 'Ready']]), NO_FILES, memento(), async args => {
+    calls.push(args)
+    return { exitCode: 1, stdout: 'error: HTTP 502\n', stderr: '' }
+  })
+  try {
+    await b.refresh()
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    assert.deepEqual(calls, [['show', '75', '--json', '--files']])
+    assert.match(b.seen.panels[0].webview.html, /読めませんでした: HTTP 502/)
+  } finally {
+    b.stop()
   }
 })
 
