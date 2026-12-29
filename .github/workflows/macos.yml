@@ -28,6 +28,7 @@ jobs:
       # docs only (tests/ci/scope.py): the docs tests instead of the rest, in this same job, so that the check `test`
       # the merge queue waits for reports either way. Not a job of its own that this one needs: a job skipped because
       # the one it needs failed counts as passed. A push to main always runs everything
+      # rust only (rust/, tests/test_task_rs.py, and docs): cargo, and the task-rs and docs tests, in the same way
       - name: What the change touches
         id: scope
         env:
@@ -36,7 +37,7 @@ jobs:
           mkdir -p evidence
           python3 tests/ci/scope.py "$CI_DIFF_BASE" | tee evidence/scope.log
       - uses: actions/setup-node@v4
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust_only != 'true'
         with:
           node-version: "24"
       - name: Rust toolchain
@@ -64,14 +65,14 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml --locked
       # before the Python suite, whose test_durable_runner_* run it under task-hub once it is installed and built
       - name: Durable runner (experiment)
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust_only != 'true'
         working-directory: durable
         run: |
           npm ci --ignore-scripts
           npm test 2>&1 | tee ../evidence/durable.log
       # 4 at a time, not run.py's 2 (kept for a person's Mac): the tests mostly wait on subprocesses (CONTRIBUTING.md)
       - name: Full Python suite, including CLI and PTY integration tests
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust_only != 'true'
         run: |
           echo "CPUs: $(sysctl -n hw.ncpu)" | tee evidence/python.log
           python3 tests/run.py -j 4 2>&1 | tee -a evidence/python.log
@@ -80,8 +81,13 @@ jobs:
         run: |
           names=$(python3 tests/ci/scope.py --tests)
           python3 tests/run.py -j 4 $names 2>&1 | tee evidence/python.log
+      - name: Task-rs and docs tests only (tests/test_task_rs.py, and the docs tests above)
+        if: steps.scope.outputs.rust_only == 'true'
+        run: |
+          names=$(python3 tests/ci/scope.py --tests rust)
+          python3 tests/run.py -j 4 $names 2>&1 | tee evidence/python.log
       - name: Kiro board extension
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust_only != 'true'
         working-directory: kiro/board-extension
         run: npm test 2>&1 | tee ../../evidence/extension.log
       - name: Python lint
