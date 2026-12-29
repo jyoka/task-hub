@@ -1380,6 +1380,20 @@ impl App {
         self.reader = Some(r);
     }
 
+    /// To this card on the board, or into it as Enter does: another program's word for it (frames.rs). Not while the
+    /// person writes or is asked something, and not to a card that is not there.
+    fn go(&mut self, id: &str, open: bool) {
+        let at = self.board.iter().position(|t| t.id == id);
+        if let Some(i) = at.filter(|_| !self.writing && self.ask.is_none()) {
+            self.close();
+            self.selected.select(Some(i));
+            self.details = 0;
+            if open {
+                self.read(self.current().map_or(View::Issue, Reader::first_view));
+            }
+        }
+    }
+
     /// Back to the overview, on the reader's card while it is on the board.
     fn close(&mut self) {
         self.writing = false;
