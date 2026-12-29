@@ -23,7 +23,14 @@ export type Card = {
   id: string; title: string; status: string; repo: string; base: string; agent: string; url: string; pr: string
   waitsFor: string
 }
-export type Shown = { task: Card; body: string; report: string; reported: string; comments: Comment[] }
+// The size of the card's PR and the files it changes (`--files`). `error`: why it could not be read; the rest is then empty.
+// `truncated`: `files` is not all `changed` of them (gh gives the first 100).
+export type PrFiles = {
+  additions: number; deletions: number; changed: number; files: Array<{ path: string; additions: number; deletions: number }>
+  truncated: boolean; error: string
+}
+// `prFiles`: none for a card without a PR, or from a `task` that does not know --files.
+export type Shown = { task: Card; body: string; report: string; reported: string; comments: Comment[]; prFiles?: PrFiles }
 
 const kindOf = (body: string): Kind => {
   const head = body.trimStart()
@@ -33,7 +40,24 @@ const str = (v: unknown): string => typeof v === 'string' ? v : typeof v === 'nu
 const obj = (v: unknown): Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
   ? v as Record<string, unknown> : {}
 
-// `task show <id> --json`'s output, or why it is not one. A `task` from before the flag says so on stdout and exits 2.
+const count = (v: unknown): number | undefined => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined
+
+// `pr_files`, or undefined when it is not there or not in the form it should have. A file that cannot be read is left out.
+const parsePrFiles = (v: unknown): PrFiles | undefined => {
+  const o = obj(v)
+  const error = str(o.error)
+  const [additions, deletions, changed] = [count(o.additions), count(o.deletions), count(o.changed)]
+  if (error !== '') return { additions: 0, deletions: 0, changed: 0, files: [], truncated: false, error }
+  if (additions === undefined || deletions === undefined || changed === undefined) return undefined
+  const files = (Array.isArray(o.files) ? o.files : []).flatMap(f => {
+    const { path, additions: plus, deletions: minus } = obj(f)
+    const [p, m] = [count(plus), count(minus)]
+    return typeof path === 'string' && p !== undefined && m !== undefined ? [{ path, additions: p, deletions: m }] : []
+  })
+  return { additions, deletions, changed, files, truncated: o.truncated === true || files.length < changed, error }
+}
+
+// `task show <id> --json [--files]`'s output, or why it is not one. A `task` from before the flag says so on stdout and exits 2.
 export const parseShow = (exitCode: number, stdout: string): Shown | { reason: string; old?: boolean } => {
   if (exitCode !== 0) {
     const old = /unknown flag --json/.test(stdout)
@@ -49,6 +73,7 @@ export const parseShow = (exitCode: number, stdout: string): Shown | { reason: s
   }
   const t = obj(data.task)
   if (str(t.id) === '') return { reason: 'task show --json の出力にカードがありません' }
+  const prFiles = parsePrFiles(data.pr_files)
   const comments = (Array.isArray(data.comments) ? data.comments : []).map(c => {
     const o = obj(c)
     return { author: str(o.author), createdAt: str(o.createdAt), body: str(o.body), kind: kindOf(str(o.body)) }
@@ -56,7 +81,7 @@ export const parseShow = (exitCode: number, stdout: string): Shown | { reason: s
   return {
     task: { id: str(t.id), title: str(t.title), status: str(t.status), repo: str(t.repo), base: str(t.base),
       agent: str(t.agent), url: str(t.url), pr: str(t.pr), waitsFor: str(t.waits_for) },
-    body: str(data.body), report: str(data.report), reported: str(data.reported), comments,
+    body: str(data.body), report: str(data.report), reported: str(data.reported), comments, ...(prFiles ? { prFiles } : {}),
   }
 }
 
@@ -156,8 +181,6 @@ const splitReview = (text: string): [string[], string] => {
   }
   return [out, route]
 }
-
-const count = (v: unknown): number | undefined => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined
 
 const parseVerdict = (review: string): Verdict | undefined => {
   const line = review.split('\n').reverse().map(l => l.trim())

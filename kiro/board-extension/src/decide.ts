@@ -1,6 +1,6 @@
 // The decision view: one editor tab (a Webview) that shows one card at a time, in the order task-gpui shows it, with the
 // Please review ticks kept on this machine, a comment box, and the actions of the card's column. It reads the card with
-// `task show <id> --json` and acts with `task merge`, `task start`, `task send-back`, `task comment` and `task done`: all the
+// `task show <id> --json --files` and acts with `task merge`, `task start`, `task send-back`, `task comment` and `task done`: all the
 // logic stays in bin/task, this only runs it and shows what it printed. After an action that worked it goes on to the next
 // card that waits on you. src/report.ts splits the report; src/page.ts writes the page.
 // What a card's `task show` said last is kept in memory (never in a file) and shown at once while it is read again; the
@@ -109,14 +109,22 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
 
   const ticks = () => asTicks(context.globalState.get(TICKS_KEY))
 
-  // `task show <id> --json`: its answer, kept as the card's copy unless a read that began later has answered already, or
+  // Without --files when `bin/task` is older than the flag (it exits 2 on an unknown flag): then the PR's size is not shown.
+  const runShow = (id: string, files: boolean): Promise<Ran> =>
+    taskCli(['show', id, '--json', ...(files ? ['--files'] : [])], SHOW_MS)
+  const askShow = async (id: string): Promise<Ran> => {
+    const ran = await runShow(id, true)
+    return 'exitCode' in ran && ran.exitCode === 2 && ran.stdout.includes('unknown flag --files') ? runShow(id, false) : ran
+  }
+
+  // `task show`: its answer, kept as the card's copy unless a read that began later has answered already, or
   // the card was acted on since it began. A read of the card that is running and began after read number `after`, and
   // after the card's last action, is used instead of another one.
   const read = (id: string, after: number): Promise<Copy | Failed> => {
     const now = running.get(id)
     if (now && now.n > after && !stale(id, now.n)) return now.got
     const n = ++reads
-    const got = taskCli(['show', id, '--json'], SHOW_MS).catch((e: unknown) => ({ reason: String(e) })).then(ran => {
+    const got = askShow(id).catch((e: unknown) => ({ reason: String(e) })).then(ran => {
       if (running.get(id)?.n === n) running.delete(id)
       const shown = 'reason' in ran ? ran : parseShow(ran.exitCode, ran.stdout)
       if ('reason' in shown) return { reason: shown.reason, n }

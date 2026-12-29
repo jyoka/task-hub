@@ -134,8 +134,8 @@ Claude Code の mod と Kiro の拡張は、窓ごとに 1 分おきに `task li
 - task-hub がボードを変えたとき(開始、移動、`task new`、`task done` など)は、それより前に読んだボードを使いません。
   変更はすぐに出ます。GitHub の画面で動かしたカードやマージで閉じた Issue は、最大 90 秒遅れて出ます
 - mod と拡張の「今すぐ更新」ボタンは `--max-age 0` で読みます
-- 共有するのはボードだけです。Kiro の拡張は、判断を待つカードが増えたか列が変わると、窓ごとに `task show <番号> --json` で
-  その Issue を 1 回読んでおきます([kiro-ide.md](kiro-ide.md#カードを判断する承認差し戻しメモもう一度完了にする))
+- 共有するのはボードだけです。Kiro の拡張は、判断を待つカードが増えたか列が変わると、窓ごとに `task show <番号> --json --files` で
+  その Issue と PR を 1 回読んでおきます([kiro-ide.md](kiro-ide.md#カードを判断する承認差し戻しメモもう一度完了にする))
 - Project の id と欄の id は `~/.local/state/task-hub/board-meta.json` に 1 時間取っておきます。ボードで欄や選択肢の名前を
   変えたら、`task list --max-age 0` で読み直します
 

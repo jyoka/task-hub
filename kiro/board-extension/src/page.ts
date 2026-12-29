@@ -1,7 +1,7 @@
 // The decision view's HTML, without `vscode`: src/decide.ts gives it what `task show --json` printed, split, and the
 // Markdown already turned into HTML (by the IDE's Markdown extension, else shown as text). The page loads only the
 // script and style shipped in media/ (CSP); its links go through the extension, which opens https ones in the browser.
-import type { Action, Report, Shown } from './report.ts'
+import type { Action, PrFiles, Report, Shown } from './report.ts'
 import { ACTIONS, applies, buttonLabel, decidable, opensDecision, shows, takesText } from './report.ts'
 
 export type Result = { kind: 'done' | 'failed' | 'notrun' | 'busy'; text: string }
@@ -73,6 +73,18 @@ const readLine = (p: Page): string => p.trouble
   ? `<p class="read failed">${esc(p.readAt)} に読んだもの · 読み直せませんでした: ${esc(p.trouble)}</p>`
   : `<p class="read">${esc(p.readAt)} に読んだ${p.reading ? 'もの · 読み直しています' : ''}</p>`
 
+// ---------- the PR's size and the files it changes ----------
+
+const plusMinus = (x: { additions: number; deletions: number }): string =>
+  `<span class="plus">+${x.additions}</span> <span class="minus">\u2212${x.deletions}</span>` // a minus sign, as task-gpui
+// `3 files, +120 −40` in task-gpui's words, or why there is none; then, when the list under it is not all, that.
+const sizeLines = (f: PrFiles | undefined): string => !f ? ''
+  : f.error !== '' ? `<p class="size failed">PR の大きさを読めませんでした: ${esc(f.error)}</p>\n`
+  : `<p class="size">${f.changed} ${f.changed === 1 ? 'file' : 'files'}, ${plusMinus(f)}</p>\n${f.truncated
+    ? `<p class="cut">一覧は、変えたファイル ${f.changed} 個のうち最初の ${f.files.length} 個だけです</p>\n` : ''}`
+const fileList = (f: PrFiles | undefined): string => !f || f.files.length === 0 ? ''
+  : `<ul class="files">${f.files.map(x => `<li>${plusMinus(x)} <code>${esc(x.path)}</code></li>`).join('')}</ul>`
+
 // ---------- the keys ----------
 
 // What each key of the view does: the one table that the page carries as JSON (media/decide.js looks a pressed key up in
@@ -82,7 +94,7 @@ const readLine = (p: Page): string => p.trouble
 export type Key =
   | { key: string; do: 'act'; arg: Action } // asks first, also for a note: one letter is easily hit by mistake
   | { key: string; do: 'command'; arg: 'goal' | 'log' | 'browser' | 'reload' }
-  | { key: string; do: 'fold'; arg: 'details' | 'route' | 'comments' }
+  | { key: string; do: 'fold'; arg: 'files' | 'details' | 'route' | 'comments' }
   | { key: string; do: 'scroll'; arg: 'down' | 'up' | 'page' | 'top' | 'end' }
   | { key: string; do: 'item'; arg: 'next' | 'previous' }
   | { key: string; do: 'tick' | 'box' | 'keys' }
@@ -95,6 +107,7 @@ export const KEYS: KeyRow[] = [
   { keys: [{ key: 'e', do: 'box' }], does: 'コメント欄に書く(Esc で出る。文は残る)', short: '書く' },
   { keys: [{ key: 'n', do: 'item', arg: 'next' }, { key: 'N', do: 'item', arg: 'previous' }], does: '次、前のチェックの項目', short: '項目' },
   { keys: [{ key: 'x', do: 'tick' }], does: 'その項目のチェックを付ける、外す', short: 'チェック' },
+  { keys: [{ key: 'f', do: 'fold', arg: 'files' }], does: '変えたファイルの一覧を開く、畳む' },
   { keys: [{ key: 'd', do: 'fold', arg: 'details' }], does: 'Details を開く、畳む' },
   { keys: [{ key: 'L', do: 'fold', arg: 'route' }], does: 'Learning route を開く、畳む' },
   { keys: [{ key: 'c', do: 'fold', arg: 'comments' }], does: 'コメントを開く、畳む' },
@@ -148,6 +161,7 @@ export const page = (p: Page, render: Render, a: Assets): string => {
   const t = shown.task
   const md = (s: string): string => s.trim() === '' ? '' : `<div class="md">${clean(render(s))}</div>`
   const parts = partsOf(shown)
+  const files = fileList(shown.prFiles)
   const head = `${flashLine(p.flash)}<header>
 <h1>#${esc(t.id)} ${esc(t.title)}</h1>
 ${cardLine(t)}
@@ -155,7 +169,7 @@ ${opensDecision(t.status) ? leftLine(p.left) : ''}${readLine(p)}
 <p class="links">${[link(t.url, 'Issue'), link(t.pr || r.pr, 'PR')].filter(s => s).join(' · ')}
 <span class="tools"><button data-cmd="reload" title="task show をもう一度">読み直す</button><button data-cmd="goal">Goal</button><button data-cmd="changes">変更</button><button data-cmd="log">ログ</button></span></p>
 ${parts.report ? verdictLine(r) : ''}
-</header>`
+${sizeLines(shown.prFiles)}${fold('files', `変えたファイル ${shown.prFiles?.changed} 個`, files)}</header>`
   const review = r.review.length === 0 ? '' : `<ul class="checks">${r.review.map((item, i) =>
     `<li><label><input type="checkbox" data-item="${i}"${p.ticked.includes(item) ? ' checked' : ''}><div class="md">${clean(render(item))}</div></label></li>`).join('')}</ul>`
   const comments = parts.comments.map(c => `<article class="comment ${c.kind}"><p class="who">${esc(c.author || '?')} · ${esc(c.createdAt)}${c.kind === 'human' ? '' : ` · ${c.body === shown.report ? 'レポート' : c.kind === 'report' ? '前のレポート' : 'replanner'}`}</p>${md(c.body)}</article>`).join('')
@@ -172,7 +186,7 @@ ${parts.report ? verdictLine(r) : ''}
   const route = md(r.learningRoute)
   const rows = rowsFor(k => k.do === 'act' ? applies(k.arg, t.status, t.pr || r.pr)
     : k.do === 'item' || k.do === 'tick' ? parts.report && r.review.length > 0
-    : k.do === 'fold' ? (k.arg === 'comments' ? comments : parts.report ? { details, route }[k.arg] : '') !== ''
+    : k.do === 'fold' ? (k.arg === 'files' ? files : k.arg === 'comments' ? comments : parts.report ? { details, route }[k.arg] : '') !== ''
     : k.do === 'command' && k.arg === 'browser' ? browserUrl(shown, r) !== '' : true)
   const needText = ACTIONS.filter(act => takesText(act) && shows(act, t.status, t.pr || r.pr)).map(buttonLabel).join('と')
   return `<!DOCTYPE html>

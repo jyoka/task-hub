@@ -155,6 +155,9 @@ BALANCE_SECONDS = int(os.environ.get("TASK_BALANCE_SECONDS") or 60)  # tests: a 
 # the longest one call of gh, or of git to GitHub, may take before it is stopped and reported as an error: a
 # connection lost while the machine slept leaves them waiting for good (tests: a few seconds)
 NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
+# the same for the PR's size in `task show --json --files`: only an extra to the card, which must not wait for it until
+# the Kiro extension gives up on the whole command (60 seconds)
+PR_SECONDS = float(os.environ.get("TASK_PR_SECONDS") or 10)
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
@@ -346,7 +349,7 @@ def home(p):
 
 
 class NetTimeout(RuntimeError):
-    """A gh or git call to GitHub that got no answer in NET_SECONDS. Its write may have reached GitHub all the same:
+    """A gh or git call to GitHub that got no answer in time (NET_SECONDS). Its write may have reached GitHub all the same:
     a caller that would block a card for an error must leave the card as it is, and the next check reads the state."""
 
 
@@ -1450,9 +1453,9 @@ BOARD_CHANGES = {("project", "item-edit"), ("project", "item-add"), ("project", 
                  ("issue", "reopen"), ("issue", "delete")}
 
 
-def gh(*args):
+def gh(*args, timeout=None):
     try:
-        r = run(GH, *args, timeout=NET_SECONDS)
+        r = run(GH, *args, timeout=timeout or NET_SECONDS)
     except FileNotFoundError:
         raise RuntimeError(f"gh not found ({GH})") from None
     finally:  # every board change goes through here; stamped even on a failure, which may have changed it anyway
@@ -1464,8 +1467,8 @@ def gh(*args):
     return r.stdout
 
 
-def gh_json(*args):
-    return json.loads(gh(*args) or "null")
+def gh_json(*args, **kw):
+    return json.loads(gh(*args, **kw) or "null")
 
 
 ADD_BLOCKED_BY = """mutation($issue: ID!, $blocker: ID!) {
@@ -9232,10 +9235,11 @@ def cmd_show(a):
 
 def pr_diff(url):
     """How big the PR is and which files it changes, for `task show --json --files`. Never raises: a PR that cannot be
-    read is no reason not to show the card, so "error" says why and the rest stays empty."""
+    read, or gives no answer in PR_SECONDS, is no reason not to show the card, so "error" says why and the rest stays
+    empty."""
     found = {"pr": url, "additions": 0, "deletions": 0, "changed": 0, "files": [], "truncated": False, "error": ""}
     try:
-        d = gh_json("pr", "view", url, "--json", "files,additions,deletions,changedFiles")
+        d = gh_json("pr", "view", url, "--json", "files,additions,deletions,changedFiles", timeout=PR_SECONDS)
         files = [{k: f[k] for k in ("path", "additions", "deletions")} for f in d["files"] or []]
         return {**found, "additions": d["additions"], "deletions": d["deletions"], "changed": d["changedFiles"],
                 "files": files, "truncated": d["changedFiles"] > len(files)}  # gh gives the first 100 files only

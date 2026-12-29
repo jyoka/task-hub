@@ -9571,6 +9571,24 @@ wait
                 self.assertEqual(shown["pr_files"], nothing)
                 self.assertIn("Done.", shown["report"])
 
+    def test_show_files_shows_the_card_soon_when_the_pr_read_never_answers(self):
+        for name, run in (("read beside the Issue", True), ("read after the Issue", False)):
+            with self.subTest(name):
+                tid = self.card_with_pr([("a.py", 1, 0)], run=run, report=f"## Report\n\nDone.\n\nPR: {self.PR}")
+                (self.root / "hang-hits.txt").unlink(missing_ok=True)
+                self.hanging_gh("pr view")
+                self.env.update(TASK_NET_SECONDS="20", TASK_PR_SECONDS="1")
+                shown = json.loads(self.task("show", tid, "--json", "--files"))  # exit code 0
+                self.assertEqual(shown["pr_files"], {"pr": self.PR, "additions": 0, "deletions": 0, "changed": 0, "files": [],
+                                                     "truncated": False, "error": "hanggh pr view timed out after 1s"})
+                self.assertIn("Done.", shown["report"])
+                self.assertTrue(shown["body"])
+                pids = self.hung_pids()
+                self.assertTrue(pids)
+                self.wait_for(lambda: all(process_gone(p) for p in pids), what=lambda: f"hung gh {pids} to be gone")
+        del self.env["TASK_PR_SECONDS"]
+        self.assertEqual(self.load_bin().PR_SECONDS, 10)  # far below the 60 seconds the Kiro extension waits for `task show`
+
     def test_show_files_says_when_the_pr_has_more_files_than_gh_gives(self):
         files = [(f"f{n}.py", 1, 0) for n in range(100)]
         for changed, truncated in ((100, False), (101, True)):
