@@ -20,9 +20,10 @@ screens of a made-up board, drawn by Chrome (the left one from what `task-rs tui
    had 1.0.1, and only `snapshot` (frequent, likely unstable builds) had 1.1.0-preview.4. In the command palette choose
    Change Update Channel, then Restart Server. **Finish what runs inside Rex first: a restart ends it.**
    `rex server status` shows the version that runs.
-2. Install task-rs, `task-rs-v0.4.3` or later ([how](../rust/README.md#install-the-binary-no-rust-needed)): earlier
-   ones have no `tui --frames`. Or [build it](../rust/README.md#build-from-source) and give its path in step 4. With
-   one that is too old, the block says so.
+2. Install task-rs, a version with `tui --frames`. **`task-rs-v0.4.2` does not have it yet:** use a newer release
+   ([how to install it](../rust/README.md#install-the-binary-no-rust-needed)), or, until there is one,
+   [build it](../rust/README.md#build-from-source) and give its path in step 4. With one
+   that is too old, the block says so.
 3. Link this folder into Rex's config, from the task-hub clone you want to use:
 
    ```sh
