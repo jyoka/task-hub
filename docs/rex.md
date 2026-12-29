@@ -92,7 +92,7 @@ Rex のペインで `task new`(エージェントの `/task`、`/chief` も同�
 - task-rs は別に入れます([rust/README.md](../rust/README.md#install-the-binary-no-rust-needed))
 - Rex の中のエージェントには「`task-rs tui` を動かして」と頼めます。端末のないところから起動すると、エージェントの block の右に自分で開きます。
   開かせないときは `TASK_REX=0` を付けます。`task-rs-v0.4.0` 以降のバイナリで使えます
-- block は試作で、Rex Server 1.1(今はプレビュー版だけ)と、`tui --frames` のある task-rs(`task-rs-v0.4.2` より新しい版)が要ります。
+- block は試作で、Rex Server 1.1(今はプレビュー版だけ)と、`tui --frames` のある task-rs(`task-rs-v0.4.3` 以降)が要ります。
   足りないときは、block に理由と直し方が出ます。Lazygit(`g`)は端末が要るので、block では開きません。入れ方、外し方は
   [rex/README.md](../rex/README.md) にあります
 
