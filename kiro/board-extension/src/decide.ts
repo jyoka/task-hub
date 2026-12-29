@@ -212,10 +212,11 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     void readAhead()
   }
 
-  const status = (o: Open, r: Result, clear = false): void => {
+  // `clear`: the box's text was sent. `focus`: a modal was just answered, and the page takes the focus back.
+  const status = (o: Open, r: Result, { clear = false, focus = false } = {}): void => {
     o.result = r
     void inTab(o)?.panel.webview.postMessage({ type: 'status', card: o.id, kind: r.kind, label: KIND_LABEL[r.kind], text: r.text, busy: o.busy,
-      clear, ...(clear ? { sent: o.sent } : {}) }).then(undefined, () => {})
+      clear, ...(clear ? { sent: o.sent } : {}), ...(focus ? { focus } : {}) }).then(undefined, () => {})
   }
 
   type Follow = (() => Promise<void>) | undefined | void
@@ -269,16 +270,17 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
       return status(o, { kind: 'notrun', text: `${label}: コメント欄が空です` })
     }
     const line = commandLine(action, t.id)
-    if (ask || confirms(action)) {
+    const asks = ask || confirms(action)
+    if (asks) {
       const yes = yesOf(action)
       const answer = await vscode.window.showWarningMessage(question(action, t.id, t.title),
         { modal: true, detail: takesText(action) ? `${line}\n\n${text}` : line }, yes)
-      if (answer !== yes) return status(o, { kind: 'notrun', text: `${label}: やめました` })
+      if (answer !== yes) return status(o, { kind: 'notrun', text: `${label}: やめました` }, { focus: true })
       if (o.busy) return
     }
     o.busy = true
     const order = (board ?? []).map(c => c.id) // the board on screen: the action moves the card in it
-    status(o, { kind: 'busy', text: line })
+    status(o, { kind: 'busy', text: line }, { focus: asks })
     const ran = await taskCli(argsOf(action, t.id), ACTION_MS, takesText(action) ? text : undefined)
       .catch((e: unknown) => ({ reason: String(e) }))
     o.busy = false
@@ -298,7 +300,7 @@ export const registerDecide = (context: vscode.ExtensionContext, cards: () => Ca
     ended(o.id, action)
     const done = [`✓ #${t.id} ${label}: 済み`, started(action, ran)].filter(x => x !== '').join(' · ')
     if (here && !opensDecision(t.status)) { // a note on a card not to decide: stay, with the note among its comments
-      status(o, { kind: 'done', text: `${line}\n${said(action, ran)}`.trim() }, clear)
+      status(o, { kind: 'done', text: `${line}\n${said(action, ran)}`.trim() }, { clear })
       return async () => { await Promise.all([reread(o.id), load(o, 0)]) }
     }
     o.result = undefined

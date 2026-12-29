@@ -166,7 +166,7 @@
     })
   }
 
-  // {type: 'status', card, kind: 'busy' | 'done' | 'failed' | 'notrun', label, text, busy, clear, sent}
+  // {type: 'status', card, kind: 'busy' | 'done' | 'failed' | 'notrun', label, text, busy, clear, sent, focus}
   // {type: 'left', card, text}: how many other cards wait for a decision now
   window.addEventListener('message', e => {
     const m = e.data
@@ -174,6 +174,9 @@
     const left = document.getElementById('left')
     if (m.type === 'left' && left) left.textContent = m.text
     if (m.type !== 'status' || !result) return
+    // Right after a modal's answer: VS Code gives the focus back to the Webview, but not always to this page in it, and the
+    // keys would do nothing until a click.
+    if (m.focus) window.focus()
     result.className = `result ${m.kind}`
     result.textContent = ''
     const kind = document.createElement('span')

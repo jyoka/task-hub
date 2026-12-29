@@ -1735,7 +1735,7 @@ test('判断の画面: 承認は確かめてから task merge、やめたら動�
     panel.send({ type: 'act', action: 'approve', text: '' })
     await eventually(() => panel.posted.length === 1)
     assert.deepEqual(b.seen.asked, [{ text: '#75 Test kiro automation workflow を承認しますか?', detail: 'task merge 75', choices: ['承認する'] }])
-    assert.deepEqual(panel.posted[0], { type: 'status', card: '75', kind: 'notrun', label: '動かしていません', text: '承認: やめました', busy: false, clear: false })
+    assert.deepEqual(panel.posted[0], { type: 'status', card: '75', kind: 'notrun', label: '動かしていません', text: '承認: やめました', busy: false, clear: false, focus: true })
     assert.equal(task.calls.length, 1)
     b.seen.answers.push('承認する')
     task.acted = { exitCode: 0, stdout: 'merge:\n  id: 75\n  position: 1\n', stderr: '' }
@@ -1745,6 +1745,7 @@ test('判断の画面: 承認は確かめてから task merge、やめたら動�
     assert.deepEqual(task.calls[2].args, ['show', '90', '--json', '--files'])
     assert.equal(panel.posted[1].kind, 'busy')
     assert.equal(panel.posted[1].busy, true)
+    assert.equal(panel.posted[1].focus, true)
     assert.deepEqual(fresh, [false, true, false]) // the board again, without --max-age 0: that is the refresh button's only
     assert.match(panel.webview.html, /✓ #75 承認: 済み</)
   } finally {
@@ -2390,6 +2391,32 @@ const openPage = (html: string, tab: { state?: any; y?: number }, max = Infinity
       fire('selectionchange')
     } }
 }
+
+// VS Code gives the focus back to the Webview after a modal, but not always to the page in it (test/host/decide.mjs saw it).
+test('判断の画面: 確かめに答えたあと、ページがフォーカスを取り戻す。確かめのない知らせでは取らない', async () => {
+  const task = fakeTask(() => showOf('75', 'In review', '2026-11-03T00:00:00Z'))
+  const b = start(listRun, NO_FILES, memento(), task.exec)
+  try {
+    await ready(b, task)
+    await b.seen.commands.get('taskHub.task.decide')!('75')
+    const panel = b.seen.panels[0]
+    const p = openPage(panel.webview.html, {})
+    let taken = 0
+    p.window.focus = () => { taken++ }
+    b.seen.answers.push(undefined) // Esc
+    panel.send({ type: 'act', action: 'approve', text: '' })
+    await eventually(() => panel.posted.length === 1)
+    p.fire('message', { data: panel.posted[0] })
+    assert.equal(taken, 1)
+    panel.send({ type: 'act', action: 'note', text: '' }) // told at once, nothing asked
+    await eventually(() => panel.posted.length === 2)
+    p.fire('message', { data: panel.posted[1] })
+    assert.equal(panel.posted[1].text, 'メモ: コメント欄が空です')
+    assert.equal(taken, 1)
+  } finally {
+    b.stop()
+  }
+})
 
 test('判断の画面: 描き直しても、同じカードなら文、カーソル、位置、開いた節が残り、別のカードには混ざらない。送った文は戻らない', async () => {
   const task = fakeTask(id => showOf(id, id === '111' ? 'Ready' : 'In review', '2026-11-03T00:00:00Z'))
