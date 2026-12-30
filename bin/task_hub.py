@@ -11715,7 +11715,16 @@ class Change:
     def cards(self):
         """{part: the number of its card}, as the last start noted them."""
         m = self.last("start")
-        found = (w.partition("=") for w in (m[1][1:] if m else []))
+        return self.noted(m[1]) if m else {}
+
+    @property
+    def spenders(self):
+        """The same, of every start: what a card used stays used when its repo is no longer part of the change."""
+        return {part: number for kind, words, _ in self.marks if kind == "start" for part, number in self.noted(words).items()}
+
+    @staticmethod
+    def noted(words):
+        found = (w.partition("=") for w in words[1:])
         return {part.replace(":", " "): number for part, _, number in found if number.isdigit()}
 
     @property
@@ -11735,8 +11744,10 @@ class Change:
 
     @property
     def cleaned(self):
-        """Whether the owner said, for this version, that nobody uses the old form any more."""
-        return any(kind == "clean" and words[:1] == [self.version] for kind, words, _ in self.marks)
+        """Whether the owner said, for this version, that nobody uses the old form any more. A start after that takes it
+        back: it goes on with other cards, or after a stop, and what was said did not cover them."""
+        m = self.last("start", "clean")
+        return bool(m and m[0] == "clean" and m[1][:1] == [self.version])
 
     def person(self, key):
         """The login on the owner: or tie-break: line, "" for none."""
@@ -12238,8 +12249,8 @@ def change_merge(change, part):
 def change_used(change, of=None):
     """What the runs of the change's cards used so far on this machine, {seconds, tokens}: METRICS, and what the runs
     still going (or cut short) noted. of: only these cards."""
-    ids, used = set(of or change.cards.values()), {"seconds": 0, "tokens": 0}
-    repos = {change.repo.lower(), *(p.partition(" ")[2].lower() for p in change.cards)}
+    ids, used = set(of or change.spenders.values()), {"seconds": 0, "tokens": 0}
+    repos = {change.repo.lower(), *(p.partition(" ")[2].lower() for p in change.spenders)}
     for r in jsonl(METRICS):
         if str(r.get("id")) in ids and (r.get("repo") or change.repo).lower() in repos:
             for k, n in run_used(r.get("usage") or [{"seconds": r.get("seconds") or 0}]).items():
@@ -12324,6 +12335,8 @@ def change_hold(t, change, open_):
         return f"change #{change.id} is stopped: {change.stopped} ({again} goes on)"
     if old != change.version:
         return f"contract #{change.id} is @{change.version} now, this card is for @{old} ({anew} goes on)"
+    if change.cards.get(part) != t["id"]:  # its repo was taken off Affects, or the start did not end
+        return f"it is not among the cards of change #{change.id} ({again} says which are)"
 
     def unmerged(p):
         number = change.cards.get(p)
@@ -12454,8 +12467,8 @@ def change_cards(change):
     return found
 
 
-def change_ready(change, cfg):
-    """Everything `task change start` still needs from the owner or the config."""
+def change_ready(change, cfg, cards):
+    """Everything `task change start` still needs from the owner or the config. cards: those there are (change_cards)."""
     problems = change.draft_problems() or change.impact_problems(cfg)
     partners = change.affected()
     if change.closed:
@@ -12468,6 +12481,13 @@ def change_ready(change, cfg):
             if not cfg[key].get(r["repo"].lower()):
                 problems.append(f"{r['repo']}: no `{r['repo']}.{key}` in [change] of {home(CONFIG)} ({what}); without it "
                                 "nothing an agent claims could be checked")
+    more, c = [p for p in change_parts(change) if change.cards and p not in change.cards], cards.get("C")
+    if more and c and (c.get("running") or c["status"] in (IN_PROGRESS, IN_REVIEW, WAIT_FOR_MERGE)):
+        problems.append(f"{', '.join(more)} is new, but C (#{c['id']}) is {c['status']} already and removes the old form: "
+                        f"`task change stop {change.id} --reason \"...\"` first")
+    elif more and c and c["status"] == DONE and change_merge(change, "C")[0]:
+        problems.append(f"{', '.join(more)} is new, but the old form is gone already (#{c['id']} was merged): make a new "
+                        "contract for it")
     if none := unmetered(change_agents(), change.limits):
         problems.append(f"budget: {', '.join(none)} leaves no record of tokens; write time instead, like `budget: 2h`")
     return problems
@@ -12483,7 +12503,7 @@ def change_start(a):
             fail(f"another `task change` is working on #{number}")
         change = read_change(number)
         cards = change_cards(change)
-        problems = change_ready(change, cfg)
+        problems = change_ready(change, cfg, cards)
         older = [t["contract"].partition("@")[2] for t in cards.values() if t.get("contract")]
         if not problems and not change.last("find", "start") and any(v != change.version for v in older):
             problems = [f"the rows of ## Affects are for @{older[0]}, which an unfinished start began with: "
@@ -12527,7 +12547,8 @@ def change_start(a):
             cards[part] = t
         with file_lock(RUNS / "change-watch.lock", wait=True):  # a check may be at the same PRs
             said, taken, renewed = change_renew(change, cards, parts, cfg)
-        lines += said
+        lines += said + [f"#{t['id']} ({p}) is no longer part of it: close its PR if it has one, then `task done {t['id']}`"
+                         for p, t in cards.items() if p not in parts and t["status"] != DONE]
         for part, t in cards.items():
             if part == "C" or part not in parts or t.get("running"):
                 continue
@@ -13125,8 +13146,8 @@ def change_answers(change, cards):
     told = read_json(CHANGE_TOLD)
     for t in cards:
         repo = t.get("repo") or ""
-        if not is_partners(t) or t["status"] != IN_REVIEW or t["running"] or not re.fullmatch(PR_URL, t.get("pr") or "") \
-                or t["contract"].partition("@")[2] != change.version or repo.lower() in change.waived:
+        if not is_partners(t) or change.cards.get(t["part"]) != t["id"] or t["status"] != IN_REVIEW or t["running"] \
+                or not re.fullmatch(PR_URL, t.get("pr") or "") or t["contract"].partition("@")[2] != change.version or repo.lower() in change.waived:
             continue
         pull = t.get("pull") or merged_pull(t) or {}
         if pull.get("state") == "closed" and not pull.get("merged"):

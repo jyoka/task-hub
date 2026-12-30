@@ -1048,6 +1048,75 @@ class DecideTest(ChangeCase):
         self.edited_on_github()
         self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
 
+    def late(self, *merged):
+        """A change with mate/pay only, those cards merged; then its owner finds out about mate/report too."""
+        self.config(change=CONFIG.replace("mate/pay, mate/report", "mate/pay"))
+        n, cards = self.start(CONTRACT.replace("- mate/report | yes | refund.py:2 | @suzuki\n", ""))
+        self.wait(cards["A"])
+        self.merge(cards["A"])
+        self.wait(cards["B mate/pay"])
+        self.merge(cards["B mate/pay"])
+        self.config()
+        return n, cards
+
+    def add_report(self, number):
+        self.write_contract(number, self.body(number).replace("@sato\n", "@sato\n- mate/report | yes | refund.py:2 | @suzuki\n"))
+
+    def test_a_repo_found_after_the_start_counts_like_the_others(self):
+        n, cards = self.late()
+        self.task("change", "clean", n, "--unused", "0 hits")  # said without knowing of mate/report
+        self.assertEqual(self.wait(cards["C"]), "In review")
+        self.wait_ended(cards["C"])
+        self.add_report(n)
+        self.assertIn(f"C (#{cards['C']}) is In review already", self.task("change", "start", n, code=1))
+        self.task("change", "stop", n, "--reason", "mate/report reads it too")
+        _, cards = self.start(number=n)
+        tid = cards["B mate/report"]
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertIn(f'B,"{tid}",mate/report,In review', self.show(n))
+        self.assertIn("state: migrating", self.show(n))
+        self.assertIn(f"mate/report: the PR of #{tid} (B) is not merged", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.move(cards["C"], "Ready")
+        self.assertIn("nobody said yet that the old form is unused", self.task())  # what was said before does not cover it
+        self.assertIn(f"- B mate/report: #{tid}, mate/report, waits for A", self.marks(n, "start")[-1])
+        self.says(n, "yamada", "not needed: mate/report")
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.task("change", "clean", n, "--unused", "0 hits, mate/report too")
+        self.assertEqual(self.wait(cards["C"]), "In review")
+
+    def test_a_repo_found_while_the_change_runs_is_in_its_budget_and_waits(self):
+        self.config(change=CONFIG.replace("mate/pay, mate/report", "mate/pay"))
+        n, cards = self.start(CONTRACT.replace("- mate/report | yes | refund.py:2 | @suzuki\n", ""))
+        self.wait(cards["A"])
+        self.wait_ended(cards["A"])
+        self.config()
+        self.add_report(n)
+        _, cards = self.start(number=n)
+        self.assertEqual(self.status(cards["B mate/report"]), "Ready")
+        self.assertIn(f'(mate/report)","#{cards["A"]} (In review)"', self.task())
+        self.merge(cards["A"])
+        self.assertEqual(self.wait(cards["B mate/report"]), "In review")
+        self.wait(cards["B mate/pay"])
+        self.assertIn(",mate/report,In review,@suzuki,", self.show(n))
+        starts = len(self.marks(n, "start"))
+        self.task("change", "start", n)
+        self.assertEqual(len(self.marks(n, "start")), starts)  # nothing new: nothing said
+
+    def test_a_repo_found_after_the_old_form_is_gone_needs_a_new_contract(self):
+        n, cards = self.late()
+        self.task("change", "clean", n, "--unused", "0 hits")
+        self.wait(cards["C"])
+        self.merge(cards["C"])
+        self.add_report(n)
+        self.assertIn("the old form is gone already", self.task("change", "start", n, code=1))
+        self.assertEqual(len(self.gh()["items"]), 3)
+
+    def test_a_card_of_a_repo_taken_off_the_list_is_said(self):
+        n, cards = self.overlap("B mate/pay")
+        self.write_contract(n, self.body(n).replace("- mate/report | yes", "- mate/report | no"))
+        self.assertIn(f"#{cards['B mate/report']} (B mate/report) is no longer part of it", self.task("change", "start", n))
+
     def test_stop_says_so_on_the_open_prs_and_lists_the_merged_ones(self):
         n, cards = self.overlap("B mate/report")
         tid = cards["B mate/pay"]
