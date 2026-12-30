@@ -778,6 +778,7 @@ task review 12 --no-write --ref 1a2b3c4 --base 9f8e7d6 --mode agent --report-fil
 - 説明: `## Blocked`(ある場合)、`## Report`、`## Please review`、`Closes <issues repo>#<番号>`、エージェント名のフッター
 - マージされると `Closes` によって Issue が閉じ、Project のワークフロー(Item closed)でカードが Done に移ります。
   次の確認で task-hub はカードが開いた列から消えたことに気づき、worktree と herdr のワークスペースを削除します
+  (このマシンにしかない変更があれば残します。[片付けで残した変更](operations.md#片付けで残した変更))
 - GitHub のドキュメントは「`Closes` はデフォルトブランチへのマージのときだけ効く」としています。デフォルトブランチへの
   マージでも閉じなかったことがあります。そのため task-hub が In review と wait for merge のカードすべての
   PR を確認し、マージされていれば Issue を閉じてカードを Done にし、

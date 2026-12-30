@@ -189,7 +189,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 `replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
 止まった実行を続けたときの `resumed`、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
-`ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))です。`reason`(Blocked の 1 行、`slow` では
+`ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))、片付けで変更を残したときの `cleanup`([片付けで残した変更](#片付けで残した変更))です。`reason`(Blocked の 1 行、`slow` では
 `running 40 min, usually 8 min for kiro` のような経過時間といつもの時間)、`pr`、`decision`、`digest` は、あるときだけ
 入ります。マシンごとのファイルで、そのマシンの task-hub が動かしたものだけが書かれます。
 GitHub が Done にしたカード(PR のマージで Issue が閉じたときの「Item closed」や、GitHub 上で手で閉じたとき)も、
@@ -1033,6 +1033,9 @@ Issue を閉じるか、`task done <番号>` を実行します。そのタス�
 カードを Done にします。task-hub の clone の中のブランチ `task/<番号>` も消しますが、GitHub のブランチと PR は残ります。
 必要であれば、GitHub 上で PR をクローズしてください。
 
+このマシンにしかない変更が worktree に残っているときは、カードは Done になりますが、worktree とブランチは消しません
+([片付けで残した変更](#片付けで残した変更))。
+
 ## 同時実行数の上限を変更する
 
 `~/.config/task-hub/config.ini` の `[runner]` に `parallel = <数>` を書きます(1 以上、既定 5)。次の確認から
@@ -1045,4 +1048,23 @@ worktree と、clone の中のブランチ `task/<番号>` は、タスクが完
 `cleanup: task <番号>: ...; trying again at the next check` と表示し、次の確認でやり直します(0.6 より前に完了したタスクの
 ブランチは残っていることがあります。`git -C ~/.local/share/task-hub/repos/<owner>/<name> branch --list 'task/*'` で
 確かめ、完了済みのものは `git branch -D` で消せます)。`~/.local/share/task-hub/repos/` 内のクローンは次の実行を
-速くするために残されており、いつでも削除できます。
+速くするために残されています。残した変更(次の節)がないことを確かめてから削除してください。
+
+### 片付けで残した変更
+
+カードが Done になる、アーカイブされる、Project から外されると、task-hub はその worktree とブランチを片付けます。
+ただし、次のどれかがあるときは何も消しません。
+
+- コミットしていないファイル(変えたもの、消したもの、新しいもの。git が無視するファイルは数えません)
+- push していないコミット(`origin` のどのブランチにも、clone のほかのブランチにもなく、GitHub も持っていないもの)
+- git が読めない worktree、GitHub に確かめられなかったコミット
+
+`task` を動かすたびに `cleanup: task <番号>: kept <worktree>: 2 files not committed (...), only on this machine. ...` と
+出します。`task watch` は、残したものが変わったときだけ出します。出来事 `cleanup`(`action` は `kept`)も同じときに
+1 回書きます(`[notify] events` の既定には入れていません)。
+
+どうするかは、次の 3 つから選びます。
+
+- **残す**: worktree でコミットし、`task/<番号>` に push します。次の確認で片付きます
+- **捨てる**: 出力にあるコマンド(`git ... worktree remove --force ...`)を動かします。次の確認で片付きます
+- **続ける**: カードをボードに戻して Ready にします。残した worktree の続きから始まります

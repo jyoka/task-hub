@@ -248,7 +248,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "review_attempt",
             "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session", "session_role", "budget",
             "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits", "resume_why", "comments_since",
-            "undelivered", "drafts", "withheld", "display", "stopping"]
+            "undelivered", "drafts", "withheld", "display", "stopping", "cleanup"]
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
@@ -278,9 +278,10 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # stopping: "yes" once a Ctrl-C (or `task stop`) stopped the run's agent or [setup], while the run still pushes what it
 # did, so a second `task stop` does not cut that short. Empty again when another agent of the run (a replanner) or a
 # conflict fix starts
+# cleanup: why cleanup kept the task's worktree and branch (unsaved_work), or REMOVING once it began to remove them
 RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "review_attempt", "interrupted", "resumes", "resumed",
              "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until", "limit_agent",
-             "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping")
+             "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
 MAX_RESUMES = 1  # a run that stops unexpectedly is resumed this often, then Blocked (decision 7); no setting
 RESUME_STAGES = ("preparing", "setup", "agent", "review", "retry", "finishing")  # the stages a run can go on from
 LIMITS = STATE / "limits"  # <agent>.json: until when that agent's usage limit holds back its runs (note_limit)
@@ -6219,26 +6220,109 @@ def repo_setting_lines(repos):
     return lines
 
 
+REMOVING = "removing"  # run record's `cleanup`: what was in the worktree was looked at, and a removal of it has begun
+
+
+def uncommitted(wt):
+    """The files of a worktree that no commit has: changed, deleted or new, not those git ignores. None when git cannot
+    read the worktree."""
+    if not (wt / ".git").exists():  # git would answer for a repository around it, e.g. of the home folder
+        return None
+    r = git_shared(wt, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal")
+    if r.returncode != 0:
+        return None
+    entries = [(line[:2], line[3:]) for line in r.stdout.split("\0") if line]
+    if sys.platform == "darwin" and any(state == "??" and not path.isascii() for state, path in entries):
+        # a tracked file's name in its other Unicode form is that same file, which stage_all leaves out of every commit
+        tracked = {unicodedata.normalize("NFC", p) for p in git_shared(wt, "ls-files", "-z").stdout.split("\0") if p}
+        entries = [(state, path) for state, path in entries
+                   if state != "??" or unicodedata.normalize("NFC", path) not in tracked]
+    return [path for _, path in entries]
+
+
+def unpushed(t, repo, tips, branch):
+    """How many commits of tips would go with the task's worktree and its local branch ("" when that stays): on no other
+    branch of the clone, none of origin's, and not on GitHub. GitHub is asked last, only about commits this clone knows from nowhere else: a PR
+    merged as one new commit, its branch deleted, leaves such, and GitHub keeps them. Raises RuntimeError when that
+    cannot be told."""
+    count = 0
+    for tip in dict.fromkeys(tips):
+        r = git_shared(repo, "rev-list", "--count", tip, "--not", "--remotes",
+                       *([f"--exclude={branch}"] if branch else []), "--branches", check=True)
+        if int(r.stdout) > count:
+            try:
+                gh_json("api", f"repos/{t['repo']}/commits/{tip}")
+            except RuntimeError as e:
+                if not re.search(r"\b(404|422)\b", str(e)):
+                    raise RuntimeError(f"could not ask GitHub whether it has commit {tip[:7]}: {clip(str(e), 200)}")
+                count = int(r.stdout)
+    return count
+
+
+def unsaved_work(t, repo, wt, branch):
+    """What a cleanup would lose for good, and what the human can do about it, as one line; "" for nothing. repo: the
+    task's clone; wt, branch: the worktree (or None) and the local branch (or "") it is about to remove."""
+    git = ("" if sandbox_mode() == "off" else f"sudo -u {sandbox_user()} -H ") + f"git -C {shlex.quote(str(repo))}"
+    drop, tips, files = [], [], []
+    if wt:
+        drop.append(f"{git} worktree remove --force {shlex.quote(str(wt))}")
+        files = uncommitted(wt)
+        if files is None:
+            return f"kept {home(wt)}: git cannot read it; look for work of yours in it, then delete the folder"
+        tips.append(git_shared(wt, "rev-parse", "--verify", "-q", "HEAD").stdout.strip())
+    if branch:
+        tips.append(git_shared(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip())
+        if tips[-1]:
+            drop.append(f"{git} branch -D {branch}")
+    where = home(wt) if wt else f"branch {branch} in {home(repo)}"
+    try:
+        commits = unpushed(t, repo, [tip for tip in tips if tip], branch)
+    except (RuntimeError, ValueError) as e:
+        return f"kept {where}: {e}"
+    names = ", ".join(files[:3]) + (", ..." if len(files) > 3 else "")
+    what = [*([f"{plural(len(files), 'file', 'files')} not committed ({names})"] if files else []),
+            *([f"{plural(commits, 'commit', 'commits')} not pushed"] if commits else [])]
+    if not what:
+        return ""
+    return (f"kept {where}: {' and '.join(what)}, only on this machine. Commit and push to task/{t['id']}, or throw it "
+            f"away with `{'; '.join(drop)}`")
+
+
 def cleanup(t):
     """Close this task's tab or workspace, remove its worktree and its local branch (only ones task-hub made).
 
     The branch on GitHub is the PR's: delete_merged_branch deletes it when the card is Done because its PR was
     merged, before this. The local one would only pile up in task-hub's clone.
+    Work that is only on this machine (unsaved_work) is never removed: everything then stays as it is, so the card can
+    also be put back and run again, and the event `cleanup` says why, once.
     Returns "" when done, else what is left: the run record then stays, so the next check tries again.
     """
-    t = {**t, **load_run(t["id"])}  # remove the saved run's resources, even if the card's settings changed
-    close_display(t)
+    saved = load_run(t["id"])
+    t = {**t, **saved}  # remove the saved run's resources, even if the card's settings changed
     with contextlib.suppress(RuntimeError):  # what a cut-short agent left running must not write on in its worktree
         stop_left_commands(t, lambda _line: None)
     if sandbox_mode() == "off":
         try:
             refuse_after_user()
         except RuntimeError as e:  # left for the human to delete, as the message says
+            close_display(t)
             return str(e)
     wt = Path(t.get("worktree") or "")
     repo = clone_dir(t["repo"]) if t.get("repo") else None
-    if t.get("worktree") and (DATA / "worktrees") in wt.parents and wt.exists():
+    has_worktree = bool(t.get("worktree")) and (DATA / "worktrees") in wt.parents and wt.exists()
+    has_branch = bool(repo) and t.get("branch") == f"task/{t['id']}" and (repo / ".git").exists()
+    if (has_worktree or has_branch) and t.get("cleanup") != REMOVING:  # a removal cut short: git can no longer read it
+        kept = unsaved_work(t, repo, wt if has_worktree else None, t["branch"] if has_branch else "")
+        if saved and (kept or REMOVING) != t.get("cleanup"):
+            save_run({**t, "cleanup": kept or REMOVING})
+        if kept:
+            if kept != t.get("cleanup"):
+                emit(t, "cleanup", action="kept", pr=t.get("pr", ""), reason=kept)
+            return kept
+    close_display(t)
+    if saved:
         set_aside_report(t, "undelivered")  # a run stopped at a usage limit, say, and its card then Done
+    if has_worktree:
         git_shared(repo, "worktree", "remove", "--force", wt)
         if wt.exists():  # a failed removal unregisters it but leaves the folder, which git then refuses to touch
             if sandbox_mode() == "off":
@@ -6246,9 +6330,9 @@ def cleanup(t):
             else:  # the agent's user made what is in it
                 run(*as_agent(["rm", "-rf", "--", wt]))
             git_shared(repo, "worktree", "prune")
-    if wt.exists() and (DATA / "worktrees") in wt.parents:
-        return f"worktree {home(wt)} could not be removed"
-    if repo and t.get("branch") == f"task/{t['id']}" and (repo / ".git").exists():
+        if wt.exists():
+            return f"worktree {home(wt)} could not be removed"
+    if has_branch:
         git_shared(repo, "branch", "-D", t["branch"])
         if git_shared(repo, "rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}").returncode == 0:
             return f"branch {t['branch']} could not be deleted"
@@ -8019,6 +8103,8 @@ def sync(started_here=False):
             if all_ is False:
                 continue
             card = all_.get(t["id"])
+            if card and card["status"] != DONE:  # moved out of Done after the open cards were read: not over
+                continue
             # GitHub moved it to Done (its "Item closed" workflow, about a second after the Issue closed), so no
             # set_status wrote the event. Once per run, as check_slow does: `task done` or the merge watch may have
             # written it already
@@ -8029,10 +8115,11 @@ def sync(started_here=False):
                 emit(t, DONE, pr=t.get("pr", ""))
                 delete_merged_branch(t)  # only when its PR was merged (its "Closes ..." closed the Issue)
             left = cleanup(t)
-            if left:
+            if left and (started_here or left != t.get("cleanup")):  # what it kept: a watch says it once
                 lines.append(f"cleanup: task {t['id']}: {left}; trying again at the next check")
-            else:
-                changed.append({"id": t["id"], "title": t.get("title", ""), "now": "cleaned up (card is Done)"})
+            elif not left:
+                changed.append({"id": t["id"], "title": t.get("title", ""),
+                                "now": f"cleaned up (card is {DONE if card else 'off the board'})"})
     busy = sum(t["status"] == IN_PROGRESS for t in open_)
     for t in open_:
         before = t["status"]
