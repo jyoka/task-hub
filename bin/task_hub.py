@@ -163,6 +163,11 @@ NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
 # the same for the PR's size in `task show --json --files`: only an extra to the card, which must not wait for it until
 # the Kiro extension gives up on the whole command (60 seconds)
 PR_SECONDS = float(os.environ.get("TASK_PR_SECONDS") or 10)
+# the end of a run (run_task) meets a failure of GitHub that passes (GitHubAway): done again after a pause that
+# starts here, doubles each time up to FINISH_PAUSE_MAX, for FINISH_GIVE_UP in all; then the card is Blocked as before
+FINISH_PAUSE = float(os.environ.get("TASK_FINISH_PAUSE_SECONDS") or 30)
+FINISH_PAUSE_MAX = 15 * 60
+FINISH_GIVE_UP = float(os.environ.get("TASK_FINISH_GIVE_UP_SECONDS") or 12 * 3600)
 CONFIG_LOCK_SECONDS = float(os.environ.get("TASK_CONFIG_LOCK_SECONDS") or 10)  # how long git_config waits for the lock
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
@@ -356,9 +361,51 @@ def home(p):
     return str(p).replace(str(Path.home()), "~")
 
 
-class NetTimeout(RuntimeError):
+class GitHubAway(RuntimeError):
+    """A gh or git call that failed only for now (FAILS_FOR_NOW): no answer, a 5xx, a rate limit, a lost connection. A
+    refusal is a plain RuntimeError. A caller that puts its own words around one keeps the type."""
+
+
+class NetTimeout(GitHubAway):
     """A gh or git call to GitHub that got no answer in time (NET_SECONDS). Its write may have reached GitHub all the same:
     a caller that would block a card for an error must leave the card as it is, and the next check reads the state."""
+
+
+# what gh and git say when GitHub or the way to it fails for now: the same call may well work in a minute
+FAILS_FOR_NOW = (r"(?i)\bHTTP (?:408|429|5\d\d)\b|returned error: (?:429|5\d\d)|rate limit|submitted too quickly|abuse detection|"
+                 r"something went wrong while executing|connection (?:reset|refused|timed out)|operation timed out|"
+                 r"i/o timeout|deadline exceeded|could ?n[o']t (?:resolve (?:host|proxy)|connect)|no such host|"
+                 r"temporary failure in name resolution|network is (?:unreachable|down)|no route to host|failed to connect|"
+                 r"error connecting to|check your internet connection|TLS handshake timeout|SSL_connect|SSL_read|"
+                 r"SSL_ERROR_SYSCALL|gnutls|unexpected disconnect|hung up unexpectedly|early EOF|unexpected EOF|"
+                 r"empty reply from server|transfer closed|: EOF$")
+# what they say when GitHub answered and said no: the same call gets the same answer
+REFUSED = r"(?i)\bHTTP 4(?!08|29)\d\d\b|\[(?:remote )?rejected\]"
+
+
+def github_error(text, git=False):
+    """The error of a gh call that failed with text: GitHubAway when that passes, else a RuntimeError. git: of a git
+    call, which counts only when git says it could not reach the remote: its other output may be a hook's."""
+    limited = re.search(r"(?i)rate limit|submitted too quickly|abuse detection", text)  # HTTP 403, and no refusal
+    away = re.search(FAILS_FOR_NOW, text) and (limited or not re.search(REFUSED, text)) \
+        and (not git or re.search(r"unable to access|RPC failed", text))
+    return (GitHubAway if away else RuntimeError)(text)
+
+
+def outlast(call, say):
+    """call(again) and its result, at the end of a run: done again (again=True) while it fails only for now
+    (GitHubAway), so that one bad moment of GitHub never blocks finished work. Any other error, and one that
+    still comes after FINISH_GIVE_UP, is the caller's. The clock stops while the machine sleeps."""
+    end, pause, again = time.monotonic() + FINISH_GIVE_UP, FINISH_PAUSE, False
+    while True:
+        try:
+            return call(again)
+        except GitHubAway as e:
+            if time.monotonic() + pause > end:
+                raise
+            say(f"== GitHub: {e}; trying again in {span(pause)}")
+        time.sleep(pause)
+        pause, again = min(pause * 2, FINISH_PAUSE_MAX), True
 
 
 def call_name(cmd):
@@ -413,7 +460,7 @@ def kill_call(proc):
 
 def call_failed(r):
     """The error of a command that failed (a CompletedProcess), with what git or gh said."""
-    return RuntimeError(f"{' '.join(map(str, r.args[:3]))} failed: {git_said(r)}")
+    return github_error(f"{' '.join(map(str, r.args[:3]))} failed: {git_said(r)}", git=True)
 
 
 def run(*cmd, cwd=None, check=False, timeout=None, env=None):
@@ -1504,7 +1551,7 @@ def gh(*args, timeout=None):
                                                  and str(args[3]).startswith("query=mutation")):
             write_cache(BOARD_STALE, str(max(time.time(), read_json_number(BOARD_STALE))))  # never backwards
     if r.returncode != 0:
-        raise RuntimeError(((r.stderr or r.stdout).strip().splitlines() or ["gh failed"])[-1])
+        raise github_error(((r.stderr or r.stdout).strip().splitlines() or ["gh failed"])[-1])
     return r.stdout
 
 
@@ -1575,7 +1622,7 @@ def board(saved_ok=False):
             raise RuntimeError("unknown owner type")  # what `gh project view` said
         fields = project["fields"]["nodes"]
     except RuntimeError as e:  # raised, not fail(): a finishing run must still keep its report and block the card
-        raise RuntimeError(f"cannot read GitHub Project {owner}/{number}: {e}")
+        raise type(e)(f"cannot read GitHub Project {owner}/{number}: {e}")
     by_name = {f["name"].lower(): f for f in fields if f}
     status = by_name.get("status", {})
     options = {o["name"].lower(): o["id"] for o in status.get("options", [])}
@@ -1846,7 +1893,8 @@ def set_status(t, status, reason="", digest_=None, sha=""):
     if not t.get("item"):  # the card was removed from the Project; nothing to move
         return
     # a t without "status" came from somewhere that does not know it: unchecked, rather than another GitHub call
-    if "status" in t and not StatusLifecycle.expected(t["status"], status):
+    # (its own Status again is no move: the end of a run done again after its answer was lost, outlast)
+    if "status" in t and t["status"] != status and not StatusLifecycle.expected(t["status"], status):
         # stderr, never EVENTS: an event wakes /chief, and that costs tokens
         print(f"warning: task {t['id']} moved {t['status'] or '(new)'} -> {status}, "
               "not in StatusLifecycle.transitions", file=sys.stderr, flush=True)
@@ -2098,7 +2146,7 @@ def signed_in():
     pass on a stranger's."""
     try:
         login = (gh_json("api", "user") or {}).get("login")
-    except NetTimeout:  # no answer, not a refusal: the next check starts the card (sync)
+    except GitHubAway:  # no answer, not a refusal: the next check starts the card (sync)
         raise
     except (RuntimeError, ValueError) as e:
         raise RuntimeError(f"cannot tell whose comments to pass on: `gh api user` failed: {e}") from None
@@ -4920,7 +4968,7 @@ def run_review(t, report, say, usage=None, state=None):
             return None  # finish() blocks it as "changed no files"
         diff = "(no file changes: this is a research task, and the agent's report above is the deliverable)"
     set_stage(t, "review")
-    i = issue(t)
+    i = outlast(lambda _again: issue(t), say)  # the agent's work is done: it must not be blocked for one bad read
     comments = comments_file(t).read_text().strip() if comments_file(t).exists() else ""
     # a research task's report is its deliverable: a review without it would have nothing to judge. Otherwise the
     # Goal's `Review:` line, as the Goal reads now, over [runner] review_mode
@@ -5959,10 +6007,13 @@ def run_task(t, say):
             write_atomic(finish_file(t), json.dumps({"code": code, "review": review, "blocked": review_blocked,
                                                      "verdict": record["review_verdict"]}))
         set_stage(t, "finishing")
-        take_card(t)
-        status = finish(t, report, code, say, auto_review=review, blocked_override=review_blocked,
-                        again=stage == "finishing", review_verdict=record["review_verdict"])
-        record.update(pr_size(t, wt))
+
+        def end(again):  # each time gives the same result once more (finish)
+            take_card(t)
+            return finish(t, report, code, say, auto_review=review, blocked_override=review_blocked,
+                          again=again or stage == "finishing", review_verdict=record["review_verdict"])
+        status = outlast(end, say)
+        record.update(outlast(lambda _again: pr_size(t, wt), say))
         shared_unlink(wt / REPORT_FILE)  # only once it is safely on GitHub
         if report.strip():  # a run that ended without a report keeps its notes for the next start
             shared_unlink(wt / NOTES_FILE)
@@ -6025,7 +6076,7 @@ def take_card(t):
 
 def finish(t, report, code, say, auto_review="", blocked_override="", again=False, review_verdict=""):
     """Commit and push the agent's work, open or update the PR, report on the Issue, move the card.
-    again: the run was cut short in finish and resumed. All of it gives the same result once more, but the report:
+    again: the run was cut short in finish and resumed, or GitHub failed for a moment (outlast). All of it gives the same result once more, but the report:
     it is not written again when the Issue's last report is the same (but for the line on the resume).
     review_verdict: the run's last automated review for the Review field (set_review; "": none, cleared)."""
     parsed = AgentReport(report, auto_review=auto_review)
@@ -8228,7 +8279,7 @@ def sync(started_here=False):
             # still holding the lock: no other start sees the card Ready in between. OSError and ValueError too (a
             # file in the way, a read-only copy): the card is blocked with why, instead of ending a watch that would
             # fail on it again after every restart, and start no other card
-            except NetTimeout as e:  # no answer, not a refusal: the card may have moved already; the next check reads it
+            except GitHubAway as e:  # for now, not a refusal: the card may have moved already; the next check reads it
                 lines.append(f"error: task {t['id']} not started, no answer from GitHub: {e}")
                 continue
             except (RuntimeError, OSError, ValueError) as e:

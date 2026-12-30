@@ -905,6 +905,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | `the run stopped unexpectedly; could not resume it: <わけ>` | 再開しようとしましたが、起動できませんでした(残ったエージェントが止まらない、herdr のタブが開かない、など)。わけを直してから Ready に戻します |
 | `usage limit of <エージェント>; task-hub resumes it at <時刻>` | エージェントが利用の上限に当たりました。何もしなくてかまいません。時刻を過ぎると task-hub が止まった段階から続けます([利用の上限で止まった](#利用の上限で止まった)) |
 | `the usage limit of <エージェント> reset, but the run does not go on: <わけ>`、`usage limit of <エージェント> (until <時刻>), after waiting for it 3 times: not resumed` | 上限は戻りましたが、続けられませんでした(worktree が消えた、誰かがコミットした、1 つの実行で 3 回より多く上限に当たった、など)。`task log <番号>` を見てから Ready に戻します |
+| `task-hub could not finish the run: <わけ>` | エージェントは終わりましたが、push、PR、コメントのどれかを GitHub に断られました(アクセス権がない、push を断られた、など)。一時的な失敗なら、12 時間やり直したあとです。レポートはこのコメントに載っています。わけを直してから Ready に戻します |
 | `the run stopped unexpectedly` | 実行は終わっていましたが、カードを動かす前に GitHub に届きませんでした。残ったレポートはこのコメントに載っています。再開した実行が終わったあとでも、この理由です |
 | `no run of this task on this machine` | カードが手で In progress に移されましたが、このマシンでは何も動いていません。Ready に移してください |
 | `could not start: ...` | クローン、worktree の準備、カードの Target repo や Agent に問題があります。`gh auth status` とカードの欄を確認します |
@@ -971,6 +972,14 @@ GitHub Projects は GraphQL API だけで操作でき、GraphQL には 1 時間�
 ```
 gh api graphql -f query='{rateLimit{used remaining resetAt}}'
 ```
+
+## GitHub が一時的に落ちている(HTTP 502 など)
+
+何もしなくてかまいません。HTTP 5xx、利用の上限、切れた接続のような、しばらくすれば直る失敗では、カードを Blocked にしません。
+
+- 実行の終わり: できた仕事はそのまま残り、間を置いて(30 秒から 15 分まで)PR とコメントを出し直します。12 時間続いたら
+  Blocked にします。その間カードは In progress で、`task log <番号>` に `== GitHub: ...; trying again in ...` が出ます
+- 開始: `error: task <番号> not started, no answer from GitHub: ...` を出し、次の確認でまた始めます
 
 ## その他の GitHub のエラー
 

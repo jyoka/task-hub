@@ -335,7 +335,7 @@ elif cmd == ["pr", "edit"]:
     next(p for p in db["prs"].values() if p["url"] == a[2])["body"] = open(opt("--body-file")).read()
 elif a == ["api", "user"]:  # REST: who is signed in; db["user_calls"]: how often it was asked
     if db.get("user_fails"):
-        fail("HTTP 502: Bad Gateway")
+        fail("HTTP 403: Resource not accessible by personal access token")
     db["user_calls"] = db.get("user_calls", 0) + 1
     out = {"login": "jyoka", "type": "User"}
 elif a[0] == "api" and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/(issues|pulls)/\d+/(comments|reviews)\?.*", a[1]):
@@ -1725,6 +1725,7 @@ class TaskTest(unittest.TestCase):
                     "TASK_TEST_LAUNCHCTL": str(root / "launchctl.jsonl"),
                     "TASK_NO_UPDATE_NOTIFIER": "1",  # bin/task's own origin is GitHub: the update tests make their own
                     "TASK_TEST_IDE_CLIS": "",  # no IDE: this machine's Kiro or VS Code is not asked
+                    "TASK_FINISH_PAUSE_SECONDS": "0.2", "TASK_FINISH_GIVE_UP_SECONDS": "2",  # hours, for a run's end
                     "TASK_CHECKS_GRACE_SECONDS": "0"}  # the fake's PRs have no checks unless a test gives them some
         fakebin = root / "fakebin"
         fakebin.mkdir()
@@ -2261,6 +2262,27 @@ os.execv(real, [real, *sys.argv[1:]])
         wrapper.chmod(0o755)
         self.env["TASK_GH"] = str(wrapper)
         self.env["TASK_NET_SECONDS"] = "2"
+
+    def gh_fails(self, match, said, times=1, after=False):
+        """Make gh fail with `said` for the first `times` calls whose arguments contain `match`; the others go to the
+        fake GitHub. after: the fake GitHub does the call first, and only its answer is lost."""
+        real, hits = self.root / "gh", self.root / "fail-hits.txt"
+        hits.write_text("")
+        wrapper = self.root / "failgh"
+        wrapper.write_text(f"""#!/usr/bin/env python3
+import os, subprocess, sys
+real = {str(real)!r}
+if {match!r} in " ".join(sys.argv[1:]) and len(open({str(hits)!r}).read()) < {times}:
+    with open({str(hits)!r}, "a") as f:
+        f.write("x")
+    if {after!r}:
+        subprocess.run([real, *sys.argv[1:]], stdout=subprocess.DEVNULL)
+    print({said!r}, file=sys.stderr)
+    sys.exit(1)
+os.execv(real, [real, *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        self.env["TASK_GH"] = str(wrapper)
 
     def hung_pids(self):
         f = self.root / "hang-pids.txt"
@@ -9341,6 +9363,62 @@ esac""")
         self.assertIn("stopped unexpectedly", self.comments(tid)[-1])
         self.assertIn("Ran the tests: 3 passed.", self.comments(tid)[-1])  # the kept report reaches GitHub
         self.assertFalse(report.exists())
+
+    def test_a_short_failure_of_github_at_the_end_of_a_run_does_not_block_the_finished_work(self):
+        # each step of the end meets one failure that passes: the run does its end again, and nothing is there twice
+        for match, said, after in (("pr create", "HTTP 502: Bad Gateway", False),
+                                   ("issue comment", "read: connection reset by peer", True),
+                                   (f"option-id O_{STATUS_OPTIONS.index('In review')}", "GraphQL: API rate limit exceeded for user ID 1.", True)):
+            with self.subTest(match):
+                tid = self.new("ok")
+                self.gh_fails(match, said, after=after)
+                self.task("start", tid)
+                self.assertEqual(self.wait(tid), "In review", self.comments(tid)[-1:])
+                self.wait_ended(tid)
+                self.assertEqual(self.pr(tid)["state"], "OPEN")
+                self.assertEqual(len(self.comments(tid)), 1)  # the report, once
+                self.assertEqual([e["event"] for e in self.events_of(tid)][-1:], ["In review"])
+                self.assertEqual([e["event"] for e in self.events_of(tid)].count("In review"), 1)
+                self.assertIn(f"{said}; trying again in", self.task("log", tid, "--full"))
+
+    def test_a_refusal_at_the_end_of_a_run_is_not_tried_again(self):
+        self.gh_fails("pr create", "HTTP 422: Validation Failed", times=9)
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertEqual((self.root / "fail-hits.txt").read_text(), "x")
+        self.assertIn("HTTP 422", self.comments(tid)[-1])
+
+    def test_a_start_that_meets_a_short_failure_of_github_is_tried_at_the_next_check(self):
+        tid = self.new("ok")
+        self.move(tid, "Ready")
+        self.gh_fails("issue view", "HTTP 503: Service Unavailable")
+        self.assertIn(f"error: task {tid} not started, no answer from GitHub: HTTP 503", self.task())
+        self.assertEqual(self.status(tid), "Ready")
+        self.task()
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(len(self.comments(tid)), 1)  # nothing about the failed start
+
+    def test_which_failures_of_github_pass(self):
+        hub = self.hub_module()
+        for text in ("HTTP 502: Bad Gateway (https://api.github.com/graphql)", "HTTP 429: Too Many Requests",
+                     "GraphQL: API rate limit exceeded for user ID 1.", "HTTP 403: API rate limit exceeded for user ID 1.",
+                     "You have exceeded a secondary rate limit", "read tcp 10.0.0.2:5->140.82.1.1:443: read: connection reset by peer",
+                     "dial tcp: lookup api.github.com: no such host", 'Post "https://api.github.com/graphql": EOF',
+                     "check your internet connection or https://githubstatus.com", "net/http: TLS handshake timeout",
+                     "git -C /wt failed: fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+                     "git -C /wt failed: fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 502",
+                     "git -C /wt failed: error: RPC failed; curl 56 Recv failure: Connection reset by peer"):
+            self.assertIsInstance(hub.github_error(text, git=text.startswith("git ")), hub.GitHubAway, text)
+        for text in ("HTTP 401: Bad credentials", "HTTP 403: Resource not accessible by integration", "HTTP 404: Not Found",
+                     "HTTP 422: Validation Failed", "pull request create failed: GraphQL: Resource not accessible by integration",
+                     "git -C /wt failed: fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 403",
+                     "git -C /wt failed: ! [rejected] HEAD -> task/1 (fetch first)",
+                     "git -C /wt failed: ! [remote rejected] HEAD -> task/1 (pre-receive hook declined: connection refused)",
+                     "git -C /wt failed: pre-commit: test_client: connection refused",  # a hook of the repo, not GitHub
+                     "git -C /wt failed: fatal: unable to access 'https://github.com/a/b.git/': SSL certificate problem"):
+            self.assertNotIsInstance(hub.github_error(text, git=text.startswith("git ")), hub.GitHubAway, text)
 
     def test_finish_failing_with_github_up_posts_the_report(self):
         tid = self.new("prfail")

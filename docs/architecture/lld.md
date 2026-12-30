@@ -1393,7 +1393,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   `gh api` は `?` の前まで)と秒数だけで、`-f` や `-F` の値、トークン、本文は出ません(`call_name`)
 - `watch` は `RuntimeError` として受け、1 行の `error: ...` を出して次の回に進みます
 - 書き込みは済んでいるかもしれないので、すぐにやり直しません。`gh()` の `finally` は時間切れでも `board-cache.stale` を
-  書くので、次の回はボードを読み直します。開始の中の時間切れ(`NetTimeout`)はカードを Blocked にしません。
+  書くので、次の回はボードを読み直します。開始の中の時間切れ(`NetTimeout`)と、しばらくすれば直る失敗(`GitHubAway`。
+  下の節)はカードを Blocked にしません。
   Status が動いていても、2 分の猶予(`alive`)のあとは、いつもの止まった実行の扱いになります。ただし `task _run` が
   始まらなかった記録(`never_ran`: 段階が `preparing`、`pid` が空、まだ再開していない)は、エージェントが動いていないので、
   始め直しても 1 回の再開(`MAX_RESUMES`)に数えません(`relaunch(counted=False)`)。`relaunch` が `resumed_at` を
@@ -1419,6 +1420,25 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | | `[setup]`、エージェント、reviewer、replanner、Goldfish、`[balance]`(60 秒の制限が別にある) | 長くかかってよい。固まりは Watchdog が見る |
 | | `task update` の `ls-remote`、`fetch`、`gh release download` | 時間制限が別にある |
 
+### しばらくすれば直る失敗(`GitHubAway`、`outlast`)
+
+`gh` と `git` の失敗は 2 つに分けます(`github_error`)。
+
+| 失敗 | 型 | 例 |
+|---|---|---|
+| しばらくすれば直る | `GitHubAway`(`NetTimeout` はその子) | 返事がない、HTTP 5xx、408、429、利用の上限(403 でも `rate limit` とあれば)、接続が切れた、断られた、名前を引けない、TLS の途中で切れた |
+| 断られた | ただの `RuntimeError` | HTTP 401、403、404、422、断られた push、証明書の誤り |
+
+- 見分けるのは、`gh` と `git` が出した文です(`FAILS_FOR_NOW`、`REFUSED`)。知らない文は、断られたほうに数えます
+- `git` の文は、`unable to access` か `RPC failed` があるときだけ見ます。ほかはリポジトリのフックの出力かもしれないためです
+- 言葉を足して投げ直す所(`board`、`signed_in`)は、型を変えません
+- 実行の終わり(`take_card` と `finish`、`pr_size`)とレビューの前の Issue の読み取りは、`outlast` を通します。
+  `GitHubAway` なら、間を置いてもう一度です。間は 30 秒(`FINISH_PAUSE`)から倍にして 15 分までです
+- 12 時間(`FINISH_GIVE_UP`)続いたら、あきらめて今までの扱いにします。スリープの間は数えません
+- `finish` は、何度やっても同じ結果になります(2 回目からは `again=True`)。待っている間に落ちても、段階は `finishing` なので再開できます
+- 待っている間、実行は生きているので枠を 1 つ使います。ログには `== GitHub: <失敗>; trying again in 30 s` が出ます
+- テストは `TASK_FINISH_PAUSE_SECONDS` と `TASK_FINISH_GIVE_UP_SECONDS` で短くします
+
 ### `task watch` が止まったことに気づく(`watch_lines`)
 
 時間制限のない所で固まると、`task watch` は生きたまま止まり、自分では知らせられません。そこで、読む側の `task list` と `task` が
@@ -1442,7 +1462,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task watch` が固まった、落ちたまま | `task list`、`task`、Kiro のステータスバーが、5 分を超えたら知らせる(`watch_lines`)。自動では動かし直さない |
 | GitHub の失敗(同期の中) | その回の `github_errors` に出し、次の回にまた試す。watch は止めない |
 | GitHub の呼び出しが `NET_SECONDS` 返事をしない | 子を止めて `NetTimeout`(`RuntimeError`)にする。同期の中なら上の行と同じ。開始の中ならカードを Blocked にしない。書き込みはすぐやり直さない(上の「時間制限」) |
-| GitHub の失敗(実行の終わり) | レポートを worktree に残し、次の同期が止まった実行として Blocked にする(段階が空なので再開しない) |
+| GitHub のしばらくすれば直る失敗(実行の終わり) | 間を置いてもう一度(`outlast`。12 時間まで)。カードは In progress のまま。上の「しばらくすれば直る失敗」 |
+| GitHub に断られた、12 時間続いた(実行の終わり) | Blocked にして、理由とレポートをコメントする。それも GitHub に届かなければ、レポートを worktree に残し、次の同期が止まった実行として Blocked にする(段階が空なので再開しない) |
+| GitHub のしばらくすれば直る失敗(開始) | Blocked にしない。`error: task <番号> not started, no answer from GitHub: ...` を出し、次の確認でまた始める |
 | レポートが長すぎて GitHub が受け取らない | 送る前に `fit_report` が切り、全文を `share/reports/` に残す。カードの行き先は変わらない |
 | 競合の直しのレポートを Issue に書けない | `cmd_fix` が `share/reports/` に残し、ログに置き場所を出す |
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
@@ -1675,6 +1697,11 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     Project から外されても、片付けで消えない。worktree、ブランチ、記録が残り、わけが出る。push するか、人が捨てると、次の確認で
     片付く。カードを戻せば続きから動く。git が無視するファイルは数えない
     (`test_files_nobody_committed_stay_when_their_card_leaves_the_board`、`test_commits_nobody_pushed_stay_when_their_card_leaves_the_board`)
+55. GitHub のしばらくすれば直る失敗(5xx、利用の上限、切れた接続)が実行の終わりに出ても、できた仕事は Blocked にならない。
+    PR もレポートも出来事も 1 つ。断られた失敗(422 など)は、やり直さずに Blocked にする。開始のときの同じ失敗は、
+    次の確認でまた始める(`test_a_short_failure_of_github_at_the_end_of_a_run_does_not_block_the_finished_work`、
+    `test_a_refusal_at_the_end_of_a_run_is_not_tried_again`、`test_which_failures_of_github_pass`、
+    `test_a_start_that_meets_a_short_failure_of_github_is_tried_at_the_next_check`)
 
 ## 10. テストの仕組み
 

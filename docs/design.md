@@ -739,6 +739,8 @@ Python 3 の標準ライブラリだけを使い、あとは git、gh、そし�
   あとは起きた直後に `slow` が出ることがあります。再起動すると実行は止まり、ログインして `task watch` が動いた最初の
   同期で 1 回だけ再開します。これはまねで確かめたことで、本物の再起動では未確認です(全部を kill -9 して `task watch` を
   起動し直す、[durable-runs-comparison.md](durable-runs-comparison.md) の K3)。herdr はタブを空のシェルで戻すことがあります。
+- 実行の終わりに GitHub が落ちていると、実行は 12 時間まで待って、やり直します。その間は枠(`[runner] parallel`)を 1 つ使います。
+  失敗を見分けるのは `gh` と `git` の文なので、知らない文の失敗は、今までどおり Blocked になります。
 - 組み込みのエージェントコマンド (Codex を除く) は承認のプロンプトをスキップします。[agents.md](agents.md#安全性) を参照してください。
   Linux では `[sandbox] mode = user` で、エージェントを専用のユーザーで動かし、HOME に届かないようにできます
   (決定事項 28)。Mac と Windows にはまだありません。`[autopilot]`(決定事項 30)では人の見ていない実行が増えるので、
