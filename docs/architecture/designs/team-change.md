@@ -107,10 +107,12 @@ B では draft の PR を作りません。
 
 - 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
-  `stop`、`changed`、`refused`、`escalated`、`usage` を書く。PR には `changed`、`stopped`、`reminder` を書く。
+  `stop`、`stopped`、`changed`、`refused`、`escalated`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
+  確認し直したことを知らせる `renewed` を書く。
   gh にサインインしている人が書いたものだけを数える
 - 実行の記録(`runs/<id>.json`)に `contract`、`part`、`change_used` を足す。カードの本文から行を消しても、B だと分かる
 - 出来事 `change` を足す。約束の Issue の番号か、B のカードの番号を持つ
+- `change-told.json`: 催促のために PR を読んだ結果の写し。読む回数を減らすだけで、消えても催促は増えない
 - `change-held.json`: `task list` に出す「始めない理由」の写し。毎回の確認で書き直す。消えても困らない
 - 手で渡すパッチ: `patches/<id>-<commit>.patch`
 
@@ -118,7 +120,8 @@ B では draft の PR を作りません。
 
 - `new`: AI を 1 回。`find`: リポジトリごとに clone か fetch と、AI を 1 回
 - 毎回の確認: 終わっていないカードのある約束ごとに `gh issue view` を 1 回。In review の B ごとに REST を 1 回。
-  催促の日が来た B は、コメントとレビューを読む REST が 2 回増える。約束のカードがなければ何も増えない
+  催促の日と、決める人に知らせる日だけ、コメントとレビューを読む REST が 3 回増える。約束のカードがなければ何も増えない
+- 約束のカードのエージェントを起動する前と、実行の終わりに `gh issue view` を 1〜2 回
 - 4 つの確認は、`[setup]` とテストを 3 回ずつ動かす。AI は使わない
 
 ## 失敗したとき
@@ -185,4 +188,10 @@ B では draft の PR を作りません。
 - `find` を 1 度もせず、全部の行を人が書いた約束でも `start` は受け付ける。検索できない相手もいるため。その代わり、
   「検索していない」と、画面と約束のコメントに行ごとの判定を書く。`start` の前に Old や New を直しても、行が古いことは
   分からない
+- カードを始めた GitHub アカウントの task-hub だけが、その変更を進める。印つきコメントを、自分のアカウントのものだけ
+  信じるため。ほかの人の task-hub では、カードは「カードがない」という理由で始まらない
+- 版が変わる前にマージされた A や B は、やり直さない。`start` が並べ、残すか戻すかは人が決める。A が新しい版に合わないときは、
+  新しい約束を作る
+- Merge と違い、通知の Reject ボタンは B にも付く。自分が出した PR を自分で取り下げるため。相手の「断り」には数えない
+- 使った量は `metrics.jsonl` と、動いている実行や途中で落ちた実行の `change_used` を足す。どちらもこのマシンの記録だけ
 - `find` と `new` の使用量は上限に入らない。カードがまだないため

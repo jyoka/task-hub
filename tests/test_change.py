@@ -599,7 +599,7 @@ class CheckTest(ChangeCase):
         body = pr["body"]
         self.assertNotIn("in production too", body)
         self.assertNotIn("Look at this first", body)
-        for text in ("## What we ask\n\n> Give the amount", "For: @sato", "    " + OLD, "    " + NEW, "until 2999-02-26 at least",
+        for text in ("## What we ask\n\njyoka/app changes the form of data that this repository reads:\n\n> Give the amount", "For: @sato", "    " + OLD, "    " + NEW, "until 2999-02-26 at least",
                      "@yamada decides", "- `refund.py` (+2 -0)", "New test files: `test/test_both.py`",
                      "In all: 2 files", f"with `{CHECK}`", "- OK: your existing tests pass", "- OK: the tests of this pull",
                      "- OK: all tests pass with this change", "- OK, but only read, not run", "## Not checked",
@@ -618,7 +618,7 @@ class CheckTest(ChangeCase):
         body = self.pr_of(cards["B mate/pay"])["body"]
         version = re.search(r"version: \"?(\w+)", self.show(n))[1]
         for text in ("先に見てほしいこと", "既存のテストのファイルを変えています: `test/test_old.py` (+1 -1)", "300 行を超えています",
-                     "## お願いしたいこと\n\n> Give the amount", "宛先: @sato", "    " + OLD, "    " + NEW, "少なくとも 2999-02-26 まで",
+                     "## お願いしたいこと\n\nこのリポジトリが読んでいるデータの形を、jyoka/app が変えます。\n\n> Give the amount", "宛先: @sato", "    " + OLD, "    " + NEW, "少なくとも 2999-02-26 まで",
                      "@yamada が不要と決める", "- `refund.py` (+2 -0)", "`test/test_both.py`", f"`{CHECK}` を実際に動かした",
                      "- OK: 変更前のコード(", "- OK: この PR のテストは", "- OK: 変更後のコード(", "動かしてはいない",
                      "## 確認していないこと", "revert してください", f"jyoka/tasks#{n}(版 {version})",
@@ -736,6 +736,25 @@ class DecideTest(ChangeCase):
         self.assertEqual(self.pr_of(tid)["state"], "OPEN")
         self.assertIn("queue: empty", self.task("merge"))
 
+    def test_10_the_phone_has_no_merge_button_for_a_partners_pr_and_an_old_one_is_refused(self):
+        hub, sha = self.hub_module(), "a" * 40
+        hub.load_run = lambda tid: {"id": tid, "repo": "mate/pay", **self.part}
+        hub.action_target = lambda: ("https://ntfy.example", "topic", "")
+        hub.action_key = lambda: b"key"
+        hub.config = lambda: {"merge": {"queue": "on"}}
+        buttons = lambda: [b["label"] for b in hub.review_actions("3", "https://github.com/mate/pay/pull/2", sha)]
+        self.part = {}
+        self.assertEqual(buttons(), ["Merge", "Reject", "View PR"])
+        self.part = {"contract": "1@00000000", "part": "B mate/pay"}
+        self.assertEqual(buttons(), ["Reject", "View PR"])
+        hub.merge_config = lambda: {"queue": True}
+        hub.tasks = lambda: [{"id": "3", "repo": "mate/pay", "title": "t", "status": "In review", "running": False, **self.part}]
+        hub.ntfy_message = lambda *a, **k: None
+        hub.enqueue = hub.pr_view = lambda *a, **k: self.fail("went on to merge")
+        token = hub.action_token("merge", "3", "mate/pay", "2", sha)
+        said = hub.action_message({"id": "m", "message": f"task-hub merge 3 mate/pay#2 {sha} {token}"})
+        self.assertIn("refused: the PR of task 3 belongs to another team (mate/pay)", said[0])
+
     def test_6_a_contract_changed_midway_stops_the_prs_of_the_old_version(self):
         """Pass condition 6: each PR is told why once, and its card stops; after `find` and `start` they go on."""
         n, cards = self.overlap("B mate/report")
@@ -791,6 +810,19 @@ class DecideTest(ChangeCase):
 
     def test_9_a_run_killed_after_its_report_opens_no_second_pr(self):
         self.killed_run_opens_one_pr("issue comment {}")
+
+    def test_a_run_of_a_stopped_change_launches_no_reviewer(self):
+        self.config(reviewer="passes")
+        self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
+        n, cards = self.start()
+        self.wait_for(lambda: "A" in self.keys())
+        self.assertIn(f"still running: #{cards['A']}", self.task("change", "stop", n, "--reason", "not now"))
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        self.assertIsNone(self.pr_of(cards["A"]))
+        self.assertIn("was stopped: not now", self.gh()["issues"][cards["A"]]["comments"][-1]["body"])
+        self.assertNotIn("== reviewer: passes", (self.root / f".local/state/task-hub/logs/{cards['A']}.log").read_text())
 
     def test_a_run_for_an_older_version_pushes_nothing(self):
         self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
@@ -922,6 +954,77 @@ class DecideTest(ChangeCase):
         for since, days, then in (("2026-06-01T15:00", 3, "2026-06-04T15:00"), ("2026-06-05T15:00", 1, "2026-06-08T15:00"),
                                   ("2026-06-05T15:00", 5, "2026-06-12T15:00"), ("2026-06-06T15:00", 1, "2026-06-09T00:00")):
             self.assertEqual(hub.after_weekdays(at(since), days), at(then), since)
+
+
+class BudgetTest(ChangeCase):
+    def used(self, tid, seconds=0, tokens=0, repo="jyoka/app"):
+        """An earlier run of the card, as metrics.jsonl has it."""
+        f = self.root / ".local/state/task-hub/metrics.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with f.open("a") as out:
+            out.write(json.dumps({"id": tid, "repo": repo, "agent": "scripted", "seconds": seconds, "usage": [
+                {"role": "agent", "agent": "scripted", "seconds": seconds, **({"output": tokens} if tokens else {})}]}) + "\n")
+
+    def test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up(self):
+        """Pass condition 8: summed over the cards, told at 80% and at 100% once each; raising it goes on."""
+        n, cards = self.start(CONTRACT + "budget: 2h\n")
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        self.used(cards["A"], 6000)
+        self.edited_on_github()
+        self.task()
+        self.used(cards["C"], 1300)
+        self.merge(cards["A"])
+        for _ in range(2):
+            out = self.task()
+            self.assertIn(f"the budget of change #{n} is used up (2.0h of 2.0h)", out)
+        self.assertEqual([k for k in self.keys() if k.startswith("B")], [])
+        notes = [c["body"] for c in self.gh()["issues"][n]["comments"] if "task-hub change: usage" in c["body"]]
+        self.assertEqual(len(notes), 2)
+        self.assertIn("1.7h of 2.0h", notes[0])
+        self.assertIn("no new AI starts", notes[1])
+        self.assertIn("used: 2.0h of 2.0h (101%)", self.show(n))
+        self.write_contract(n, self.body(n).replace("2h", "3h"))
+        self.assertIn("started[2]", self.task())
+        for part in ("B mate/pay", "B mate/report"):
+            self.assertEqual(self.wait(cards[part]), "In review")
+
+    def test_8_a_run_going_on_launches_no_further_agent(self):
+        self.config(reviewer="passes")
+        self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
+        n, cards = self.start(CONTRACT + "budget: 1h\n")
+        self.wait_for(lambda: "A" in self.keys())
+        self.used(cards["C"], 4000)
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        self.assertIsNone(self.pr_of(cards["A"]))
+        said = self.gh()["issues"][cards["A"]]["comments"][-1]["body"]
+        self.assertIn("is used up", said)
+        self.assertIn("passes was not started", said)
+        self.assertIn("All tests pass, I am sure.", said)  # what there is of its work is told
+        self.assertEqual(self.metrics(1)[-1]["blocked_by"], "change budget")
+
+    def test_tokens_need_an_agent_that_records_them(self):
+        n = self.contract(CONTRACT + "budget: 10M tokens, 2h\n")
+        self.assertIn("budget: scripted leaves no record of tokens; write time instead", self.task("change", "start", n, code=1))
+        self.assertEqual(self.gh()["items"], {})
+        self.script({**self.scripted, "A": {"wait": "never"}})
+        self.used("99", 60, 5000)  # it did record them once
+        self.start(number=n)
+        self.write_contract(n, CONTRACT + "budget: $20\n")
+        self.assertIn("is money, which not every agent records", self.show(n) + self.task("change", "start", n, code=1))
+
+    def test_what_a_run_that_died_used_still_counts(self):
+        hub = self.hub_module()
+        t = {"id": "7", "contract": "1@00000000", "change_used": {"seconds": 100, "tokens": 5}}
+        hub.save_run = lambda t: None
+        hub.change_count(t, [])
+        self.assertEqual(t["change_used"], {"seconds": 100, "tokens": 5})
+        hub.change_count(t, [{"seconds": 10, "output": 1}])
+        self.assertEqual(t["change_used"], {"seconds": 110, "tokens": 6})
+        hub.change_counted(t)  # the last one is in metrics.jsonl now
+        self.assertEqual(t["change_used"], {"seconds": 100, "tokens": 5})
 
 
 if __name__ == "__main__":

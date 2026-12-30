@@ -303,11 +303,11 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # process died there is known for its own (undo_left_merge)
 # contract, part: the team change the card belongs to (`120@3fa9c1d2`) and its part of it (`A`, `B owner/name`, `C`), from
 # its Goal (change_card). Kept here too: the Goal's lines taken out do not make a partner's PR mergeable (never_merged)
-# change_used: what this run used so far, for the change's budget while it runs (change_used)
+# change_used: {seconds, tokens} the card's runs used that METRICS has not: the run going on, and those that died before
+# they were recorded. Never cleared by a new run: the change's budget counts them (change_spent)
 RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "snap_left", "review_attempt", "interrupted", "resumes",
              "resumed", "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until",
-             "limit_agent", "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup",
-             "change_used")
+             "limit_agent", "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
 MAX_RESUMES = 1  # a run that stops unexpectedly is resumed this often, then Blocked (decision 7); no setting
 RESUME_STAGES = ("preparing", "setup", "agent", "review", "retry", "finishing")  # the stages a run can go on from
 LIMITS = STATE / "limits"  # <agent>.json: until when that agent's usage limit holds back its runs (note_limit)
@@ -3584,6 +3584,15 @@ class UsageLimit(Exception):
         self.agent, self.reset, self.said = agent, reset, said
 
 
+class ChangeSpent(UsageLimit):
+    """The team change the run belongs to used up its budget, or was stopped or changed: no agent of it is launched any
+    more (change_guard)."""
+
+    def __init__(self, agent, said, kind="change budget"):
+        super().__init__(agent, None, said)
+        self.kind = kind  # the run's blocked_by in METRICS
+
+
 def clock():
     """Now, as an aware UTC time, for the usage limits. TASK_NOW (an ISO time) sets it, for the tests."""
     given = os.environ.get("TASK_NOW")
@@ -3693,7 +3702,21 @@ def limit_lines():
 def limit_stop(t, limit, say, record, began):
     """The run's agent hit its usage limit: the run ends here with its card Blocked, its stage kept, and the first
     check of the board after the reset (sync) starts it again from that stage (limit_relaunch). After MAX_LIMIT_WAITS
-    waits, or at a stage no run goes on from, the card is Blocked for the human instead."""
+    waits, or at a stage no run goes on from, the card is Blocked for the human instead. A change's budget that is used
+    up (ChangeSpent) resets at no time: Blocked for the human too, with the report there is."""
+    if isinstance(limit, ChangeSpent):
+        say(f"== {limit.said}")
+        try:
+            take_card(t)
+            report_comment(t, blocked=limit.said, report=(agent_file(Path(t["worktree"]) / REPORT_FILE) or "").strip())
+            set_status(t, BLOCKED, reason=limit.said)
+        except RuntimeError as e:  # the next check of the board blocks it (sync)
+            say(f"== could not report it: {e}")
+        set_stage(t, "")
+        record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
+                    "status": BLOCKED, "blocked_by": limit.kind}, say)
+        change_counted(t)
+        return
     stage, until, waits = t.get("stage") or "", max(limit.reset, clock()) + datetime.timedelta(seconds=LIMIT_MARGIN), \
         int(t.get("limit_waits") or 0)
     note_limit(limit.agent, until, limit.said)
@@ -3718,6 +3741,7 @@ def limit_stop(t, limit, say, record, began):
         set_stage(t, "")
     record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
                 "status": BLOCKED, "blocked_by": "limit"}, say)
+    change_counted(t)
     say(f"== task {t['id']} is now {BLOCKED}" + (f"; it goes on at {shown_time(until)}." if goes_on else
                                                  f". This pane stays open; `task done {t['id']}` closes it."))
 
@@ -4427,6 +4451,8 @@ def run_agent_process(agent, prompt, wt, say, label, usage=None, t=None, resume=
     """Run one agent launch; its role, agent, seconds, and what it used (when readable) go into the `usage` list.
     t: the run, whose record notes the agent's pid while it runs. resume: with [resume] <agent> (agent_command).
     session: its {session}; None, a new one."""
+    if t is not None and t.get("contract"):
+        change_guard(t, agent, usage or [], say)
     say(f"== {label}: {agent}" + (" ([resume])" if resume and has_resume_command(agent) else ""))
     began = time.time()
     code = agent_process(agent, prompt, wt, say, t, resume, session)
@@ -4451,6 +4477,8 @@ def run_agent_process(agent, prompt, wt, say, label, usage=None, t=None, resume=
                 said.append(f"{used['credits']:.2f} credits")
             say(f"== {label} used {', '.join(said)}, models {', '.join(used['models']) or 'unknown'}")
         usage.append(entry)
+        if t is not None and t.get("contract"):
+            change_count(t, usage)
         if t is not None:
             try:
                 over_budget(t, usage, say)
@@ -6379,10 +6407,11 @@ def run_task(t, say):
                 record["replan"] = "limit"
                 if t.get("snap"):  # what it changed before it stopped
                     release_snapshot(t, t["snap"].split())
-                until = max(e.reset, clock()) + datetime.timedelta(seconds=LIMIT_MARGIN)
-                note_limit(e.agent, until, e.said)
                 say(f"== replanner: {e.agent}: {e.said}; not triaged")
-                emit(t, "limit", agent=e.agent, stage="replanning", until=until.isoformat(), reason=e.said)
+                if not isinstance(e, ChangeSpent):
+                    until = max(e.reset, clock()) + datetime.timedelta(seconds=LIMIT_MARGIN)
+                    note_limit(e.agent, until, e.said)
+                    emit(t, "limit", agent=e.agent, stage="replanning", until=until.isoformat(), reason=e.said)
     except RuntimeError as e:
         status = BLOCKED
         record["blocked_by"] = "finish error"
@@ -6398,6 +6427,7 @@ def run_task(t, say):
     set_stage(t, "")  # the pid stays: once this process is gone, `alive` knows the run has ended
     record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
                 "status": status}, say)
+    change_counted(t)
     stays = getattr(display_named(t.get("display")), "stays_in_review", False)
     if status == IN_REVIEW and (t.get("tab") or t.get("workspace")) and not stays:  # `task log` keeps what it showed
         say(f"== task {t['id']} is now {status}. Closing this tab; `task log {t['id']}` has the output.")
@@ -8640,9 +8670,10 @@ def fix_conflicts(t, wt, base, say, theirs):
     if conflicted:
         say(f"== conflicts: {', '.join(conflicted)}")
         try:
-            code = run_agent_process(t["agent"], build_fix_prompt(t, base, conflicted), wt, say, "conflict fixer", t=t)
+            code = run_agent_process(t["agent"], build_fix_prompt(t, base, conflicted), wt, say, "conflict fixer",
+                                     [] if t.get("contract") else None, t)  # a change's budget counts it (change_count)
         except UsageLimit as e:
-            return f"the conflict fixer hit its usage limit: {e.said}", "", conflicted, False
+            return (e.said if isinstance(e, ChangeSpent) else f"the conflict fixer hit its usage limit: {e.said}"), "", conflicted, False
         say(f"== agent exited with code {code}")
         report = agent_file(wt / REPORT_FILE) or ""
         if not report.strip():
@@ -12148,14 +12179,41 @@ def change_used(change, of=None):
     return used
 
 
-def change_spent(change, more=None):
-    """(the largest share of its budget the change used, how that reads), (0, "") without a budget. more: used too, by
-    a run that has not noted it yet."""
+def change_spent(change):
+    """(the largest share of its budget the change used, how that reads), (0, "") without a budget."""
     if not change.limits:
         return 0, ""
     used = change_used(change)
-    share, k = max(((used[k] + (more or {}).get(k, 0)) / n, k) for k, n in change.limits.items())
-    return share, f"{budget_text(k, used[k] + (more or {}).get(k, 0))} of {budget_text(k, change.limits[k])}"
+    share, k = max((used[k] / n, k) for k, n in change.limits.items())
+    return share, f"{budget_text(k, used[k])} of {budget_text(k, change.limits[k])}"
+
+
+def change_guard(t, agent, usage, say):
+    """Before every launch of an agent for a change's card: ChangeSpent when the change's budget is used up, or its
+    contract changed or was stopped. Read from the contract each time, so a raised budget counts at once. usage: this run's launches so far."""
+    change = outlast(lambda _again: read_change(t["contract"].partition("@")[0]), say)
+    change_count(t, usage)
+    if why := change_moved(t, change):  # what it would do is thrown away at the end (change_finish)
+        raise ChangeSpent(agent, why, "change")
+    share, text = change_spent(change)
+    if share >= 1:
+        raise ChangeSpent(agent, f"the budget of change #{change.id} is used up ({text}): {agent} was not started. Raise "
+                                 "`budget:` in the contract, then move the card to Ready")
+
+
+def change_count(t, usage):
+    """Note in the run record what this run used so far, on top of what an earlier one that died left there."""
+    used = {k: n for k, n in run_used(usage).items() if k in ("seconds", "tokens")}
+    lost = t.setdefault("change_lost", t.get("change_used") or {})  # in memory only
+    t["change_used"] = {k: lost.get(k, 0) + used.get(k, 0) for k in {*lost, *used}}
+    save_run(t)
+
+
+def change_counted(t):
+    """The run is in METRICS now: what it used is not counted twice."""
+    if t.get("contract") and "change_lost" in t:
+        t["change_used"] = t["change_lost"] or ""
+        save_run(t)
 
 
 def unmetered(agents, limits):
@@ -12482,7 +12540,8 @@ def change_show(a):
         *([f"  stopped: {q(change.stopped)}"] if change.stopped else []),
         *([f"  changed: the contract was edited after it was started (`task change find {change.id}`, then `task change "
            f"start {change.id}` goes on with @{change.version})"] if change.cards and not change.started and not change.stopped else []),
-        f"  next: {f'`task change start {change.id}`' if not problems and not change.cards else CHANGE_STATES[state]}",
+        "  next: " + (f"`task change start {change.id}`" if change.stopped or not problems and not change.cards else
+                      f"`task change find {change.id}`" if change.cards and not change.started else CHANGE_STATES[state]),
         *(table("affects", list(change.rows.values()), ["repo", "verdict", "evidence", "contact"]) if change.rows else
           ["affects: none written yet"]),
         *(table("cards", rows, ["part", "id", "repo", "status", "ask", "pr", "waits_for", "used"]) if rows else []),
@@ -12502,7 +12561,7 @@ PARTNER_TEXT = {
         "first": "Look at this first",
         "tests_changed": "It changes existing test files: {files}",
         "large": "It changes {lines} lines, more than {most}",
-        "ask": "What we ask", "for": "For: {who}", "old": "The old form:", "new": "The new form:",
+        "ask": "What we ask", "from": "{repo} changes the form of data that this repository reads:", "for": "For: {who}", "old": "The old form:", "new": "The new form:",
         "nothing": "If you do nothing",
         "nothing_text": "Everything works as it does now, until {until} at least. The old form is not removed before this "
                         "pull request is merged, or {tie} decides that it is not needed. No answer is never taken for a yes.",
@@ -12534,7 +12593,7 @@ PARTNER_TEXT = {
         "first": "先に見てほしいこと",
         "tests_changed": "既存のテストのファイルを変えています: {files}",
         "large": "変更が {lines} 行あり、{most} 行を超えています",
-        "ask": "お願いしたいこと", "for": "宛先: {who}", "old": "古い形:", "new": "新しい形:",
+        "ask": "お願いしたいこと", "from": "このリポジトリが読んでいるデータの形を、{repo} が変えます。", "for": "宛先: {who}", "old": "古い形:", "new": "新しい形:",
         "nothing": "何もしないとどうなるか",
         "nothing_text": "少なくとも {until} までは、今のまま動きます。この PR がマージされるか、{tie} が不要と決めるまで、"
                         "古い形は消しません。返事がないことを、同意とは扱いません。",
@@ -12802,7 +12861,7 @@ def partner_body(t, change, facts, language):
     tie = change.person("tie-break")
     parts = [
         *(["> **" + text["first"] + "**\n" + "\n".join(f"> - {line}" for line in first)] if first else []),
-        f"## {text['ask']}", quoted(without_comments(change.sections["Change"])),
+        f"## {text['ask']}", text["from"].format(repo=change.repo), quoted(without_comments(change.sections["Change"])),
         *([text["for"].format(who=contact)] if contact else []),
         text["old"], block(change.example("Old")), text["new"], block(change.example("New")),
         f"## {text['nothing']}",
