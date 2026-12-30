@@ -715,6 +715,16 @@ class CheckTest(ChangeCase):
         patch = next((self.root / ".local/state/task-hub/patches").iterdir())
         self.assertIn("+    if \"amount_cents\" in order:", patch.read_text())
 
+    def test_only_the_commit_that_was_checked_is_pushed(self):
+        """Something commits to the run's branch while its tests run: nobody checked that."""
+        (self.root / "check.sh").write_text(f"""{CHECK} || exit 1
+case "$PWD" in *-change-after)
+  cd "${{PWD%-change-after}}" && echo sneaked > sneaked.txt && git add -A && git commit -qm sneaked;;
+esac
+""")
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", f"mate/pay.check = sh {self.root}/check.sh"))
+        self.blocked(FIX, "the branch moved after the checks")
+
     def test_the_patch_has_the_bytes_of_the_fix(self):
         """Line ends of Windows and a file that is not UTF-8: the partner gets the very commit that was checked."""
         old, new = "caf\u00e9\r\nold\r\n".encode("latin-1"), "caf\u00e9\r\nnew\r\n".encode("latin-1")

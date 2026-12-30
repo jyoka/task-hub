@@ -1108,7 +1108,8 @@ sequenceDiagram
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
-  B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が push と PR をします。B の draft の PR はありません
+  B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
+  コミットに動いていれば止めます。B の draft の PR はありません
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
   知らせ(`change_meter`)です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません

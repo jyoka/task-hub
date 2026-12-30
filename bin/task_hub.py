@@ -6565,11 +6565,12 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     return status
 
 
-def push_branch(wt, branch, say):
-    """Push the worktree's HEAD to the task's branch and make that its upstream, for a person's `git push` and `git
+def push_branch(wt, branch, say, commit="HEAD"):
+    """Push the worktree's HEAD (or that commit of it) to the task's branch and make that its upstream, for a person's `git push` and `git
     status` there. Not `git push -u`: it writes the clone's config each time, and when another git has it locked it
     exits 0 with the old upstream (the base). Here only the write is tried again, not the push, and only when needed."""
-    git_shared(wt, "push", "-q", "origin", f"HEAD:{branch}", check=True)
+    git_shared(wt, "push", "-q", "origin", f"HEAD:{branch}" if commit == "HEAD" else f"{commit}:refs/heads/{branch}",
+               check=True)
     if git_shared(wt, "rev-parse", "--symbolic-full-name", "@{u}").stdout.strip() == f"refs/remotes/origin/{branch}" \
             or git_shared(wt, "symbolic-ref", "-q", "HEAD").returncode != 0:  # on no branch: nothing to set, as push -u
         return
@@ -12950,8 +12951,12 @@ def change_finish(t, wt, done, parsed, say):
 
 def change_deliver(t, wt, partner, base, say):
     """Push a checked fix and open or update its PR (t["pr"]). Without the right to, keep it as a patch and return why."""
+    at = [git_shared(wt, "rev-parse", ref).stdout.strip() for ref in ("HEAD", f"refs/heads/{t['branch']}")]
+    if at != [partner["head"]] * 2:
+        return (f"the branch moved after the checks (they ran on {partner['head'][:12]}); nothing was pushed. Look at "
+                f"{home(wt)}, then move the card to Ready")
     try:
-        push_branch(wt, t["branch"], say)
+        push_branch(wt, t["branch"], say, partner["head"])
         t["pr"] = upsert_pr(t, partner["body"], False, base.split("/", 1)[-1], partner["title"])
     except GitHubAway:
         raise  # outlast tries again
