@@ -1111,7 +1111,7 @@ sequenceDiagram
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
-  A と B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
+  A と B は `change_checks`(テストを 3 回か 4 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
   コミットに動いていれば止めます。B の draft の PR はありません
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
@@ -1169,7 +1169,7 @@ sequenceDiagram
 | `share/worktrees/<id>` | `ensure_worktree`、エージェント(`[sandbox] mode = user` ではどちらも専用ユーザー。task-hub の読み書きも `shared_read`、`shared_write` でそのユーザーから) | `finish`、`cleanup`、Kiro の拡張(変更のタブ。読むだけの git) | git worktree |
 | `share/worktrees/<id>/.claude/settings.local.json` | `write_rules`(Goal に Rules があるとき) | エージェント(Claude Code) | JSON。`permissions` の `allow` / `ask` / `deny`。`.git/info/exclude` でコミットしない |
 | `share/worktrees/<id>/.task-durable/` | B の実行役(`durable/`、`[agents] durable` のときだけ) | B の実行役、比べる実験(`*.usage.json`) | `<session>.sqlite`(と `-wal`、`-shm`。Pi Durable の会話とタスク)、`<session>.lock`(持ち主の pid。O_EXCL で作り、死んだ持ち主のものは取り直す)、`<session>.groups/<番号>`(動いている bash のコマンドのプロセスグループ。`group-shell` がコマンドの間だけ置き、中身はグループの先頭の開始時刻(`ps` の `lstart`)。次の起動は、先頭がまだその `group-shell`(pid、pgid、開始時刻が同じ)のグループだけを止め、ファイルは全部消す。Pi Durable が SIGKILL で止めたコマンド(timeout、SIGTERM での close)のファイルは残るため)、`<session>.usage.json`(`harness.usage()`)、`.gitignore`(`*`。task-hub はコミットしない)。`cleanup` が worktree と一緒に消す |
-| `share/worktrees/<id>-change-<確認>` | `run_check`(終わると消す。kill で残れば次の確認が消す) | `[change] <repo>.check` のコマンド | git。`before`、`new-tests-before`、`after` の 3 つ |
+| `share/worktrees/<id>-change-<確認>` | `run_check`(終わると消す。kill で残れば次の確認が消す) | `[change] <repo>.check` のコマンド | git。`before`、`new-tests-before`、`after`、`old-tests-after` の 4 つまで |
 | `share/sandbox-used` | `check_sandbox`(`[sandbox] mode = user` のときと、`off` で専用ユーザーの ACL を見つけたとき) | `refuse_after_user`(読むだけ)、`check_sandbox`(`off` で ACL がなく `repos` と `worktrees` が無くなったら消す) | 空のファイル |
 | `share/prompts/<id>.md` | `build_prompt` | `task _run` | Markdown |
 | `share/prompts/<id>-comments.md` | `launch`(渡す人のコメントがあるときだけ。ないときは消す) | `build_review_prompt`、`build_re_review_prompt` | Markdown(`comments_text`) |

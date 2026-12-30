@@ -12100,10 +12100,11 @@ def word_spellings(word):
     return list(dict.fromkeys([word, "_".join(parts), "-".join(parts), "".join(parts)])) if len(parts) > 1 else [word]
 
 
-def change_grep(repo_dir, ref, words):
-    """Every line of ref that has one of words, as (path, line, text): the program's own search, before any agent."""
+def change_grep(repo_dir, ref, words, paths=()):
+    """Every line of ref (of paths) that has one of words, as (path, line, text): the program's own search, before any
+    agent."""
     r = git_shared(repo_dir, "grep", "-z", "-n", "-I", "-i", "-F", "--full-name", "--no-color",
-                   *(a for w in words for s in word_spellings(w) for a in ("-e", s)), ref, "--")
+                   *(a for w in words for s in word_spellings(w) for a in ("-e", s)), ref, "--", *paths)
     if r.returncode not in (0, 1):  # 1: nothing found
         raise RuntimeError(f"git grep failed: {git_said(r)}")
     found = []
@@ -12870,6 +12871,9 @@ PARTNER_TEXT = {
         "ok1": "OK: your existing tests pass on the code before this change ({base})",
         "ok2": "OK: the tests of this pull request fail on the code before this change",
         "ok3": "OK: all tests pass with this change ({head})",
+        "ok_old": "OK: your existing tests, exactly as they were, pass with this change too. The old form is in them: {files}",
+        "no_old": "None of your existing tests uses the old form. That it still works was only read in the new tests, not "
+                  "shown by a test of yours",
         "ok4": "OK, but only read, not run: the lines added to the tests have the field names of the old and the new form. "
                "That the tests really go through both was not checked",
         "values": "The tests use other values than the two examples above",
@@ -12902,6 +12906,9 @@ PARTNER_TEXT = {
         "ok1": "OK: 変更前のコード({base})で、既存のテストが全部通る",
         "ok2": "OK: この PR のテストは、変更前のコードでは落ちる",
         "ok3": "OK: 変更後のコード({head})で、テストが全部通る",
+        "ok_old": "OK: 既存のテストは、変える前のままでも、この変更で全部通る。古い形が出てくるテスト: {files}",
+        "no_old": "既存のテストに、古い形を使うものがありません。古い形が今も動くことは、新しいテストの文字を見ただけで、"
+                  "そちらのテストでは確かめていません",
         "ok4": "OK(文字の確認だけで、動かしてはいない): テストに足した行に、古い形と新しい形の項目名がある。"
                "テストが本当に両方を通るかは確かめていない",
         "values": "テストの値は、上の 2 つの例とは違います",
@@ -12972,9 +12979,9 @@ def test_globs(cfg, repo):
     return [f":(top,glob){g}" for g in re.split(r"[,\s]+", cfg["tests"].get(repo.lower(), "")) if g]
 
 
-def run_check(t, repo_dir, name, commit, files, head, command, say):
+def run_check(t, repo_dir, name, commit, files, head, command, say, without=()):
     """(exit code or None after CHECK_SECONDS, output) of command in a new worktree of commit, with [env] and [setup]
-    as a run has, and files taken from head. Raises RuntimeError when the worktree cannot be made ready."""
+    as a run has, files taken from head and those of without taken away. Raises RuntimeError when the worktree cannot be made ready."""
     wt = DATA / "worktrees" / f"{t['id']}-change-{name}"
 
     def remove():
@@ -12989,6 +12996,8 @@ def run_check(t, repo_dir, name, commit, files, head, command, say):
         copy_env_files(t, wt)
         if stop := run_setup(t, wt, say, "finishing"):
             raise RuntimeError(stop)
+        for path in without:
+            shared_unlink(wt / path)
         for n in range(0, len(files), 200):
             git_shared(wt, "checkout", "-q", head, "--", *(f":(top,literal){f}" for f in files[n:n + 200]), check=True)
         say(f"== change check, {name}: {without_secrets(command)}")
@@ -13039,7 +13048,9 @@ def change_checks(t, wt, change, cfg, say):
             plus, minus, path = entry.split("\t", 2)
             sizes[path] = tuple(int(n) if n.isdigit() else 0 for n in (plus, minus))  # "-" for a binary file
     tests = changed(*globs)
-    facts = {"base": base, "head": head, "command": without_secrets(command), "sizes": sizes,
+    # the only proof by a program that the old form still works: tests that had it before the change
+    had = change_grep(clone_dir(repo), base, change_words(change)[:CHANGE_WORDS], globs)
+    facts = {"base": base, "head": head, "old_form": list(dict.fromkeys(path for path, _, _ in had)), "command": without_secrets(command), "sizes": sizes,
              "new_tests": [p for how, p in tests if how == "A"], "old_tests": [p for how, p in tests if how != "A"]}
 
     def result(why, output=""):
@@ -13057,13 +13068,18 @@ def change_checks(t, wt, change, cfg, say):
         return result(f"check 4 failed: the new tests do not use both examples of the contract (missing: "
                       f"{', '.join(missing)})")
     repo_dir = clone_dir(repo)
-    for name, commit, files, passes, why in (
-            ("before", base, [], True, f"check 1 failed: {repo}'s own tests fail already on the code before the change"),
+    runs = [("before", base, [], True, f"check 1 failed: {repo}'s own tests fail already on the code before the change"),
             ("new-tests-before", base, given, False,
              "check 2 failed: the new tests also pass on the code before the change, so they show nothing"),
-            ("after", head, [], True, "check 3 failed: the tests fail with the change")):
+            ("after", head, [], True, "check 3 failed: the tests fail with the change")]
+    if facts["old_tests"]:  # a fix that changes a test may have changed what it asks for: both forms must work, not one
+        runs.append(("old-tests-after", head, facts["old_tests"], True, "check 3 failed: the tests as they were before the "
+                     f"change, which it changed or removed ({', '.join(map(one_line, facts['old_tests'][:5]))}), fail with it"))
+    for name, commit, files, passes, why in runs:
+        old = name == "old-tests-after"  # its new tests may need what it changed in the old ones: they ran already
         try:
-            code, output = run_check(t, repo_dir, name, commit, files, head, command, say)
+            code, output = run_check(t, repo_dir, name, commit, files, base if old else head, command, say,
+                                     facts["new_tests"] if old else ())
         except RuntimeError as e:
             return result(f"the checks could not run: {e}")
         if code is None:
@@ -13159,6 +13175,7 @@ def partner_body(t, change, facts, language):
     block = lambda s: "\n".join("    " + line for line in s.splitlines())
     added, removed = (sum(n[i] for n in sizes.values()) for i in (0, 1))
     first = [text["tests_changed"].format(files=listed(facts["old_tests"], size))] * bool(facts["old_tests"]) + \
+            [text["no_old"]] * (not facts["old_form"]) + \
             [text["large"].format(lines=added + removed, most=CHANGE_LINES)] * (added + removed > CHANGE_LINES)
     paths, contact = list(sizes), change_contact(change, t["part"])
     tie = change.person("tie-break")
@@ -13175,7 +13192,9 @@ def partner_body(t, change, facts, language):
         + text["total"].format(files=len(paths), added=added, removed=removed),
         f"## {text['checks']}", text["checks_text"].format(command=one_line(facts["command"]).replace("`", "'")),
         "\n".join(["- " + text["ok1"].format(base=facts["base"][:8]), "- " + text["ok2"],
-                   "- " + text["ok3"].format(head=facts["head"][:8]), "- " + text["ok4"]]
+                   "- " + text["ok3"].format(head=facts["head"][:8])]
+                  + ["- " + text["ok_old"].format(files=listed(facts["old_form"], code))] * bool(facts["old_form"])
+                  + ["- " + text["ok4"]]
                   + ["- " + text["values"]] * (not facts["exact"])),
         f"## {text['unchecked']}", text["unchecked_text"], f"## {text['undo']}", text["undo_text"],
         f"## {text['contract']}", text["contract_text"].format(ref=change.ref(), version=change.version),

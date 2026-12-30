@@ -684,6 +684,34 @@ class CheckTest(ChangeCase):
             self.assertIn(f"no `{key}` in [change]", self.task("change", "start", n, code=1))
         self.assertEqual(self.gh()["items"], {})
 
+    def test_the_tests_as_they_were_pass_with_the_fix(self):
+        """The fix that breaks the old form and changes the test that would have said so."""
+        only_new = {"files": {"refund.py": READS_NEW, "test/test_both.py": NEW_TEST + f"# {OLD}\n"}}
+        said = "check 3 failed: the tests as they were before the change, which it changed or removed (test/test_old.py), fail with it (exit 1)"
+        self.script({**self.scripted, "B mate/report": {"files": {**only_new["files"], "test/test_old.py": None}}})
+        self.blocked({"files": {**only_new["files"], "test/test_old.py": OLD_TEST.replace('"amount": 3.0', '"amount_cents": 300')}}, said)
+        tid = next(n for n, i in self.gh()["issues"].items() if "Part: B mate/report" in i["body"])
+        self.assertIsNone(self.pr_of(tid))
+        self.assertIn(said, self.gh()["issues"][tid]["comments"][-1]["body"])
+
+    def test_a_changed_test_that_still_passes_as_it_was_is_no_problem(self):
+        """Its own new helper is not there in that run, so the new tests are not either."""
+        self.commit("mate/pay", {"test/helper.py": "A = 1\n"})
+        fix = {**FIX["files"], "test/helper.py": "A = 1\nB = 2\n", "test/test_both.py": "from helper import B\n" + BOTH_TEST}
+        self.script({**self.scripted, "B mate/pay": {"files": fix}})
+        _, cards = self.overlap()
+        body = self.pr_of(cards["B mate/pay"])["body"]
+        self.assertIn("OK: your existing tests, exactly as they were, pass with this change too", body)
+        self.assertIn("The old form is in them: `test/test_old.py`", body)
+
+    def test_the_pr_says_when_no_test_had_the_old_form(self):
+        self.commit("mate/pay", {"test/test_old.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_t(self):\n        pass\n"})
+        _, cards = self.overlap()
+        first = self.pr_of(cards["B mate/pay"])["body"].partition("## ")[0]
+        self.assertIn("None of your existing tests uses the old form. That it still works was only read in the new tests, not shown "
+                      "by a test of yours", first)
+        self.assertNotIn("None of your existing tests", self.pr_of(cards["B mate/report"])["body"])
+
     def test_what_a_failed_check_printed_stays_on_this_machine(self):
         """It may hold a key of any shape (#260): the Issue says which check, its exit code and which file to read."""
         prints = 'print("the key is abcd1234 SHOP_API_KEY=" + "\\x1b[1m" + "wxyz5678" * 2)\n' + READS_NEW
