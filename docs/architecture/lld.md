@@ -614,6 +614,11 @@ on と off のほかの値は、同期の前に `fail` します。時刻はテ�
   1 つでもあるか、確かめられなければ、タブ、worktree、ブランチ、記録をすべて残し、わけを記録の `cleanup` に書いて、わけが
   変わったときだけ出来事 `cleanup` を書きます。何もなければ `cleanup` に `removing` と書いてから消します。途中で消せなかった
   worktree は git が読めなくなるので、次の確認は `removing` を見て、調べずに続きを消します
+- 開始も、このマシンにしかない変更を消しません
+  - Base branch を変えて作り直すとき、`ensure_worktree` は同じ `unsaved_work` で調べます。何かあれば消さず、`could not start: ...`
+    で Blocked にします。落ちた実行のエージェントが残した変更も同じです。捨てるかは人が決めます
+  - worktree のフォルダがもうないとき、`git worktree add -B` は手元の `task/<id>` を GitHub のものに合わせます。その前に
+    `keep_branch` が、手元にしかないコミットを `kept/task/<id>-<sha の 7 文字>` のブランチに残し、`cleanup`(`kept`)を書きます
 
 ### 4.4 ボードの読み取り(`task list`)
 
@@ -1781,6 +1786,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_what_a_conflict_fix_wrote_is_never_merged_by_autopilot_alone`、
     `test_autopilot_still_merges_after_a_clean_merge_of_the_base`、
     `test_a_push_to_a_pr_autopilot_queued_waits_for_a_person_whose_task_merge_then_lets_it_go_on`)
+62. Base branch を変えて始め直しても、フォルダを手で消した worktree を作り直しても、このマシンにしかない変更は消えない。前者は
+    Blocked にしてわけを書き、後者はコミットを別のブランチに残す(`test_another_base_branch_never_costs_work_that_is_only_here`、
+    `test_commits_of_a_worktree_deleted_by_hand_stay_on_a_branch_when_the_task_starts_again`)
 
 ## 10. テストの仕組み
 

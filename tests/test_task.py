@@ -7654,6 +7654,53 @@ esac""")
         self.assertIn("one file not committed (by-hand.txt)", out)
         self.assertTrue((wt / "by-hand.txt").exists())
 
+    def on_base(self, tid, base):
+        db = self.gh()
+        db["items"][f"PVTI_{tid}"]["values"]["base branch"] = base
+        db["issues"][tid]["body"] = "Say hello. MODE:ok"
+        self.save_db(db)
+
+    def test_another_base_branch_never_costs_work_that_is_only_here(self):
+        # nothing is on GitHub yet, so the task starts over from the new base; that removed the worktree unseen
+        self.push_branch("dev", "dev.txt")
+        for how in ("not committed", "not pushed"):
+            with self.subTest(how):
+                tid, wt = self.ended("stuck", "Blocked")
+                (wt / "by-hand.txt").write_text("hours of work\n")
+                if how == "not pushed":
+                    self.git(wt, "add", "by-hand.txt")
+                    self.git(wt, "commit", "-qm", "by hand")
+                self.on_base(tid, "dev")
+                self.task("start", tid)
+                self.assertEqual(self.status(tid), "Blocked")
+                reason = self.events_of(tid)[-1]["reason"]
+                self.assertIn("Base branch was changed", reason)
+                self.assertIn(how, reason)
+                self.assertEqual((wt / "by-hand.txt").read_text(), "hours of work\n")
+                command = re.search(r"`(git [^`]+)`", self.comments(tid)[-1])[1]  # thrown away as it says: a new start
+                subprocess.run(["sh", "-c", command], check=True, env=self.env, capture_output=True)
+                self.task("start", tid)
+                self.assertEqual(self.wait(tid), "In review", self.comments(tid))
+                self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "dev.txt", "hello.txt"])
+
+    def test_commits_of_a_worktree_deleted_by_hand_stay_on_a_branch_when_the_task_starts_again(self):
+        # the documented way to start from GitHub's again; `worktree add -B` moved the local branch off them
+        tid, wt = self.ended("blocked", "Blocked")
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        self.git(wt, "add", "by-hand.txt")
+        self.git(wt, "commit", "-qm", "by hand")
+        sha = self.git(wt, "rev-parse", "HEAD")
+        shutil.rmtree(wt)
+        db = self.gh()
+        db["issues"][tid]["body"] = "Say hello. MODE:ok"
+        self.save_db(db)
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review", self.comments(tid))
+        self.assertNotIn("by-hand.txt", self.origin_files(f"task/{tid}"))
+        self.assertIn(f"kept/task/{tid}-{sha[:7]}", self.kept_events(tid)[-1]["reason"])
+        self.assertEqual(self.git(self.root / self.CLONE_GIT, "show", f"kept/task/{tid}-{sha[:7]}:by-hand.txt"),
+                         "hours of work")
+
     def test_a_worktree_git_cannot_read_is_kept(self):
         tid, wt = self.ended("blocked", "Blocked")
         (wt / "by-hand.txt").write_text("hours of work\n")

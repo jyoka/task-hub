@@ -3296,6 +3296,10 @@ def ensure_worktree(t):
             raise RuntimeError(f"Base branch was changed after the first run (was {first.get('base') or 'empty'}); "
                                f"set it back, or close the PR and delete branch task/{t['id']} to start over")
         if (wt / ".git").exists():  # nothing on GitHub yet: start over from the new base
+            kept = unsaved_work(t, repo_dir, wt, t["branch"])
+            if kept:  # the agent's own of a run that died too: the human says whether it goes
+                raise RuntimeError(f"Base branch was changed after the first run (was {first.get('base') or 'empty'}), "
+                                   f"which starts over in a new worktree; {kept}; or set Base branch back")
             t["worktree"] = str(wt)
             set_aside_report(t, "undelivered")
             git_shared(repo_dir, "worktree", "remove", "--force", wt, check=True)
@@ -3326,6 +3330,7 @@ def ensure_worktree(t):
         base = f"origin/{branch}"
     else:
         base = base_ref(t, repo_dir)
+    keep_branch(t, repo_dir, branch)
     git_config(repo_dir, "worktree", "add", "-q", "-B", branch, wt, base, check=True)
     t["worktree"] = str(wt)
     save_run(t)  # env files, Issue reads, or herdr may fail next: keep ownership for retries and cleanup
@@ -6463,6 +6468,23 @@ def unsaved_work(t, repo, wt, branch):
             f"away with `{'; '.join(drop)}`")
 
 
+def keep_branch(t, repo, branch):
+    """Before `worktree add -B` moves the clone's local branch to GitHub's (its worktree is gone): commits of it that
+    are only here stay on a branch of their own, and the event `cleanup` says which."""
+    tip = git_shared(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip()
+    if not tip:
+        return
+    try:
+        if not unpushed(t, repo, [tip], branch):
+            return
+    except (RuntimeError, ValueError):  # it cannot be told: kept
+        pass
+    name = f"kept/{branch}-{tip[:7]}"
+    git_shared(repo, "branch", "-f", "--no-track", name, tip, check=True)
+    emit(t, "cleanup", action="kept", pr=t.get("pr", ""),
+         reason=f"kept the commits of {branch} that are only on this machine as branch {name} in {home(repo)}")
+
+
 def cleanup(t):
     """Close this task's tab or workspace, remove its worktree and its local branch (only ones task-hub made).
 
@@ -6900,6 +6922,7 @@ def merge_worktree(t, head):
     wt = Path(t.get("worktree") or DATA / "worktrees" / t["id"])
     if not (wt / ".git").exists():  # the task ran on another machine, or its worktree was removed
         git_shared(repo_dir, "worktree", "prune")
+        keep_branch(t, repo_dir, head)
         git_config(repo_dir, "worktree", "add", "-q", "-B", head, wt, f"origin/{head}", check=True)
         t.update(worktree=str(wt), branch=head)
         save_run(t)  # cleanup removes it with the card
@@ -8520,7 +8543,7 @@ def sync(started_here=False):
                             "agent": t.get("agent", ""), "started": now(), "finished": now(), "seconds": 0,
                             "status": BLOCKED, "blocked_by": "start", "reviews": [], "retried": False, "retries": 0,
                             "review_stop": "", "replan": ""})
-                report_comment(t, blocked=f"could not start: {str(e)[:300]}")
+                report_comment(t, blocked=f"could not start: {str(e)[:1000]}")
                 set_status(t, BLOCKED, reason=f"could not start: {str(e)[:300]}")
                 lines.append(f"error: task {t['id']} could not start: {e}")
                 continue

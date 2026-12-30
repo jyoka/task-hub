@@ -922,6 +922,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | `could not start: the run did not start in herdr tab ...` | herdr のペインが 16 秒の間に `task _run` を始めませんでした(シェルが立ち上がらない、など)。そのタブを見てから Ready に戻します(戻すと、そのタブは閉じます)。あとからそのタブで実行が始まることはありません |
 | `could not start: branch X is not on GitHub ...` | Base branch が GitHub にありません(push していない、マージ後に削除された)。push してから Ready に戻します。別のブランチに変えたいときは、欄を書き換えます(すでに `task/<番号>` を push していたら次の行のとおり) |
 | `could not start: Base branch was changed after the first run ...` | 前の実行が `task/<番号>` を GitHub に push した後で Base branch を書き換えました。そのブランチと PR は前のベースから作られているので続けられません。欄を元に戻すか、PR を閉じてブランチ `task/<番号>` を GitHub で削除してから Ready に戻します(新しいベースから作り直します) |
+| `could not start: Base branch was changed ..., which starts over in a new worktree; kept ...` | worktree に、このマシンにしかない変更があります。欄を元に戻すか、要るものを別の場所に移してから、理由にあるコマンドで捨てて Ready に戻します |
 
 その後、カードを Ready に戻します(または `task start <番号>`)。再実行は同じブランチと PR で作業を続け、
 エージェントには前回の実行が止まった理由が伝えられます。
@@ -1086,3 +1087,6 @@ worktree と、clone の中のブランチ `task/<番号>` は、タスクが完
 - **残す**: worktree でコミットし、`task/<番号>` に push します。次の確認で片付きます
 - **捨てる**: 出力にあるコマンド(`git ... worktree remove --force ...`)を動かします。次の確認で片付きます
 - **続ける**: カードをボードに戻して Ready にします。残した worktree の続きから始まります
+
+worktree のフォルダを手で消してから始め直すと、GitHub のブランチから作り直します。push していなかったコミットは、clone の
+`kept/task/<番号>-<コミットの 7 文字>` のブランチに残ります(`cleanup` の出来事に名前が出ます)。要らなければ `git branch -D` で消せます。
