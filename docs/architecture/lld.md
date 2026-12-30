@@ -159,7 +159,12 @@ classDiagram
 
 - `remember_where_asked` は `DISPLAYS` の順(herdr、Rex)に `here` を聞き、最初の答えを記録します。Rex のタブの中で herdr を
   使っているときは、見ている画面の herdr になります
-- `display_for` は記録の表示役を選びます。記録がなければ herdr だけを試します。Rex は、Rex で頼んだカードにしか使いません
+- `display_for` は記録の表示役を選びます。記録がなければ、`DISPLAYS` の順に `anywhere` を聞き、答えた場所を `found` を付けて
+  記録します。答えがなければ herdr を試します。`found` の記録は、次の開始で探し直します。
+  手で始めたとき(`remember_where_asked` の `keep`)は、前のタブを閉じてから、始めた場所の記録に置き換えます
+  - `anywhere` に答えるのは Rex だけです。つながっているアプリが開いているセッション、なければ `ls` の最初のセッションを返します
+  - `rex` は `REX_BIN_DIR`、なければ Mac の Rex.app が置く場所(`REX_BIN`)で探します。`PATH` は見ません(同じ名前の別のツールがあるため)
+  - `rex` がない、サーバーが動いていない、セッションがないときは、warning を出しません
 - `RexDisplay` のタブの中身は `task _view <番号>`(`cmd_view`)です。GitHub は呼ばず、手元のファイルだけを 0.25 秒ごとに読みます
   - ログ(`Followed`)の最後の 200 行と、増えた行を出します。`without_controls` が、改行とタブのほかの制御文字と制御の並び
     (OSC、CSI など)を落とします。色も消えます
@@ -1070,7 +1075,7 @@ sequenceDiagram
 | `state/task-rs/checks.json` | `task-rs tui` だけ(`rust/src/report.rs` の `save_checks`。判断の画面で `x` を押したか、チェックの箱の行をクリックしたとき。読んで 1 枚を変え、一時ファイルから置き換える) | `task-rs tui`(`load_checks`) | `{key: "<owner>/<repo>", cards: {id: {report, checked: [項目の文]}}}`。`report` はレポートのコメントの `createdAt`。`key` か `report` が今と違えばチェックなし。ロックはない。2 つの task-rs が同時に書くと片方のチェックが消えうる(見た目だけ)。どこにも送らない |
 | `state/board-cache.stale` | `gh()`(ボードを変える呼び出しのあと) | `cached_items`、Kiro の拡張(更新時刻だけ。`board-cache.json`、`events.jsonl`、`runs/` も同じ。変わったら `task list`) | UNIX 時刻 |
 | `state/board-meta.json` | `board()` | `task list`、task-rs の `list`(Review の列があるか)と `fetch`(id と欄の名前)、`rust/bench.py` は偽物を作る | `{key, at, board}` |
-| `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。Rex では `{display: "rex", workspace: セッションの id, label: セッションの名前, bin: rex のパス, server: サーバーの場所}`。`bin` と `server` は、launchd の `task watch` が Rex の環境変数も `PATH` もなしにタブを開くため。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
+| `state/asked/<id>.json` | `remember_where_asked`(`task new`、`task`、`task start`)、`display_for`(記録のないカードを Rex で始めるとき) | `display_for`、`close_display`、`start_run`、`task_workspace`(`read_asked`) | `{workspace, label}`。herdr の workspace。任意の `display` は表示役の名前で、なければ herdr(herdr は書かない)。Rex では `{display: "rex", workspace: セッションの id, label: セッションの名前, bin: rex のパス, server: サーバーの場所}`。`bin` と `server` は、launchd の `task watch` が Rex の環境変数も `PATH` もなしにタブを開くため。頼んだ場所ではなく `display_for` が見つけた場所には `found: true` が付く。空、途中で切れた、形が違うファイルはないものとして読み、消す(1 つの壊れたファイルでカードが始まらなくならないように) |
 | `state/update.json` | `UpdateCheck`、`review_default_notice` | `task list`、`task watch`、`sync` | 新しい版。`review_default_noted`: 既定の自動レビューを知らせた時刻(`reviewer` を省略した設定で、最初にカードを始めた `sync` が 1 回だけ `note:` の行を出す) |
 | `state/triggers.json` | `check_triggers`(`task watch` だけ) | `check_triggers` | `{checked_at, seen: {キー: {at, issue}}, default_branch: {repo: [名前, UNIX 時刻]}}` |
 | `state/digest.json` | `daily_digest`(送る前に書く) | `daily_digest` | `{sent: このマシンの日付, time}` |
@@ -1327,7 +1332,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | B の実行役のモデル(`durable/`、既定は `openai-codex/gpt-6-luna`、thinking `medium`) | pi-ai の `openai-codex` provider。pi の `auth.json` を読むだけ(`CredentialStore` の `modify` を断るので、切れかけたトークンは更新せず理由つきで 1 で終わる) | ChatGPT のサブスクリプション。再開では元のプロンプトを送り直さず、SQLite の会話から続ける | エージェントのターンごと |
 | `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | `relaunch` のとき、`agent_pid` が残っていれば |
 | `[balance]` のコマンド(Goal に `paid api:` があるときだけ) | 子プロセス(`sh -c`、自分のプロセスグループ。`[sandbox]` では `as_agent`)。60 秒で終わらなければグループごと止める | API 側(確かめ方による) | 最初から始める実行ごと、名前ごとに 1 回 |
-| Rex の CLI(`RexDisplay.rex`): `whoami`、`ls`、`window new`、`session inspect`、`block close`、`client ls`、`block call ... program_status` | 子プロセス。いつも `--autostart=false`(サーバーを自分で起こさない)と `--timeout 5s` を付け、返らなければ 10 秒で切る。`whoami` のほかは `-S` でサーバーを名指しする(`REX_SERVER` の相手がいないと、Rex は黙って既定のサーバーにつなぐため) | - | Rex のペインでの `task new` と、記録のないカードの `task start` で 2 回(`whoami`、`ls`)。Rex で頼んだカードの開始で 2 回(`ls`、`window new`)、タブを閉じるとき(Done、次の開始)に 2 回(`session inspect`、`block close`)。Rex のタブがあるカードの Blocked と In review の通知で 1 回(`client ls`)。アプリがつながっていれば、`program_status` を 0.1 秒おきに 3 秒まで(ふつうは数回)。Rex で頼んでいないカードの開始は 0 回 |
+| Rex の CLI(`RexDisplay.rex`): `whoami`、`ls`、`window new`、`session inspect`、`block close`、`client ls`、`block call ... program_status` | 子プロセス。いつも `--autostart=false`(サーバーを自分で起こさない)と `--timeout 5s` を付け、返らなければ 10 秒で切る。`whoami` のほかは `-S` でサーバーを名指しする(`REX_SERVER` の相手がいないと、Rex は黙って既定のサーバーにつなぐため) | - | Rex のペインでの `task new` と、記録のないカードの `task start` で 2 回(`whoami`、`ls`)。Rex で頼んだカードの開始で 2 回(`ls`、`window new`)、タブを閉じるとき(Done、次の開始)に 2 回(`session inspect`、`block close`)。Rex のタブがあるカードの Blocked と In review の通知で 1 回(`client ls`)。アプリがつながっていれば、`program_status` を 0.1 秒おきに 3 秒まで(ふつうは数回)。頼んだ場所の記録がないカードの開始で 4 回(`whoami`、`ls`、`client ls`、`window new`)。`rex` がなければ 0 回、Rex が動いていなければ 1 回。herdr で頼んだカードの開始は 0 回 |
 | 通知(herdr、`osascript`、PowerShell のトースト、`notify-send`) | 切り離した子プロセス(待たない) | - | `notify`、`[notify] events` に入っている出来事ごと。Rex のアプリが同じ通知を出したときは 0 回(`told_in_display`) |
 | ntfy の購読(`task intake`) | `urllib` で `GET <サーバー>/<[intake] topic>/json?since=...` を開いたまま、1 行ずつ読む(トークンは `[notify] ntfy_token`。120 秒何も来なければ切ってつなぎ直す。失敗のあとは 5 秒から倍にして 300 秒まで待つ) | ntfy 側。GitHub は文ごとに `task new` と同じ | 常駐のあいだずっと |
 | ntfy への送信(`[notify] ntfy` があるときだけ) | 切り離した `python -I -c NTFY_POST` が `urllib` で JSON を POST(`ntfy_post` が作る。10 秒で切る)。`finish` が push した In review の出来事には `sha` が付き、`task intake` を設定していれば `review_actions` が `actions`(ntfy のボタン)を足す | ntfy 側(ntfy.sh は無料の範囲で回数の上限あり) | 上と同じ出来事ごと、このマシンの通知に加えて |
@@ -1521,7 +1526,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `gh pr merge` の返事が届かない、返事のすぐあとに止まった | 次の確認で `finish_merges` が PR を読み、そのコミットでマージされていれば、`merged` を出して base の CI を見はじめる。されていなければ、同じ段をやり直す |
 | マージキューの先頭の段が、確認のたびに失敗する | 人にしか直せない worktree ならすぐ、ほかは `ci_minutes` 続いたら、カードを Blocked にして次の PR に進む(`step_failed`)。それまでは `github_errors` に出してやり直す |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
-| Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
+| Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 頼んだ場所の記録がないカードで、Rex が見つからなければ、何も出さずに herdr かバックグラウンドで動かす。ほかは標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
 | Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
 | Rex の通知が出たか確かめられない(アプリを閉じている、タブがない、3 秒で状態が届かない、返事が読めない) | このマシンの通知を今までどおり出す |
 | 残高が足りない(`[balance]` が 0 以外、60 秒で終わらない) | エージェントを起動せずに Blocked(`blocked_by: balance`)。理由はコマンドの出力の最後の行。replanner は動かさない |

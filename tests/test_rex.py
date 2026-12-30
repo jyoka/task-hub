@@ -623,6 +623,17 @@ class RexDisplayTest(unittest.TestCase):
         self.assertEqual(len(self.rex("ls", "--json").stdout.split("session_id")), 2)  # no session of its own
         self.assertNotIn("warning", "".join(self.hub.stderr))
 
+    def test_a_task_asked_for_nowhere_shows_its_log_in_a_session_of_rex(self):
+        self.hub.env.update(REX_BIN_DIR=str(Path(REX).parent), REX_SERVER=self.server)  # this server, not the machine's
+        tid = self.hub.new("stuck")
+        self.hub.task("start", tid)
+        self.assertEqual(self.hub.wait(tid), "Blocked")
+        self.hub.wait_ended(tid)
+        self.assertEqual(self.tabs(tid), [f"#{tid} Add hello"])
+        self.hub.task("done", tid)
+        self.assertEqual(self.tabs(tid), [])
+        self.assertNotIn("warning", "".join(self.hub.stderr))
+
     def test_the_tab_says_done_at_in_review_and_closes_with_the_card(self):
         tid = self.new_in_a_pane("ok")
         self.hub.task("start", tid)

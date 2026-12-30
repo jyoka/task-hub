@@ -102,7 +102,7 @@ The reader stays on the task you opened it on. No key in it selects another card
 | ↑ ↓ (or j k), mouse wheel | Scroll one row (the wheel: three) |
 | PgUp, PgDn (or Space) | Scroll one screen |
 | Home, End | The beginning, the end |
-| Left click | On the Issue: open or close the comment or section whose heading you click. On the decision view, see [below](#the-decision-view) |
+| Left click | On a link: open it in the browser. On the Issue: open or close the comment or section whose heading you click. On the decision view, see [below](#the-decision-view) |
 | ← → | Scroll the diff sideways. Its lines are not wrapped or cut: the header shows the column |
 | i, d, l | Switch to the Issue, the diff, the log. Each keeps its place while the reader is open |
 | Enter | On the diff or the log: the decision view, or the Issue of a card that has none, as on the board |
@@ -127,11 +127,14 @@ with a blank row above, lists with even indents (`•`, `◦` from the third lev
 `- [ ]` and `- [x]`, the text of a done one dimmed), `**bold**` in bold, `*italic*` in italic, `~~struck~~` struck
 through, quotes dimmed behind a gray bar (`▎`), code blocks in a frame (`┌─`, `│`, `└─`), and tables with their
 columns lined up. `` `code` `` (paths, commands) is magenta, as in task-gpui; in a heading it keeps the heading's
-look. A link is blue and underlined with its URL dimmed after it, so that the terminal can open the URL. HTML comments
+look. A link is blue and underlined with its URL dimmed after it, and a URL written as it is (`https://...`) is a link
+too. A click on either opens it in the browser, only for `http` and `https`: an Issue has other people's text. HTML comments
 are not shown. The Markdown is read as task-gpui reads it (`pulldown-cmark`, `src/markdown.rs`), except that line
 breaks stay where the text has them, emphasis right next to Japanese text needs no spaces around it (`**「引用」**です` is
 bold, which CommonMark's rules do not allow), and a line without indent right under a list item is not part of the
-item. A table wider than the Issue has its widest columns cut (`…`); a table with too many columns wraps.
+item. Nothing in a table is cut: in one wider than the Issue the cells wrap within their columns, with a rule between
+the rows. When its cells would get too tall to read across (over 6 rows, in a table of 3 columns or more), or it has too
+many columns, each row becomes a list: every cell on rows of its own, after its column's name.
 
 The reader turns on the terminal's mouse reports so that the wheel scrolls and clicks work. To select text with the mouse there, hold
 Option (Terminal, iTerm2) or Shift (most other terminals). The board leaves the mouse to the terminal.
@@ -164,7 +167,7 @@ says what `a` runs, or why the card cannot be approved.
 | n, p | The next, the previous checklist item or folded section. A cyan `▌` marks the one the keys act on |
 | x | Tick or untick the checklist item |
 | Enter, o | Open or close the folded section. On a checklist item, Enter does nothing and `o` is `task open` |
-| Left click | On a checklist item's first row (the one with its box): tick or untick it. On a folded section's title: open or close it. On the PR's size: open or close the changed files. On the PR's URL: open it in the browser |
+| Left click | On a checklist item's first row (the one with its box): tick or untick it. On a folded section's title: open or close it. On the PR's size: open or close the changed files. On the PR's URL or a link: open it in the browser |
 | i, d, l | The Issue, the diff, the log. Esc comes back to the decision view |
 | b | Open the PR this view names |
 | f | Fetch the board, and read the comments and the PR's size again |
