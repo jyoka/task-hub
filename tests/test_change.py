@@ -2714,6 +2714,16 @@ class RemovalTest(ChangeCase):
         self.commit("mate/pay", {"amounts.py": None}, "tidy up")
         self.task("change", "clean", n, "--unused", "x", code=1)
 
+    def test_a_second_try_after_an_undo_that_nobody_can_see(self):
+        """Taken out by hand, with other work in the same file: neither the text nor the files say so."""
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_OLD, "test/test_both.py": None}, "simpler")
+        self.commit("mate/pay", {"amounts.py": READS_BOTH}, "second try")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.task("change", "clean", n, "--unused", "x")
+        self.reverts("HEAD")
+        self.task("change", "clean", n, "--unused", "x", code=1)
+
     def test_the_first_fix_put_back_after_a_yes_is_fine(self):
         """The revert was before the yes; that it is reverted itself is no loss."""
         n, _ = self.confirmed({"amounts.py": READS_BOTH})

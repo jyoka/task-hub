@@ -12787,8 +12787,8 @@ def change_reverted(repo, pull, yes="", known=()):
     later commit says that it reverts it, in git's words or GitHub's, or every file it changed is as it was before. Seen
     from the repo itself, so it needs one `git fetch` and no call of GitHub's API.
     yes: when a person looked and wrote `confirmed:`. That is about the branch as it was then, so from then on what
-    counts is whether something they saw is taken back: the PR, or, when it had been reverted already, any work since,
-    which may be how it was done again. known: the commits people were told of. A fix taken back in part, by a commit
+    counts is whether something they saw is taken back: the PR, or any work since it (or since its revert), which may be
+    how it was done again. known: the commits people were told of. A fix taken back in part, by a commit
     that does not say so, is not seen."""
     repo_dir, sha = ensure_clone(repo), pull.get("merge_commit_sha") or ""
     git_ = lambda *a: git_shared(repo_dir, *a, check=True).stdout
@@ -12878,11 +12878,9 @@ def change_reverted(repo, pull, yes="", known=()):
     told = {find(k) for k in known if k != "gone"} - {None}
     units = [PR] if inside else []
     if seen < PR:
-        first = [n for n in {*told, *takers(PR)} if n >= seen]
-        if not inside or not first and back(PR, line[seen]):
-            first = [PR]
-        if first:
-            units += [n for n in range(seen, max(first)) if n not in takes and n not in told]
+        # what they saw came after the revert, when one is known; else it may have been undone in a way nobody can see
+        first = max((n for n in {*told, *takers(PR)} if n >= seen), default=PR) if inside else PR
+        units += [n for n in range(seen, first) if n not in takes and n not in told]
     for u in units:
         if stands(u, seen) and not stands(u, 0) and (n := min(takers(u))) not in told:
             return (f"{line[n][:12]} says so" if u == PR else
