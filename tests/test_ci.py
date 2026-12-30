@@ -8,6 +8,8 @@ task-rs's and the docs tests for task-rs alone.
 - A tests/test_task_rs.py that cannot be imported, or has no tests left, fails the rust-only run.
 - No base (a push to main, a run by hand) and no change run all the tests.
 - The docs tests and the task-rs tests named for tests/run.py are all there.
+- tests/ci/local.py, what the merge queue runs on your machine when GitHub has no Mac, runs what the job `test` of
+  macos.yml does, in its order, and never passes without a tool it needs.
 - The release workflow attaches the board extension's VSIX and the Mac task-gpui binary to each published release
   (docs/release.md), with its actions pinned to a commit, as a workflow that can write should.
 - The workflows keep the jobs the branch rules and the merge queue wait for (macos test, windows test and
@@ -27,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCOPE = ROOT / "tests" / "ci" / "scope.py"
 WORKFLOWS = ROOT / ".github" / "workflows"
 sys.path.insert(0, str(SCOPE.parent))
+import local  # noqa: E402
 import scope  # noqa: E402
 
 
@@ -326,6 +329,105 @@ class WorkflowTest(unittest.TestCase):
                               "format('origin/{0}', github.event.repository.default_branch) || '' }}\n",
                               "\n".join(windows[name]))
 
+
+@unittest.skipIf(os.name == "nt", "for the Mac's tests")
+class LocalTest(unittest.TestCase):
+    """tests/ci/local.py: macos.yml's tests on this machine ([merge] <repo>.local_ci)."""
+    # the steps of macos.yml that test nothing: what they set up is there already, or local.py does it itself
+    SETUP = ("uses: ", "name: What the change touches", "name: Rust toolchain", "name: Git identity", "name: Test evidence")
+
+    def workflow_steps(self):
+        """[(name, the changes it runs on, folder, commands)] of the steps that test, without what is only for GitHub:
+        the logs it keeps, the CPUs it prints, ruff's installation, and how it finds the base."""
+        found = []
+        for step in "\n".join(jobs("macos.yml")["test"]).split("\n      - ")[1:]:
+            if step.startswith(self.SETUP):
+                continue
+            step = re.sub(r"\n      #.*", "", step)  # the comment above the next step
+            when = re.search(r"^        if: (.*)$", step, re.M)
+            folder = re.search(r"^        working-directory: (.*)$", step, re.M)
+            commands = re.search(r"^        run: (?:\|\n)?(.*)", step, re.M | re.S)[1]
+            lines = [re.sub(r"( 2>&1)? \| tee (-a )?\S+$", "", line.strip()) for line in commands.strip().splitlines()]
+            lines = [line for line in lines if not line.startswith(('echo "CPUs', "python3 -m pip install ruff"))]
+            if 'base="$CI_DIFF_BASE"' in lines:
+                lines = lines[lines.index("fi") + 1:]
+            found.append((re.match("name: (.*)", step)[1], tuple(WorkflowTest.WHEN[when and when[1]].split()),
+                          folder[1] if folder else ".", "\n".join(lines)))
+        return found
+
+    def test_it_runs_the_workflows_tests_in_the_same_order(self):
+        self.assertEqual(list(local.STEPS), self.workflow_steps())
+
+    def test_it_asks_for_every_tool_its_steps_run(self):
+        for what, tools in local.TOOLS.items():
+            with self.subTest(what):
+                lines = [line for s in local.STEPS if what in s[1] for line in s[3].splitlines()]
+                self.assertLessEqual({re.sub(r"^names=\$\(", "", line).split()[0] for line in lines}, set(tools))
+
+    def repo(self, *changed, fail="", without=()):
+        """A small repository with a change of those files, and a PATH where each tool only notes its call and exits 1
+        when its line holds fail."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        repo, tools, calls = root / "repo", root / "tools", root / "calls"
+        tools.mkdir()
+        said = {"cargo": "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured",
+                "npm": "# pass 2\n# fail 0\n# skipped 0", "ruff": "", "node": "",
+                "python3": "10 tests, 0 failed, 2 skipped, 1s with 4 jobs"}
+        for name, out in said.items():
+            if name in without:
+                continue
+            (tools / name).write_text(f"""#!/bin/sh
+echo "{name} $*" >> {calls}
+case "$*" in *--tests*) echo test_docs.; exit;; esac
+echo "{out}"
+case "{name} $*" in *"{fail or 'nothing fails'}"*) exit 1;; esac
+""")
+            (tools / name).chmod(0o755)
+        for name in ("git", "bash", "sh"):
+            (tools / name).symlink_to(shutil.which(name))
+        for path in ("tests/ci", "durable", "kiro/board-extension", "rust", "docs"):
+            (repo / path).mkdir(parents=True)
+        for name in ("local.py", "scope.py"):
+            shutil.copy(SCOPE.parent / name, repo / "tests/ci")
+        (repo / "tests/test_task_rs.py").write_text("")
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "init"), ("checkout", "-qb", "pr")):
+            git(repo, *args)
+        for path in changed:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("changed\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "change")
+        r = subprocess.run([sys.executable, str(repo / "tests/ci/local.py"), "main"], capture_output=True, text=True,
+                           encoding="utf-8", env={"PATH": str(tools), "HOME": str(root)}, timeout=60)
+        return r.returncode, r.stdout + r.stderr, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_each_kind_of_change_runs_its_steps(self):
+        docs, cargo = ["python3 tests/ci/scope.py --tests", "python3 tests/run.py -j 4 test_docs."], [
+            "cargo test --manifest-path rust/Cargo.toml --locked", "cargo build --manifest-path rust/Cargo.toml --locked"]
+        ruff = ["ruff check --select E9,F63,F7,F82 bin/task bin/task_hub.py tests"]
+        for path, calls, counts in (
+                ("docs/a.md", docs, "8 passed, 0 failed, 2 skipped"),
+                ("rust/a.rs", [*cargo, docs[0] + " rust", docs[1], *ruff], "14 passed, 0 failed, 4 skipped"),
+                ("bin/a.py", [*cargo, "npm ci --ignore-scripts", "npm test", "python3 tests/run.py -j 4", "npm test", *ruff],
+                 "18 passed, 0 failed, 4 skipped")):
+            with self.subTest(path):
+                code, out, called = self.repo(path)
+                self.assertEqual((code, called), (0, calls), out)
+                self.assertEqual(out.splitlines()[-1], f"local-ci: {counts}")
+
+    def test_a_missing_tool_fails_before_anything_runs(self):
+        for tool in ("cargo", "node", "ruff"):
+            with self.subTest(tool):
+                code, out, called = self.repo("bin/a.py", without=(tool,))
+                self.assertEqual((code, called), (1, []), out)
+                self.assertIn(f"not on PATH: {tool}; nothing was tested\nfailed: missing-tool/{tool}\n", out)
+
+    def test_it_stops_at_the_first_step_that_fails_and_names_it(self):
+        code, out, called = self.repo("bin/a.py", fail="npm test")
+        self.assertEqual((code, called[-1]), (1, "npm test"), out)
+        self.assertNotIn("python3 tests/run.py -j 4", called)
+        self.assertIn("failed: step/Durable-runner\n", out)
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
