@@ -123,6 +123,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | テスト | 中身 |
 |---|---|
 | `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr、Rex はフェイクに置き換え、git は本物を使う |
+| `tests/test_change.py` | `task change`(チームをまたぐ変更)。`tests/test_task.py` のフェイクの上で、台本どおりに動くエージェントと、本物の git と本物の unittest(相手のリポジトリのテスト)を使う |
 | `tests/test_install.py` | Kiro 用のインストーラ(`kiro/install.sh` など) |
 | `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示。Windows の GitHub Actions でも動く |
 | `tests/test_windows.py` | Windows だけで動く(ほかでは skip)。GitHub Actions の `windows-latest` で、push のたびに動く |

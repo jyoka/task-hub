@@ -32,6 +32,7 @@ flowchart TB
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
     readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
+    change["team changes<br/>cmd_change、Change、change_config、read_change、change_find、change_start、change_hold、change_gate、<br/>change_watch、change_checks、change_deliver、partner_body、change_guard"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、git_config、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
@@ -54,6 +55,12 @@ flowchart TB
     triggers --> boardl
     commands --> sharing
     commands --> mergeq
+    commands --> change
+    sync --> change
+    runone --> change
+    change --> start
+    change --> boardl
+    change --> runstate
     sync --> mergeq
     mergeq --> start
     mergeq --> boardl
@@ -338,6 +345,7 @@ flowchart LR
 | `task new` | `cmd_new`、`create_task` | Issue、カード、欄、Blocked by | events、asked |
 | `task intake` | `intake_config`、`intake_stream`(ntfy の購読)、`parse_intake`、`intake_message`、`create_task`。ボタンの文(`task-hub ` で始まる)は `action_message`(`action_token` で確かめ、`pr_view`、`queue_entry`、`enqueue` か `gh pr close` と `set_status(Blocked)`) | 文ごとに Issue、カード、欄(Backlog)。ボタンごとにボードを読む、`gh pr view`、Merge は `cmd_merge` と同じ、Reject は PR を閉じる、Issue のコメント、Status | intake、intake-actions、merge-queue、events |
 | `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`approve_queued`(オートパイロットが入れた項目なら)、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review) | 読む、Status | merge-queue、events |
+| `task change new\|find\|start\|show\|clean\|stop` | `cmd_change`(4.12) | 約束の Issue(作る、本文、印つきコメント)、カード、Blocked by、相手の PR へのコメント。`show` は読むだけ | logs、change-held、change-told。`start` と `clean` は `sync` も動かす |
 | `task done <id>` | `cleanup`、`issue`、`set_status(Done)`、`delete_merged_branch`(In review、wait for merge、Blocked のカード)、`archive_overflow` | Issue を閉じる、Status、マージ済みの PR のブランチを消す、アーカイブ。つないだタスクはチームの Issue も閉じ、カードを Done に | runs を消す、events |
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
 | `task show` | `get(max_age=LIST_MAX_AGE)`(開いているカードは `shared_items` から。なければ `tasks(include_done=True)` で全部を読む)、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む)。`--json --files` は `issue_and_pr_diff`(`issue` と `pr_diff` を同時に)で、PR の大きさと変えたファイルを `pr_files` の欄に足す | 読むだけ。キャッシュが新しい開いているカードなら Issue だけ(`--files` なら PR も) | board-cache(古いときだけ) |
@@ -401,6 +409,9 @@ sequenceDiagram
         end
     end
     S->>GH: repo_setting_lines(In review、wait for merge のカードと [autopilot] のリポジトリ。1 日 1 回)
+    opt Contract: の行を持つカードがある
+        S->>GH: change_watch(4.12): 約束を読み、止める、催促する、上限を知らせる
+    end
     opt [autopilot] repos
         S->>S: autopilot_merge(4.9)
     end
@@ -412,6 +423,9 @@ sequenceDiagram
     end
     opt [runner] pre_start_check が off でない
         S->>GH: readiness_gate(4.10): Goal かカードが変わった Ready のカードだけ Issue を読む
+    end
+    opt Contract: の行を持つカードがある
+        S->>GH: change_gate(4.12): まだ始めてはいけないカードの理由を waits_for に足す
     end
     opt [autopilot] repos
         S->>GH: autopilot_ready(4.9): Backlog を Ready に
@@ -1076,6 +1090,29 @@ sequenceDiagram
 - 枠が埋まっていれば、カードは Ready のまま待ち、空いたときに `task watch` が始めます。`[runner] pre_start_check = require` の
   GO がない Goal なら、`task start` と同じく `waits_for` に理由が出ます
 
+### 4.12 チームをまたぐ変更(`task change`)
+
+仕組みと決めた理由は [設計メモ](designs/team-change.md) にあります。ここは関数の順だけです。
+
+- 約束: `read_change` が Issue(ラベル `change`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
+  自分のアカウントの印つきコメントです。`started`、`stopped`、`cards`、`waived`、`cleaned`、`decided_for` はそこから求めます
+- `change_find`: リポジトリごとに `ensure_clone` → `change_grep`(`git grep`)→ `goldfish`(読むだけ。書き換えは戻す)→
+  `place_there`(書かれた行が本当にあるか)。どこで失敗しても `unchecked` です。書く直前に Issue を読み直し、版が変わって
+  いれば何も書きません
+- `change_start`: `change_cards`(Project と、ラベル `change-card` の Issue)で前のカードを探し、ない部分だけ `create_task`、
+  Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。最後に `start` の印を書き、`sync` を呼びます
+- `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
+  `change-held.json` を読むだけです
+- `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
+  B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が push と PR をします。B の draft の PR はありません
+- `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
+  された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
+  知らせ(`change_meter`)です。`start` の印がない(別のアカウントが始めた)約束には、何もしません
+- `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
+  `ChangeSpent` で、`limit_stop` がカードを Blocked にします
+- `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
+  カードの本文だけでなく、実行の記録の `contract` と `part` も見ます
+
 ## 5. 手元のファイル
 
 | ファイル | 書く者 | 読む者 | 形式 |
@@ -1098,6 +1135,10 @@ sequenceDiagram
 | `state/moves/<id>.lock` | `noted_move`(動かしている間ずっと持つ)、`left_moves`、`tell_left_moves`、`sync`(GitHub が Done にしたカードを見て書く間)| 同じ | 空のファイル。誰も持っていないのに `<id>.json` があれば、書いた者は途中で止まったか、GitHub の答えを受け取れなかった |
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
+| `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
+| `state/change-told.json` | `change_answers` | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over"}`。GitHub を読む回数を減らすだけで、消えても催促は増えない(PR の印を見る) |
+| `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` |
+| `state/logs/<約束の番号>-change.log` | `task change new`、`find` | 人 | テキスト。エージェントの出力 |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
 | `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `pre-start check`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
 | `state/runs/<id>.check.lock` | `cmd_check`(中身は空) | `cmd_check` | 同じカードの `task check` を 1 つにする |
@@ -1119,6 +1160,7 @@ sequenceDiagram
 | `share/worktrees/<id>` | `ensure_worktree`、エージェント(`[sandbox] mode = user` ではどちらも専用ユーザー。task-hub の読み書きも `shared_read`、`shared_write` でそのユーザーから) | `finish`、`cleanup`、Kiro の拡張(変更のタブ。読むだけの git) | git worktree |
 | `share/worktrees/<id>/.claude/settings.local.json` | `write_rules`(Goal に Rules があるとき) | エージェント(Claude Code) | JSON。`permissions` の `allow` / `ask` / `deny`。`.git/info/exclude` でコミットしない |
 | `share/worktrees/<id>/.task-durable/` | B の実行役(`durable/`、`[agents] durable` のときだけ) | B の実行役、比べる実験(`*.usage.json`) | `<session>.sqlite`(と `-wal`、`-shm`。Pi Durable の会話とタスク)、`<session>.lock`(持ち主の pid。O_EXCL で作り、死んだ持ち主のものは取り直す)、`<session>.groups/<番号>`(動いている bash のコマンドのプロセスグループ。`group-shell` がコマンドの間だけ置き、中身はグループの先頭の開始時刻(`ps` の `lstart`)。次の起動は、先頭がまだその `group-shell`(pid、pgid、開始時刻が同じ)のグループだけを止め、ファイルは全部消す。Pi Durable が SIGKILL で止めたコマンド(timeout、SIGTERM での close)のファイルは残るため)、`<session>.usage.json`(`harness.usage()`)、`.gitignore`(`*`。task-hub はコミットしない)。`cleanup` が worktree と一緒に消す |
+| `share/worktrees/<id>-change-<確認>` | `run_check`(終わると消す。kill で残れば次の確認が消す) | `[change] <repo>.check` のコマンド | git。`before`、`new-tests-before`、`after` の 3 つ |
 | `share/sandbox-used` | `check_sandbox`(`[sandbox] mode = user` のときと、`off` で専用ユーザーの ACL を見つけたとき) | `refuse_after_user`(読むだけ)、`check_sandbox`(`off` で ACL がなく `repos` と `worktrees` が無くなったら消す) | 空のファイル |
 | `share/prompts/<id>.md` | `build_prompt` | `task _run` | Markdown |
 | `share/prompts/<id>-comments.md` | `launch`(渡す人のコメントがあるときだけ。ないときは消す) | `build_review_prompt`、`build_re_review_prompt` | Markdown(`comments_text`) |
@@ -1178,7 +1220,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 `review_scopes`(`reviews` と同じ順に、各レビューが読んだもの。`full` は PR の全部、`delta` は前の指摘とその後の変更だけ、`light` は文書だけの PR の Goal と差分)、
 `retried`、`retries`(差し戻した回数)、`review_stop`(最後の `needs changes` を差し戻さなかった理由。`limit`、
 `repeated`、`no change`、`not converging`、`few blocking`。差し戻さずに終われば空)、`review_mode`(最後のレビューの `agent` か
-`goldfish`。レビューがなければ空)、`review_verdict`(Review 欄に入れた最後の判定。なければ空)、`blocked_by`(`balance` は残高の確認で止めた実行、`limit` は利用の上限で止まった実行)、
+`goldfish`。レビューがなければ空)、`review_verdict`(Review 欄に入れた最後の判定。なければ空)、`blocked_by`(`balance` は残高の確認で止めた実行、`limit` は利用の上限で止まった実行、`change` と `change budget` は `task change` の確認と上限で止めた実行)、
 `replan`(replanner が上限に当たったら `limit`)、`usage`(起動ごとのトークン、呼び出し、費用(pi の `cost`)、クレジット、モデル)、`files`、`added`、`removed`、
 `resumed`(再開した段階の列。再開しなければ空)、`interrupted`(最後に止まった理由)。`relaunch` で再開した実行の
 `started`、`seconds`、`reviews`、`usage` は、再開のあとの分だけです(前の `task _run` のメモリにあったため)。その場の再開の
@@ -1335,6 +1377,9 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | 片付けの前のコミットの確認(`unpushed`): `gh api repos/<repo>/commits/<sha>` | REST | 1〜2 回 | 片付けるカードに、手元のほかのどこにもないコミットがあるときだけ。残っている間は確認ごと |
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
+| `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
+| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。コメントとレビューは、催促の日と知らせる日にだけ |
+| `task change start` のカード探し(`gh issue list --label change-card`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |
 | Issue の作成、コメント、閉じる、PR の作成と更新 | `gh issue`、`gh pr`(gh の中で GraphQL) | gh 任せ(測っていない) | 登録、実行の終わり。research のカード(`task new --research`、`[triggers] drift_report`)は作る前に `gh label create --force` も |
@@ -1593,6 +1638,11 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task _fix` の失敗 | マージを取り消して何も push しない。カードを Blocked にしてコメント。それも書けなければカードは元の列のまま、キューの次の確認が同じ base でまた競合を見つけて Blocked にする |
 | `task stop` の相手がもう終わった、pid が別のプロセスのものになった | `alive` で確かめてから送る。合わなければ `not running on this machine (no-op)` で、終了コード 0 |
 | `task _fix` のエージェントの外(git、push)で `task stop` が届いた | エージェントの失敗と同じく、マージを取り消し、カードを Blocked にしてコメントする。取り消しとコメントの間に届いた SIGINT は無視する |
+| `task change find` で読めない、AI の失敗、書き換え | その行は `unchecked`。`start` は断る |
+| `task change start` が途中で止まった | もう一度動かすと、前のカードを見つけて続ける。カードは増えない |
+| B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。出力の終わりの 4,000 字を Issue に付ける |
+| 相手のリポジトリに書けない | 確認の済んだ変更を `patches/` に残し、Blocked にして場所を書く |
+| 約束を読めない | カードを始めず、`github_errors` に出す。実行の終わりなら `outlast` で待つ |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |
 | つないだタスクの写しの失敗(4.6) | 無視して stderr に `warning:` を 1 行(実行の中ならログに)。個人のカード、コメント、PR、実行は写しがないときと同じに進む。次の変化のときにまた写す(`move` は今の列を読むので、取りこぼした Status も次で合う) |
 
@@ -1854,6 +1904,24 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_merge_a_conflict_fix_died_in_is_undone_and_made_once_more_and_nothing_in_it_is_lost`、
     `test_a_merge_a_person_began_in_the_worktree_is_never_undone`)
 
+74. 相手のリポジトリの PR は、キュー、autopilot、列の移動、通知のボタンのどれでもマージしない
+    (`test_10_a_partners_pr_is_never_merged_by_task_hub`)
+75. 相手の PR は、task-hub が動かしたテストが通ったときだけ開く。エージェントの言葉は使わない
+    (`test_2_an_agent_that_claims_its_tests_pass_opens_no_pr_when_they_fail`、
+    `test_3_new_tests_that_pass_without_the_fix_open_no_pr`)
+76. 読めなかったリポジトリは `no` にならず、判定は調べた版だけに効く
+    (`test_find_never_says_no_for_what_was_not_read`、`test_a_verdict_counts_only_for_the_version_it_was_made_for`)
+77. A の PR がマージされるまで B は始まらず、全部の B と `task change clean` がそろうまで C は始まらない
+    (`test_4_no_partner_card_starts_before_the_new_form_is_merged`、
+    `test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why`)
+78. `task change start` と B の実行は、途中で kill してやり直しても、カードも PR も増えない
+    (`test_9_start_again_or_after_a_kill_makes_nothing_twice`、
+    `test_9_a_run_killed_after_it_opened_its_pr_opens_no_second_one`)
+79. 版が変わると古い版の PR は止まり、催促と知らせは 1 回ずつで、上限を超えると新しい AI は始まらない
+    (`test_6_a_contract_changed_midway_stops_the_prs_of_the_old_version`、
+    `test_7_silence_is_told_to_the_tie_break_person_and_is_no_yes`、
+    `test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up`)
+
 ## 10. テストの仕組み
 
 - `tests/test_task.py`: `bin/task` を別プロセスで動かすブラックボックスのテスト。GitHub は 1 つの JSON ファイルを
@@ -1870,6 +1938,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   あとで待ち続けます。偽物の `gh` の `hang_status` は、カードをその Status に動かす呼び出しで 1 回だけ止まります(`finishing` の再開のテスト)。
   `MODE:longtest` は、Claude Code と同じく `CLAUDE_CODE_SHELL_PREFIX` を通して(`PISHELL` なら pi と同じく `group-shell -c` で)、
   自分のプロセスグループで 60 秒の長いテストを始めて待ち続け、再開ではその長いテストが残っているかを書いてから `ok` と同じに終わります(約束 17)
+- `tests/test_change.py`: `task change` のテスト。`test_task.py` の偽物を使い、エージェントは `script.json` の台本どおりに
+  ファイルを書く。相手のリポジトリのテストは本物の unittest で動く
 - `tests/test_task.py`、`bench.py`、`durable_bench.py`、`live_board.py`、`media.py` は、環境から `REX_*`、`OSC7577_TOKEN`、`HERDR_*` を
   外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます。
   `tests/test_task_rs.py` も同じで、`OutsideDisplayTest` が確かめます
