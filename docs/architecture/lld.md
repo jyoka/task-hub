@@ -578,7 +578,8 @@ Claude Code のものです。
 
 同期(4.1)は、`limit_until` のある Blocked(か In progress)のカードで実行が生きていなければ、時刻を過ぎて枠が空いているときに
 `limit_resumed` を呼びます。`resumable(counted=False)` が通れば `limit_relaunch` が `resume_stage` と `resume_why` を書き、
-`limit_until` を空にし、出来事 `resumed` を出して、`start_run` でカードを In progress にします。続け方は表の段階のとおりで、
+`limit_until` を空にし、`start_run` でカードを In progress にして、出来事 `resumed` を出します。GitHub がしばらく
+答えないだけの失敗(`GitHubAway`)なら、記録を元に戻して `github_errors` に出し、次の確認でもう一度始めます。続け方は表の段階のとおりで、
 `agent` と `retry` は再開のコマンド(Claude Code なら `--resume` で同じ会話)に「# Resumed」の節と
 `It stopped during: <段階> (it hit the usage limit of <エージェント>, which has reset)` を付けて渡します。上限の待ちは
 `resumes`(`MAX_RESUMES`)に数えないので、そのあとで実行が落ちても 1 回は再開します。Issue のレポートには
@@ -1836,6 +1837,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_workflow_red_before_the_merge_does_not_hide_one_that_fails_later`)
 70. GitHub が Done にしたカードを 2 つの task-hub が同時に見ても、Done の出来事と通知は 1 つ。見て書く間は `moves/<id>.lock` を取る
     (`test_done_by_github_is_told_once_when_two_task_hubs_see_it_at_once`)
+71. 利用の上限のあとの再開が GitHub の一時的な失敗に当たっても、カードは人に回らず、次の確認で再開する
+    (`test_a_resume_after_a_usage_limit_that_github_does_not_answer_is_made_at_the_next_check`)
 
 ## 10. テストの仕組み
 

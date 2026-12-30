@@ -9727,6 +9727,26 @@ esac""")
         out = self.task(code=1)
         self.assertIn("error: [runner] limit_resume must be on or off; got 'later'", out)
 
+    def test_a_resume_after_a_usage_limit_that_github_does_not_answer_is_made_at_the_next_check(self):
+        for after in (False, True):  # the move to In progress never came, or only its answer was lost
+            with self.subTest(after=after):
+                self.write_config(reviewer=True)
+                (self.root / "reviewer-limited").unlink(missing_ok=True)
+                self.at_limit_clock("2026-10-27T21:11:00Z")
+                tid = self.new("ok REVIEW=limit")
+                self.task("start", tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+                self.wait_ended(tid)
+                comments = len(self.comments(tid))
+                self.at_limit_clock("2026-10-27T22:43:00Z")
+                self.gh_fails("project item-edit", "HTTP 502: Bad Gateway", after=after)
+                self.assertIn("HTTP 502", self.task())
+                self.assertEqual(self.status(tid), "In progress" if after else "Blocked")
+                self.assertEqual(len(self.comments(tid)), comments)  # it was told as an end of the run
+                self.assertIn(f"resumed: task {tid} at review", self.task())
+                self.assertEqual(self.wait(tid), "In review")
+                self.assertEqual(len(self.limit_events(tid, "resumed")), 1)
+
     def test_a_reviewer_at_its_usage_limit_goes_on_from_the_review(self):
         self.write_config(reviewer=True)
         self.at_limit_clock("2026-10-27T21:11:00Z")

@@ -3712,16 +3712,19 @@ def limit_relaunch(t):
     """Start a run stopped at its agent's usage limit again, from its stage, once the limit reset; its card goes back
     to In progress. The caller holds launch_lock and has checked that the run is not alive, as for relaunch."""
     stop_left_agent(t)
-    why = f"it hit the usage limit of {t.get('limit_agent') or t.get('agent')}, which has reset"
+    why, until = f"it hit the usage limit of {t.get('limit_agent') or t.get('agent')}, which has reset", t["limit_until"]
+    pid = t.get("pid", "")
     t.update(resume_stage=t["stage"], resume_why=why, resumed_at=now(), pid="", limit_until="")
     save_run(t)
-    emit(t, "resumed", stage=t["stage"], reason=why)
     try:
         start_run(t, IN_PROGRESS if t.get("status") != IN_PROGRESS else "")
-    except BaseException:  # sync blocks it for the human: limit_until is gone, so it is not tried again
+    except BaseException as e:  # sync blocks it for the human: limit_until is gone, so it is not tried again
         t.update(resume_stage="", resume_why="", resumed_at="")
+        if isinstance(e, GitHubAway):  # it still waits: as it was
+            t.update(limit_until=until, pid=pid)
         save_run(t)
         raise
+    emit(t, "resumed", stage=t["stage"], reason=why)
 
 
 def limit_resumed(t):
@@ -3739,6 +3742,8 @@ def limit_resumed(t):
                 limit_relaunch(run_)
                 t["status"] = IN_PROGRESS
                 return [f"resumed: task {t['id']} at {run_['stage']} (the usage limit of {agent} reset)"]
+            except GitHubAway:  # for now, not a refusal: the next check tries again
+                raise
             except (RuntimeError, OSError, ValueError) as e:  # blocked below, as a failed start
                 why = f"could not resume it: {str(e)[:300]}"
         run_.update(limit_until="", stage="")
