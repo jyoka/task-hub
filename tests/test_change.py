@@ -1738,8 +1738,9 @@ class DecideTest(ChangeCase):
 
     def test_a_repo_written_in_other_letters_is_the_same_team(self):
         n, cards = self.overlap()
-        (self.root / "origins/Mate").mkdir()  # GitHub takes a name in any letters
-        (self.root / "origins/Mate/Pay.git").symlink_to(self.root / "origins/mate/pay.git")
+        if not (self.root / "origins/Mate").exists():  # GitHub takes a name in any letters, and so does a Mac's disk
+            (self.root / "origins/Mate").mkdir()
+            (self.root / "origins/Mate/Pay.git").symlink_to(self.root / "origins/mate/pay.git")
         self.write_contract(n, self.body(n).replace("- mate/pay |", "- Mate/Pay |"))
         self.assertIn("made: no new card", self.task("change", "start", n))
         self.assertNotIn("has no card", self.show(n))
