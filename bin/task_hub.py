@@ -2400,10 +2400,13 @@ def herdr_json(*args):
 
 def remember_where_asked(t, keep=False):
     """When a task is registered or started inside a display (/task, /chief in an agent's pane), note that place for its
-    tab. keep: a start does not replace the place the task was registered in."""
-    if keep and read_asked(t):  # a broken file is no workspace to keep
+    tab. keep: a start does not replace the place the task was registered in, only one that display_for found."""
+    noted = read_asked(t)
+    if keep and noted and not noted.get("found"):  # a broken file is no workspace to keep
         return
     asked = next(filter(None, (d.here() for d in DISPLAYS)), None)
+    if asked and noted.get("found"):
+        close_display(load_run(t["id"]))  # the last run's tab: only the record that goes now leads to its server
     if asked:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
         write_atomic(ASKED / f"{t['id']}.json", json.dumps(asked))
 
@@ -2629,8 +2632,9 @@ class RexDisplay(Display):
             shown = {s for c in (clients or {}).get("clients") or [] if c.get("connection_state") == "connected"
                      and (c.get("info") or {}).get("kind") == "app" for s in c.get("session_ids") or []}
             session = min(sessions, key=lambda s: s["session_id"] not in shown)
-            return {"display": self.name, "workspace": session["session_id"], "label": session.get("label") or "",
-                    "bin": program, "server": server}
+            found = {"display": self.name, "workspace": session["session_id"], "label": session.get("label") or "",
+                     "bin": program, "server": server}
+            return found if all(isinstance(v, str) for v in found.values()) else None  # as read_asked wants it
         return None
 
     def known(self, asked):
@@ -2731,6 +2735,7 @@ def display_for(t):
         asked = next(filter(None, (d.anywhere() for d in DISPLAYS)), {})
         if asked:
             write_atomic(ASKED / f"{t['id']}.json", json.dumps({**asked, "found": True}))
+            return display_named(asked["display"])
     display = display_named(asked.get("display"))
     return display if display and display.available(t, asked) else None
 

@@ -11,7 +11,8 @@
   1. `/task` を頼んだ workspace(herdr のペインの中で登録したとき)。登録時の記録がなければ(`gh issue create`
      やほかのスキル、GitHub の画面で作った Issue)、`task start` や `task` を手で実行した workspace。`task watch` が
      始めたものは、watch の場所には置きません
-  2. そのリポジトリの checkout を開いているペインがある workspace(スマホやボードから作ったカードなど)
+  2. そのリポジトリの checkout を開いているペインがある workspace(スマホやボードから作ったカードなど。Rex が動いていれば、
+     記録のないカードは herdr ではなく Rex に開きます)
   3. どちらもなければ、タスク専用の workspace "task <番号> · <リポジトリ名>: <title>" を作る
 
   In review で終わったタブは自動で閉じます(出力は `task log <番号>` で読めます)。Blocked で終わったタブは、

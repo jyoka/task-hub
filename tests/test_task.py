@@ -4957,6 +4957,49 @@ wait
         self.assertEqual(self.run_state(tid)["display"], "herdr")
         self.assertEqual(self.rex_warnings(), [])
 
+    def test_a_start_by_hand_goes_before_the_place_that_was_found(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        for where in ("rex", "herdr"):
+            with self.subTest(where):
+                self.open_in_the_app("session:0")
+                tid = self.run_unasked()
+                self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+                pane = self.in_rex() if where == "rex" else unittest.mock.patch.dict(
+                    self.env, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w2"})
+                with pane:
+                    self.task("start", tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+                self.wait_ended(tid)
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace")],
+                                 ["rex", self.REX_SESSION] if where == "rex" else ["herdr", "w2"])
+                self.assertEqual(self.rex_windows("session:0"), ["zsh"])  # the last run's tab is closed
+                self.task("done", tid)
+                self.assertEqual(self.rex_windows(), ["zsh"])
+
+    def test_an_odd_answer_of_rex_is_no_place_for_a_task_asked_for_nowhere(self):
+        task = self.hub_module()
+        rex = task.RexDisplay()
+        good = {"whoami": {"endpoint": "unix:///s"}, "ls": {"sessions": [{"session_id": "session:1", "label": "work"}]},
+                "client": {"clients": []}}
+
+        def anywhere(**odd):
+            with unittest.mock.patch.object(rex, "rex", lambda _bin, _server, what, *a: ({**good, **odd}[what], "")), \
+                    unittest.mock.patch("shutil.which", lambda *a, **k: "/rex"), \
+                    unittest.mock.patch.dict(os.environ):
+                os.environ.pop("TASK_REX")
+                return rex.anywhere()
+
+        place = {"display": "rex", "workspace": "session:1", "label": "work", "bin": "/rex", "server": "unix:///s"}
+        for clients in (None, {}, {"clients": None}, {"clients": [{"connection_state": "connected"}]}):
+            self.assertEqual(anywhere(client=clients), place)
+        for odd in ({"whoami": None}, {"whoami": {}}, {"whoami": {"endpoint": 7}}, {"ls": None}, {"ls": []},
+                    {"ls": {"sessions": None}}, {"ls": {"sessions": [{"label": "x"}]}}, {"client": {"clients": [7]}},
+                    {"ls": {"sessions": [{"session_id": 7, "label": "x"}]}},
+                    {"ls": {"sessions": [{"session_id": "s", "label": 7}]}}):
+            with self.subTest(odd=odd):
+                self.assertIsNone(anywhere(**odd))
+
     def test_a_task_asked_for_nowhere_runs_as_before_without_a_rex_to_open_it_in(self):
         def not_installed():
             shutil.rmtree(self.root / "Library")
