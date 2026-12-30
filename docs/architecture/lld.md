@@ -202,6 +202,7 @@ classDiagram
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
 | `undelivered`、`drafts` | 手元(`runs/<id>.json`。`set_aside_report` が書き、`launch` と `cmd_fix` が空に戻す) | `share/reports/` によけた、Issue に出ていないレポートのファイル名(空白で区切る)。`undelivered` は前の実行のもの、`drafts` はこの実行のエージェントが書き直す前のもの。Issue のコメントが置き場所を書く(`undelivered_line`。`drafts` は、コメントにレポートがないときだけ) |
+| `cleanup` | 手元(`runs/<id>.json`。`cleanup` が書き、`launch` が空に戻す) | 片付けが worktree とブランチを残したわけ(`unsaved_work`)か、消し始めた印の `removing`。どちらでもなければ空 |
 | `withheld` | 手元(`runs/<id>.json`。`launch` が毎回書き直す) | エージェントに渡さなかったコメント。`{"名前": ["リンク", ...]}`(消えたアカウントの名前は空)、なければ空。レポートのコメントに `withheld_line` が名前とリンクを出す |
 | `session`、`session_role` | 手元(`runs/<id>.json`。`task _run` が実装エージェントの起動の前に書き、`launch` が空に戻す) | その起動の `{session}`(UUID)と段階(`agent`、`retry`)。再開は同じ段階なら同じ値をコマンドに渡す。4.3 |
 | `link` | 手元(`runs/<id>.json`。`launch` が `issue()` のつなぎ先のコメントから)。`task done` は自分で読む `issue()` から | チームの Issue(`org/app#12`)。`finish` が PR の本文に `Closes` を足す。`set_status`、`comment`、`sync` のマージの処理が `to_team` でチームに写す。つないでいなければ空 |
@@ -594,6 +595,12 @@ on と off のほかの値は、同期の前に `fail` します。時刻はテ�
   (`cleanup`、Base branch を変えたときの `ensure_worktree`)です。Issue のコメントには
   `An earlier report is not on this Issue. The whole of it is in <ファイル> ...` の 1 行が入ります。差し戻しのあとに新しい
   レポートが書かれたら、この行は入りません。`cleanup` はコメントを書かず、ログだけに出します
+- `cleanup` は、消す前に `unsaved_work` で、このマシンにしかない変更を探します。`uncommitted`(`git status`)と `unpushed`
+  (worktree の HEAD と `task/<id>` から、`origin` にも clone のほかのブランチにもないコミット)です。squash でマージして
+  ブランチも消えた PR のコミットは手元では見分けられないので、残ったときだけ GitHub に聞きます(`repos/<repo>/commits/<sha>`)。
+  1 つでもあるか、確かめられなければ、タブ、worktree、ブランチ、記録をすべて残し、わけを記録の `cleanup` に書いて、わけが
+  変わったときだけ出来事 `cleanup` を書きます。何もなければ `cleanup` に `removing` と書いてから消します。途中で消せなかった
+  worktree は git が読めなくなるので、次の確認は `removing` を見て、調べずに続きを消します
 
 ### 4.4 ボードの読み取り(`task list`)
 
@@ -1002,7 +1009,7 @@ sequenceDiagram
 |---|---|---|---|
 | `~/.config/task-hub/config.ini` | 人、インストーラ | すべて | INI(`[board]`、`[runner]`、`[agents]`、`[resume]`(再開のときのエージェントのコマンド。なければ `[agents]`)、`[env]`、`[setup]`、`[balance]`(有料 API の名前ごとの残高の確認のコマンド)、`[check]`、`[ide]`、`[notify]`(`events`、`ntfy`、`ntfy_token`)、`[share]`、`[intake]`(`topic`、`secret`、`repo`)、`[triggers]`、`[autopilot]`(`repos`)、`[sandbox]`、`[digest]`(`at`)、`[comments]`(`from`、`<repo>.from`))。`[comments]` は `comments_from` が読む(知らない名前と、GitHub の名前として読めない値は `sync` の前に `fail`。実行の途中では読めない分を無視する)。`[share]` は `task share` の共有先ごとのチームの Project、`<repo>.title`、`<repo>.field.<欄>`、`status.<列>`、`<repo>.status.<列>`([usage.md](../usage.md#チームのボードに出すtask-share))。`[runner] parallel` は同時に動かすタスクの数(既定 5、1 未満や数でない値は `sync` の前に `fail`)。`[runner] fallback` は、カードのエージェントの `[check]` が失敗したときに順に試すエージェント(`fallback_agents`。`[agents]` にない名前は開始の失敗)。代わりで始めた実行は、実行の記録の `agent` だけが代わりになり、カードの Agent 欄は変えない。`[runner] limit_resume` は利用の上限で止まった実行を時刻のあとに再開するか(`on` が既定、`off`。ほかの値は `sync` の前に `fail`)。`[runner] reviewer` と `replanner` は `helper_agent` が読む(`off` か空はなし、`agent` はカードのエージェント、ほかはその名前)。`reviewer` だけは省略すると `DEFAULT_REVIEWER`(`agent`)で、自動レビューが既定で入る。`config()` の既定の値には入れず、省略と空を分ける |
 | `bin/__pycache__/task_hub.cpython-<版>.pyc`(clone の中) | Python の import(`bin/task` が `task_hub.py` を読み込むとき。書けなければ書かない) | Python の import(`task_hub.py` の更新時刻と大きさが同じときだけ使う) | `task_hub.py` のバイトコード。git は無視する(`.gitignore`)。消してもよい(次の `task` が作り直す) |
-| `state/runs/<id>.json` | `launch`、`task _run`(順番に)、`relaunch`(実行が生きていないとき)、`cleanup` が消す | すべて(Kiro の拡張は `worktree`、`base`、`branch`、`log`、`repo` を読む) | JSON(`RUN_KEYS`)。`link` は共有先の Issue、`link_project` は共有時に選んだ Project(古い記録では空)。`agent_pid`、`agent_started`(`started` と同じ形の UTC)、`head`、`snap`、`review_attempt`、`interrupted`、`resumes`(数の文字列)、`resumed`、`resume_stage`、`resumed_at`、`session`、`session_role` は 1 章の表のとおり。`budget` は Goal の `Budget` の予算(`{"tokens": 3000000, "seconds": 7200, "cost": 5.0}` のような辞書。なければ空)、`paid_api` は `paid api:` の名前(空白区切り)、`over_budget` は出来事 `over budget` を出した測るもの(空白区切り)。`limit_until`、`limit_agent`、`limit_waits`、`resume_why` は 1 章の表のとおり。`comments_since` は `launch` が人のコメントを読み始めた時刻(`task _run` が始まらなかった開始のあと、次の開始が同じ所から読む)。`withheld` と `display` は 1 章の表のとおり。古い記録にない欄は空として読む。task-rs は知らない欄を読み飛ばす(task-rs の `alive` は `resumed_at` を見ないので、再開の直後の数秒は「動いていない」と出る。表示だけ) |
+| `state/runs/<id>.json` | `launch`、`task _run`(順番に)、`relaunch`(実行が生きていないとき)、`cleanup` が消す | すべて(Kiro の拡張は `worktree`、`base`、`branch`、`log`、`repo` を読む) | JSON(`RUN_KEYS`)。`link` は共有先の Issue、`link_project` は共有時に選んだ Project(古い記録では空)。`agent_pid`、`agent_started`(`started` と同じ形の UTC)、`head`、`snap`、`review_attempt`、`interrupted`、`resumes`(数の文字列)、`resumed`、`resume_stage`、`resumed_at`、`session`、`session_role` は 1 章の表のとおり。`budget` は Goal の `Budget` の予算(`{"tokens": 3000000, "seconds": 7200, "cost": 5.0}` のような辞書。なければ空)、`paid_api` は `paid api:` の名前(空白区切り)、`over_budget` は出来事 `over budget` を出した測るもの(空白区切り)。`limit_until`、`limit_agent`、`limit_waits`、`resume_why` は 1 章の表のとおり。`comments_since` は `launch` が人のコメントを読み始めた時刻(`task _run` が始まらなかった開始のあと、次の開始が同じ所から読む)。`withheld` と `display` は 1 章の表のとおり。`cleanup` は片付けが変更を残したわけか、消し始めた印の `removing`(1 章の表のとおり)。古い記録にない欄は空として読む。task-rs は知らない欄を読み飛ばす(task-rs の `alive` は `resumed_at` を見ないので、再開の直後の数秒は「動いていない」と出る。表示だけ) |
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
@@ -1073,6 +1080,7 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 `local-ci-start`、`local-ci-passed`、`local-ci-failed`(同じく既定には入れない。`sha` はテストしたコミット、`tests` は落ちたテスト)、
 `merged`、`conflict`、`reverted`、`base-unchecked`、オートパイロットの `autopilot`
 (`action` は `ready` か `merge`)、マージしたあとの GitHub のブランチの `branch`(`action` は `deleted`、`kept`、`failed`。
+既定の `[notify] events` には入れない)、片付けで変更を残した `cleanup`(`action` は `kept`、`reason` に残したもの。
 既定の `[notify] events` には入れない)のどれかです。
 `reverted` の `pr` は revert の PR(作れなかったときはなし)、`reason` に元の PR と落ちた実行のリンクが入ります。`conflict` と
 `[merge] prefix` の `conflict-fix` には、1 回だけにする判定に使う `sha`(PR の先頭のコミット)が入ります。
@@ -1240,6 +1248,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | `gh issue list`(割り当て、ラベル) | GraphQL(gh) | 1 前後 | `[triggers] issues` のリポジトリごとに 1〜2、5 分に 1 回まで |
 | PR がマージ済みか | REST | 1 回 | In review と wait for merge のカードごと、同期ごと |
 | マージしたあとのブランチ(`delete_merged_branch`): PR(呼び出し元が持っていなければ)、`git/ref/heads/task/<id>`、`pulls?base=task/<id>&state=open`、`DELETE git/refs/heads/task/<id>` | REST | 2〜4 回 | マージ済みの PR のカードを Done にするときだけ(1 枚に 1 回)。ブランチがもうなければ 1〜2 回 |
+| 片付けの前のコミットの確認(`unpushed`): `gh api repos/<repo>/commits/<sha>` | REST | 1〜2 回 | 片付けるカードに、手元のほかのどこにもないコミットがあるときだけ。残っている間は確認ごと |
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
@@ -1662,6 +1671,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     呼び出しも動きも足す前と同じ。fork、ほかの人の PR、`.github/` か `tests/ci/` を変えた PR では始めない。結果は、テストした
     コミットと base のままのときだけ使う。手元で落ちてもカードを Blocked にしない。1 台で同時に 1 つで、`task watch` が
     再起動しても二重に始めず、止めるときは子も残さない。トークンの環境変数はテストに渡らず、コメントにホームのパスも値も出ない
+54. このマシンにしかない変更(コミットしていないファイル、push していないコミット)は、カードが Done になっても、アーカイブされても、
+    Project から外されても、片付けで消えない。worktree、ブランチ、記録が残り、わけが出る。push するか、人が捨てると、次の確認で
+    片付く。カードを戻せば続きから動く。git が無視するファイルは数えない
+    (`test_files_nobody_committed_stay_when_their_card_leaves_the_board`、`test_commits_nobody_pushed_stay_when_their_card_leaves_the_board`)
 
 ## 10. テストの仕組み
 
