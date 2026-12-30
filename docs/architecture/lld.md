@@ -1119,6 +1119,8 @@ sequenceDiagram
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
 - `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
+  `enqueue` と、変更の PR を見つけた `merge_step` は `sure` で呼びます。カードの本文を信じず、ラベルと約束の `start` の目印で、
+  A か C と分かるものだけを通します。読めなければマージしません
   カードの本文だけでなく、実行の記録の `contract` と `part` も見ます
 
 ## 5. 手元のファイル
@@ -1388,6 +1390,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
 | `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
 | `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
+| マージキューに入れるときの、カードのラベル(`never_merged`) | GraphQL(gh) | 1 回 | `task merge`、Merge ボタン、autopilot が PR をキューに入れるときだけ。A と C は、ラベルの代わりに約束を読む(マージまで同期ごとに 1 回) |
 | `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |

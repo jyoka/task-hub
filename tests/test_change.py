@@ -1012,6 +1012,38 @@ class DecideTest(ChangeCase):
         self.assertEqual({p["state"] for k, p in self.gh()["prs"].items() if k.startswith("mate/")}, {"OPEN"})
         self.assertEqual(self.status(tid), "In review")
 
+    def test_10_the_text_of_a_card_gives_no_right_to_merge(self):
+        """Its Part: edited to A, or its lines gone on a machine with no record of the run: the contract says whose PR it is."""
+        n, cards = self.overlap()
+        self.config(change=CONFIG + "[merge]\nqueue = on\n")
+        tid, whole = cards["B mate/pay"], self.gh()["issues"][cards["B mate/pay"]]["body"]
+        self.edit_db(lambda db: db["issues"][tid].update(body=whole.replace("Part: B mate/pay", "Part: A")))
+        (self.root / ".local/state/task-hub/runs" / f"{tid}.json").unlink()
+        said = f"task {tid} is a card of a team change, and the contract (#{n}) does not say that its PR is yours"
+        self.assertIn(said, self.task("merge", tid, code=1))
+        self.edit_db(lambda db: db["issues"][tid].update(body=re.sub(r"(?m)^(Contract|Part):.*$", "", whole)))
+        self.assertIn(f"task {tid} is a card of a team change, and its Goal does not say which", self.task("merge", tid, code=1))
+        self.move(tid, "wait for merge")
+        self.task()
+        self.task()
+        self.assertEqual(self.pr_of(tid)["state"], "OPEN")
+        self.move(tid, "Ready")  # nor does it run like any other card, whose PR needs no check
+        self.task()
+        self.wait(tid)
+        self.assertEqual(self.keys().count("B mate/pay"), 1)
+        self.assertIn("has the label task-hub-change", self.gh()["issues"][tid]["comments"][-1]["body"])
+        out = self.task("change", "start", n)
+        self.assertIn(f"#{tid} (B mate/pay) has its Contract: and Part: lines again", out)
+        self.assertEqual(self.gh()["issues"][tid]["body"].strip(), whole.strip())
+
+    def test_10_the_own_pr_is_merged_as_the_contract_says(self):
+        self.config(change=CONFIG + "[merge]\nqueue = on\n")
+        _, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        self.assertIn("position", self.task("merge", cards["A"]))
+        self.wait_for(lambda: self.task() and self.pr_of(cards["A"])["state"] == "MERGED", 40)
+
     def test_10_the_queue_drops_a_partners_pr_and_the_queue_being_off_changes_no_answer(self):
         _, cards = self.overlap()
         tid = cards["B mate/pay"]

@@ -2261,7 +2261,7 @@ def issue(t):
             "own_comments": [c["body"] for c in own if c["body"].startswith((REPORT_MARK, REPLAN_MARK))],
             "comments": [{"author": (c.get("author") or {}).get("login") or "", "createdAt": c.get("createdAt") or "",
                           "body": c.get("body") or ""} for c in data.get("comments") or []],
-            "contract": is_contract(data),
+            "contract": is_contract(data), "change_card": has_label(data, CHANGE_CARD_LABEL),
             "pr_reports": [c.get("createdAt") or "" for c in own if c["body"].startswith(REPORT_MARK)
                            and REPORT_PR.search(c["body"])],
             "readiness": latest_readiness(data.get("comments") or []),
@@ -3447,6 +3447,9 @@ def launch(t):
     if i["contract"]:
         raise RuntimeError(f"#{t['id']} is the contract of a team change, not a task: take it off the Project "
                            f"(`task change show {t['id']}`)")
+    if i["change_card"] and not t.get("contract"):  # as an ordinary card, it would open an unchecked PR at another team
+        raise RuntimeError(f"#{t['id']} has the label {CHANGE_CARD_LABEL}, but no Contract: line that reads: `task change start "
+                           "<contract>` writes its lines again; without the label it is a card like any other")
     # a re-run: since this machine's last start, or the last report (the run was on another machine); a first run, none.
     # A start whose `_run` never began (its move to In progress timed out) told no one: from where that start read
     since = (earlier.get("comments_since", "") if never_ran(earlier) else earlier.get("started")) or i["reported"]
@@ -7195,7 +7198,7 @@ def position(q, e):
 
 def pr_view(url):
     return gh_json("pr", "view", url, "--json",
-                   "url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus")
+                   "url,state,body,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus")
 
 
 def pr_checks(url, required, workflow=False):
@@ -7442,6 +7445,12 @@ def merge_step(t, e, column, settings):
     if t["running"]:
         return f"waiting for its run ({t.get('stage') or 'starting'})"
     pr = pr_view(e["pr"])
+    # queued by an older task-hub, or its card was edited since: the PR itself says that it is of a change
+    if pr["state"] == "OPEN" and (t.get("contract") or f"{CHANGE_MARK}checked " in pr["body"]) \
+            and (why := never_merged(t, sure=True)):
+        queue_drop(t["id"])
+        set_status(t, IN_REVIEW, reason=why)
+        return f"refused: {why}"
     if pr["state"] == "MERGED":  # merged by hand: the merge watch moves the card to Done
         queue_drop(e["id"])
         return "its PR was merged elsewhere"
@@ -11436,7 +11445,7 @@ def enqueue(t, only=None):
     """`task merge <id>` and the phone's Merge button: the card's PR joins the merge queue, as (entry, position).
     only: the commits it may merge (autopilot: what the review passed); a person's approval has no such limit.
     Raises ValueError(why, what to do) when it cannot; the caller has made sure it is not queued yet."""
-    if why := never_merged(t):
+    if why := never_merged(t, sure=True):
         raise ValueError(why, NEVER_MERGED_HELP)
     if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
         raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
@@ -12648,7 +12657,7 @@ def change_cards(change):
     that was killed left either, and must find them again: never a second card for a part."""
     found, known = {}, {n: p for p, n in change.cards.items()}
     for t in sorted(tasks(include_done=True), key=lambda t: int(t["id"])):
-        mine = (t.get("contract") or "").partition("@")[0] == change.id and t.get("part") or known.get(t["id"])
+        mine = known.get(t["id"]) or (t.get("contract") or "").partition("@")[0] == change.id and t.get("part")
         if mine:
             found.setdefault(mine, t)
     rows = gh_json("issue", "list", "--repo", board_config()[2], "--label", CHANGE_CARD_LABEL, "--state", "all",
@@ -12788,8 +12797,13 @@ def change_renew(change, cards, parts, cfg, told):
         if t["status"] == DONE:
             if part in change.cards and not (merged := change_merge(change, part))[0]:
                 lines.append(f"#{t['id']} ({part}) {merged[1]}")
-        elif t not in stale:
+        elif t not in stale and (t.get("off") or t.get("running") or (t.get("contract"), t.get("part")) ==
+                                 (f"{change.id}@{change.version}", part)):
             continue
+        elif t not in stale:
+            change_edit(t["id"], change_goal(change, part, cfg))
+            renewed.append(part)
+            lines.append(f"#{t['id']} ({part}) has its Contract: and Part: lines again")
         elif t.get("running"):
             lines.append(f"#{t['id']} ({part}) still runs for @{old(t)}: run `task change start {change.id}` again once it ends")
         elif t["id"] in unread:
@@ -13263,11 +13277,31 @@ CHANGE_TOLD = STATE / "change-told.json"  # {PR and card move: what was said abo
 NEVER_MERGED_HELP = "ask them on the pull request; `task change show <contract>` says who"
 
 
-def never_merged(t):
+def never_merged(t, sure=False):
     """Why task-hub never merges the card's PR, "" when it may: another team's part of a change is theirs to decide,
-    whatever [merge], [autopilot] and the board say."""
-    return f"the PR of task {t['id']} belongs to another team ({t.get('repo')}): only they merge it, task-hub never does" \
-        if is_partners(t) else ""
+    whatever [merge], [autopilot] and the board say. sure: before a merge, what the card says is not believed, since
+    anyone who edits its Goal could make a partner's PR look like the owner's: a card with the label of a change is
+    another team's until the marks of its contract say that it is A or C."""
+    if is_partners(t):
+        return f"the PR of task {t['id']} belongs to another team ({t.get('repo')}): only they merge it, task-hub never does"
+    if not sure:
+        return ""
+    whose = f"task {t['id']} is a card of a team change, and "
+    try:
+        if not t.get("contract"):
+            data = gh_json("issue", "view", t["id"], "--repo", board_config()[2], "--json", "labels")
+            return whose + "its Goal does not say which: task-hub does not merge its PR (`task change start <contract>` " \
+                "writes its lines again)" if has_label(data, CHANGE_CARD_LABEL) else ""
+        change = read_change(t["contract"].partition("@")[0])
+    except RuntimeError as e:
+        return f"whether the PR of task {t['id']} is yours cannot be read ({clip(one_line(str(e)), 160)}): not merged now"
+    noted = [change.noted(words) for kind, words, _ in change.marks if kind == "start"]
+    return "" if any(cards.get(part) == t["id"] for cards in noted for part in ("A", "C")) else \
+        whose + f"the contract (#{change.id}) does not say that its PR is yours: task-hub does not merge it"
+
+
+def has_label(data, name):
+    return any((label.get("name") or "").lower() == name for label in data.get("labels") or [])
 
 
 @contextlib.contextmanager
