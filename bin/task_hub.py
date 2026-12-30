@@ -6759,10 +6759,12 @@ def local_ci_config(m):
 
 
 def read_queue():
-    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging}; none when
-    the file is missing. seen: {sha, at}, the PR's head and when the queue first saw it (CHECKS_GRACE). merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
-    checks. no_runner: the cancelled checks that never got a runner (no_runner_of). local_ci: this machine's own test
-    of a commit (local_ci)."""
+    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging,
+    error}; none when the file is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the
+    queue ran again, and those checks. no_runner: the cancelled checks that never got a runner (no_runner_of).
+    local_ci: this machine's own test of a commit (local_ci). seen: {sha, at}, the PR's head and when the queue first
+    saw it (CHECKS_GRACE). merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). error: {since,
+    last}, while its step fails at every check (step_failed)."""
     q = read_json(MERGE_QUEUE).get("queue")
     return [e for e in q if isinstance(e, dict) and e.get("id") and e.get("pr")] if isinstance(q, list) else []
 
@@ -6852,8 +6854,13 @@ def unmerged(wt):
     return git_out(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
 
 
+class NeedsPerson(RuntimeError):
+    """A state no later check changes by itself: a person must."""
+
+
 def merge_worktree(t, head):
-    """The task's worktree on the PR's branch, as the branch is on GitHub: where its base is merged into it."""
+    """The task's worktree on the PR's branch, as the branch is on GitHub: where its base is merged into it. Raises
+    NeedsPerson when a person's work is in the way."""
     repo_dir = ensure_clone(t["repo"])  # fetches: the base as it is now
     wt = Path(t.get("worktree") or DATA / "worktrees" / t["id"])
     if not (wt / ".git").exists():  # the task ran on another machine, or its worktree was removed
@@ -6863,13 +6870,19 @@ def merge_worktree(t, head):
         save_run(t)  # cleanup removes it with the card
         ensure_internal_excludes(wt)
         return wt
-    if git_out(wt, "rev-parse", "--abbrev-ref", "HEAD") != head:
-        raise RuntimeError(f"the worktree {home(wt)} is not on the PR's branch {head}")
+    r = git_shared(wt, "rev-parse", "--abbrev-ref", "HEAD")
+    if r.returncode != 0:
+        raise RuntimeError(f"git in the worktree {home(wt)} failed: {git_said(r)}")
+    if r.stdout.strip() != head:
+        raise NeedsPerson(f"the worktree {home(wt)} is not on the PR's branch {head}")
     if git_out(wt, "status", "--porcelain", "--untracked-files=no"):
-        raise RuntimeError(f"the worktree {home(wt)} has changes nobody committed; commit or undo them")
-    if git_shared(wt, "merge", "--ff-only", "-q", f"origin/{head}").returncode != 0:
-        raise RuntimeError(f"branch {head} on GitHub and the worktree {home(wt)} have both changed; "
-                           f"merge origin/{head} in that worktree (or delete it to start from GitHub's)")
+        raise NeedsPerson(f"the worktree {home(wt)} has changes nobody committed; commit or undo them")
+    r = git_shared(wt, "merge", "--ff-only", "-q", f"origin/{head}")
+    if r.returncode != 0:
+        if git_shared(wt, "merge-base", "--is-ancestor", "HEAD", f"origin/{head}").returncode == 1:
+            raise NeedsPerson(f"branch {head} on GitHub and the worktree {home(wt)} have both changed; "
+                              f"merge origin/{head} in that worktree (or delete it to start from GitHub's)")
+        raise RuntimeError(f"the worktree {home(wt)} cannot take origin/{head} in: {git_said(r)}")
     return wt
 
 
@@ -6932,14 +6945,34 @@ def merge_queue(open_, settings, lines, changed, errors):
             t = cards.get(e["id"])
             before = t["status"] if t else ""
             try:
-                line = merge_step(t, e, column, settings)
-            except (RuntimeError, OSError) as err:  # GitHub or git: the same step again at the next check
+                try:
+                    line = merge_step(t, e, column, settings)
+                    if e.get("error"):
+                        queue_set(e, error={})
+                except (RuntimeError, OSError) as err:  # GitHub or git: the same step again at the next check
+                    line = step_failed(t, e, err, settings)
+            except (RuntimeError, OSError) as err:
                 errors.append({"id": e["id"], "error": f"merge queue: {err}"})
                 continue
             if line:
                 lines.append(f"merge: task {e['id']}: {line}")
             if t and t["status"] != before:
                 changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
+
+
+def step_failed(t, e, err, settings):
+    """A step of the queue's first PR failed: raises err again, for the same step at the next check. The card is
+    Blocked instead, and the next PR goes on, when only a person can end it, or when each check failed for as long as
+    the PR's checks may take (ci_minutes): the repo's whole queue waits for this one, and nobody is told."""
+    known, limit = e.get("error") if isinstance(e.get("error"), dict) else {}, settings["ci_seconds"]
+    if t and isinstance(err, NeedsPerson):
+        return merge_block(t, e, str(err))
+    # a gap that long is no check at all (the machine slept): counted from now again
+    since = known["since"] if known.get("since") and seconds_since(known["last"]) < limit else now()
+    if t and seconds_since(since) >= limit:
+        return merge_block(t, e, f"the same step failed for {limit // 60} min: {err}")
+    queue_set(e, error={"since": since, "last": now()})
+    raise err
 
 
 def merged_by_queue(t, e, pr, settings, note=""):

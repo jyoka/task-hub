@@ -10610,6 +10610,65 @@ sys.exit(code)
         self.assertIn("- hello.txt", fixes[0]["prompt"])
         self.assertIn("MODE:first", fixes[0]["prompt"])  # the task's Goal, so both features are kept
 
+    def test_a_worktree_only_a_person_can_fix_blocks_its_card_and_the_next_pr_goes_on(self):
+        # the head of the queue failed the same way at every check, nobody was told, and the repo's queue stood still
+        self.queue_on()
+        dirty, apart, moved, last = self.in_review("first", "second", "third", "ok")
+        wt = lambda tid: Path(self.run_state(tid)["worktree"])
+        git = lambda tid, *a: subprocess.run(["git", "-C", str(wt(tid)), *a], check=True, capture_output=True)
+        (wt(dirty) / "README.md").write_text("mine\n")
+        git(apart, "commit", "-q", "--amend", "-m", "mine")
+        git(moved, "checkout", "-q", "-b", "mine")
+        for tid in (dirty, apart, moved, last):
+            self.task("merge", tid)
+        for tid, why in ((dirty, "has changes nobody committed"), (apart, "have both changed"),
+                         (moved, f"is not on the PR's branch task/{moved}")):
+            self.assertIn(why, self.task())
+            self.assertEqual(self.status(tid), "Blocked")
+            self.assertIn(why, self.events_of(tid)[-1]["reason"])
+            self.assertIn(why, self.comments(tid)[-1])
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.status(last), "Done")
+        self.assertEqual((wt(dirty) / "README.md").read_text(), "mine\n")
+
+    def test_an_error_of_the_first_pr_that_lasts_as_long_as_its_checks_may_blocks_it(self):
+        self.queue_on()
+        first, second = self.in_review("first", "ok")
+        self.task("merge", first)
+        self.task("merge", second)
+
+        def error_since(ago, last=0):
+            at = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - s))
+            q = self.merge_state()
+            q["queue"][0]["error"] = {"since": at(ago), "last": at(last)}
+            self.save_merge_state(q)
+        self.gh_fails(f"pr view {self.pr(first)['url']}", "GraphQL: Something odd", times=3)
+        self.assertIn("Something odd", self.task())
+        error_since(3500)
+        self.assertIn("Something odd", self.task())
+        error_since(90000, last=7200)  # the machine slept in between: not an hour of failures
+        self.assertIn("Something odd", self.task())
+        self.assertEqual((self.status(first), self.status(second)), ("In review", "In review"))
+        self.gh_fails(f"pr view {self.pr(first)['url']}", "GraphQL: Something odd")
+        error_since(3700)
+        self.assertIn("blocked: the same step failed for 60 min: GraphQL: Something odd", self.task())
+        self.assertEqual(self.status(first), "Blocked")
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.status(second), "Done")
+
+    def test_an_error_that_went_away_does_not_count_for_the_next_one(self):
+        self.queue_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        db = self.gh()
+        db["checks"] = {self.pr(tid)["url"]: [{"name": "test", "bucket": "pending", "link": "https://ci.example/1"}]}
+        self.save_db(db)
+        self.gh_fails(f"pr view {self.pr(tid)['url']}", "GraphQL: Something odd")
+        self.task()
+        self.assertTrue(self.merge_state()["queue"][0]["error"])
+        self.assertIn("waiting for its checks", self.task())
+        self.assertFalse(self.merge_state()["queue"][0]["error"])
+
     def test_a_commit_made_earlier_and_pushed_now_waits_for_its_checks_to_appear(self):
         # GitHub starts the checks seconds after a push: "no checks" was believed at once when the commit was old
         self.env["TASK_CHECKS_GRACE_SECONDS"] = "120"
