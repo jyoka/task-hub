@@ -254,7 +254,7 @@ elif cmd == ["issue", "comment"]:
         fail("HTTP 502: Bad Gateway")
     too_long()
     db["issues"][a[2]]["comments"].append({"body": open(opt("--body-file")).read(),
-                                           "viewerDidAuthor": True,
+                                           "viewerDidAuthor": True, "author": {"login": "jyoka"},
                                            "createdAt": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())})
 elif cmd == ["issue", "view"]:
     db["issue_view_calls"] = db.get("issue_view_calls", 0) + 1
@@ -274,7 +274,10 @@ elif cmd == ["issue", "list"] and opt("--repo") == db["issues_repo"]:  # the boa
            if (not opt("--label") or opt("--label") in [x["name"] for x in i.get("labels", [])])
            and (opt("--state") == "all" or i["state"] == "OPEN")][:int(opt("--limit") or 30)]
 elif cmd == ["label", "create"]:
+    if a[2] in db.get("labels", []) and "--force" not in a:
+        fail(f'label with name "{a[2]}" already exists; use `--force` to update its color and description')
     db.setdefault("labels", []).append(a[2])
+    db.setdefault("label_calls", []).append(a[2:])
 elif cmd == ["issue", "close"]:
     db["issues"][a[2]]["state"] = "CLOSED"
     db["issues"][a[2]]["reason"] = "NOT_PLANNED" if opt("--reason") == "not planned" else "COMPLETED"
@@ -392,8 +395,10 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
     out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
-           "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"},
-           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at")}
+           "base": {"ref": pr.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": pr.get("merge_sha"),
+           "user": {"login": pr.get("author") or "jyoka"},
+           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at"),
+           "updated_at": str(len([*pr.get("comments", []), *pr.get("reviews", []), *pr.get("line_comments", [])]))}  # moves with each word
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
 elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a branch
@@ -402,12 +407,15 @@ elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a bran
            and (p.get("base") or "main") == base][:1]
 elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?head=<owner>:<branch>&state=...
     repo = a[1].split("/", 1)[1].split("/pulls?")[0]
+    if repo in db.get("broken_repos", []):
+        fail("HTTP 404: Not Found")
     head = a[1].split("head=")[1].split("&")[0].split(":", 1)[1]
     state = a[1].split("state=")[1].split("&")[0]
     # newest first: the current PR, then the branch's older ones ("older_prs", newest first)
     prs = [p for p in [db["prs"].get(f"{repo} {head}"), *db.get("older_prs", {}).get(f"{repo} {head}", [])] if p]
     out = [{"merged_at": p.get("merged_at") or ("2026-09-23T00:00:00Z" if p.get("merged") else None),
-            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url")}
+            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
+            "base": {"ref": p.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": p.get("merge_sha")}
            for p in prs if state == "all" or p["state"] != "OPEN"][:1]
 elif a[0] == "api" and "/compare/" in a[1]:  # REST: repos/<owner>/<name>/compare/<base>...<head>, from the origin
     import subprocess, urllib.parse

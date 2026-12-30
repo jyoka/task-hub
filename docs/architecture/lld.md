@@ -345,7 +345,7 @@ flowchart LR
 | `task new` | `cmd_new`、`create_task` | Issue、カード、欄、Blocked by | events、asked |
 | `task intake` | `intake_config`、`intake_stream`(ntfy の購読)、`parse_intake`、`intake_message`、`create_task`。ボタンの文(`task-hub ` で始まる)は `action_message`(`action_token` で確かめ、`pr_view`、`queue_entry`、`enqueue` か `gh pr close` と `set_status(Blocked)`) | 文ごとに Issue、カード、欄(Backlog)。ボタンごとにボードを読む、`gh pr view`、Merge は `cmd_merge` と同じ、Reject は PR を閉じる、Issue のコメント、Status | intake、intake-actions、merge-queue、events |
 | `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`approve_queued`(オートパイロットが入れた項目なら)、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review) | 読む、Status | merge-queue、events |
-| `task change new\|find\|start\|show\|clean\|stop` | `cmd_change`(4.12) | 約束の Issue(作る、本文、印つきコメント)、カード、Blocked by、相手の PR へのコメント。`show` は読むだけ | logs、change-held、change-told。`start` と `clean` は `sync` も動かす |
+| `task change new\|find\|start\|show\|clean\|allow\|stop` | `cmd_change`(4.12) | 約束の Issue(作る、本文、印つきコメント)、カード、Blocked by、相手の PR へのコメント。`show` は読むだけ | logs、change-held、change-told。`start` と `clean` は `sync` も動かす |
 | `task done <id>` | `cleanup`、`issue`、`set_status(Done)`、`delete_merged_branch`(In review、wait for merge、Blocked のカード)、`archive_overflow` | Issue を閉じる、Status、マージ済みの PR のブランチを消す、アーカイブ。つないだタスクはチームの Issue も閉じ、カードを Done に | runs を消す、events |
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
 | `task show` | `get(max_age=LIST_MAX_AGE)`(開いているカードは `shared_items` から。なければ `tasks(include_done=True)` で全部を読む)、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む)。`--json --files` は `issue_and_pr_diff`(`issue` と `pr_diff` を同時に)で、PR の大きさと変えたファイルを `pr_files` の欄に足す | 読むだけ。キャッシュが新しい開いているカードなら Issue だけ(`--files` なら PR も) | board-cache(古いときだけ) |
@@ -1094,24 +1094,36 @@ sequenceDiagram
 
 仕組みと決めた理由は [設計メモ](designs/team-change.md) にあります。ここは関数の順だけです。
 
-- 約束: `read_change` が Issue(ラベル `change`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
+- 約束: `read_change` が Issue(ラベル `task-hub-contract`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
   自分のアカウントの印つきコメントです。`started`、`stopped`、`cards`、`waived`、`cleaned`、`decided_for` はそこから求めます
+- `change_lines`: Affects を、行、ほかの説明文、読めない行の 3 つに分けます。読めない行があると `find`、`start`、`clean` は断ります
 - `change_find`: リポジトリごとに `ensure_clone` → `change_grep`(`git grep`)→ `goldfish`(読むだけ。書き換えは戻す)→
   `place_there`(書かれた行が本当にあるか)。どこで失敗しても `unchecked` です。書く直前に Issue を読み直し、版が変わって
   いれば何も書きません
-- `change_start`: `change_cards`(Project と、ラベル `change-card` の Issue)で前のカードを探し、ない部分だけ `create_task`、
-  Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。最後に `start` の印を書き、`sync` を呼びます
+- `change_start`: `change_cards`(Project と、ラベル `task-hub-change` の Issue)で前のカードを探し、ない部分だけ `create_task`、
+  Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。`change_renew` は、古い版のカードのうち
+  マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします。最後に `start` の印を書き、
+  `sync` を呼びます
+- `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark`、マージ先は REST の
+  `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます。数えられない PR は、
+  そのあとに `confirmed:` があるときだけ数えます(`Change.decided`)
+- `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、C の実行の終わりが見ます
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
-  B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が push と PR をします。B の draft の PR はありません
+  A と B は `change_checks`(テストを 3 回か 4 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
+  コミットに動いていれば止めます。B の draft の PR はありません
+- `decides_tests`: 修正が変えたファイルが、テストの動かし方を決めるものか(`CHANGE_GUARD`、確認のコマンドに出てくる名前)。
+  そうなら `change_checks` はコマンドを動かさずに止めます。`task change allow` の印があるコミットは通します。
+  `change_let_through` は、そのコミットの次の実行からエージェントを外し、`finishing` から始めます
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
-  知らせ(`change_meter`)です。`start` の印がない(別のアカウントが始めた)約束には、何もしません
+  知らせ(`change_meter`)です。相手の返事をカードに書く `change_said` は `change_answers` の中です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
 - `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
-  カードの本文だけでなく、実行の記録の `contract` と `part` も見ます
+  `enqueue` と、変更の PR を見つけた `merge_step` は `sure` で呼びます。カードの本文を信じず、ラベルと約束の `start` の目印で、
+  A か C と分かるものだけを通します。読めなければマージしません。実行の記録の `contract` と `part` も見ます
 
 ## 5. 手元のファイル
 
@@ -1136,8 +1148,9 @@ sequenceDiagram
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
-| `state/change-told.json` | `change_answers` | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over"}`。GitHub を読む回数を減らすだけで、消えても催促は増えない(PR の印を見る) |
-| `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` |
+| `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ、`decide_lines` | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文, "seen <PR>": 読んだときの更新時刻, "asked <カード>": 返事をした人}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
+| `share/prompts/<id>-check.txt` | `change_finish`(確認が落ちたとき。通れば消す) | `build_prompt`(次の実行) | テキスト。鍵に見えるものを隠した、出力の終わりの 4,000 字 |
+| `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` の出力。文字に直さず、バイトのまま書く |
 | `state/logs/<約束の番号>-change.log` | `task change new`、`find` | 人 | テキスト。エージェントの出力 |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
 | `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `pre-start check`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
@@ -1160,7 +1173,7 @@ sequenceDiagram
 | `share/worktrees/<id>` | `ensure_worktree`、エージェント(`[sandbox] mode = user` ではどちらも専用ユーザー。task-hub の読み書きも `shared_read`、`shared_write` でそのユーザーから) | `finish`、`cleanup`、Kiro の拡張(変更のタブ。読むだけの git) | git worktree |
 | `share/worktrees/<id>/.claude/settings.local.json` | `write_rules`(Goal に Rules があるとき) | エージェント(Claude Code) | JSON。`permissions` の `allow` / `ask` / `deny`。`.git/info/exclude` でコミットしない |
 | `share/worktrees/<id>/.task-durable/` | B の実行役(`durable/`、`[agents] durable` のときだけ) | B の実行役、比べる実験(`*.usage.json`) | `<session>.sqlite`(と `-wal`、`-shm`。Pi Durable の会話とタスク)、`<session>.lock`(持ち主の pid。O_EXCL で作り、死んだ持ち主のものは取り直す)、`<session>.groups/<番号>`(動いている bash のコマンドのプロセスグループ。`group-shell` がコマンドの間だけ置き、中身はグループの先頭の開始時刻(`ps` の `lstart`)。次の起動は、先頭がまだその `group-shell`(pid、pgid、開始時刻が同じ)のグループだけを止め、ファイルは全部消す。Pi Durable が SIGKILL で止めたコマンド(timeout、SIGTERM での close)のファイルは残るため)、`<session>.usage.json`(`harness.usage()`)、`.gitignore`(`*`。task-hub はコミットしない)。`cleanup` が worktree と一緒に消す |
-| `share/worktrees/<id>-change-<確認>` | `run_check`(終わると消す。kill で残れば次の確認が消す) | `[change] <repo>.check` のコマンド | git。`before`、`new-tests-before`、`after` の 3 つ |
+| `share/worktrees/<id>-change-<確認>` | `run_check`(終わると消す。kill で残れば次の確認が消す) | `[change] <repo>.check` のコマンド | git。`before`、`new-tests-before`、`after`、`old-tests-after` の 4 つまで |
 | `share/sandbox-used` | `check_sandbox`(`[sandbox] mode = user` のときと、`off` で専用ユーザーの ACL を見つけたとき) | `refuse_after_user`(読むだけ)、`check_sandbox`(`off` で ACL がなく `repos` と `worktrees` が無くなったら消す) | 空のファイル |
 | `share/prompts/<id>.md` | `build_prompt` | `task _run` | Markdown |
 | `share/prompts/<id>-comments.md` | `launch`(渡す人のコメントがあるときだけ。ないときは消す) | `build_review_prompt`、`build_re_review_prompt` | Markdown(`comments_text`) |
@@ -1377,9 +1390,10 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | 片付けの前のコミットの確認(`unpushed`): `gh api repos/<repo>/commits/<sha>` | REST | 1〜2 回 | 片付けるカードに、手元のほかのどこにもないコミットがあるときだけ。残っている間は確認ごと |
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
-| `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
-| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。コメントとレビューは、催促の日と知らせる日にだけ |
-| `task change start` のカード探し(`gh issue list --label change-card`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
+| `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、実行の始まりに 1 回、エージェントの起動ごと、実行の終わりに 1〜2 回。カードがなければ 0 |
+| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。相手の返事(`change_said`)は PR の `updated_at` が動いたときだけ、4 回と Issue 1 回。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
+| マージキューに入れるときの、カードのラベル(`never_merged`) | GraphQL(gh) | 1 回 | `task merge`、Merge ボタン、autopilot が PR をキューに入れるときだけ。A と C は、ラベルの代わりに約束を読む(マージまで同期ごとに 1 回) |
+| `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |
 | Issue の作成、コメント、閉じる、PR の作成と更新 | `gh issue`、`gh pr`(gh の中で GraphQL) | gh 任せ(測っていない) | 登録、実行の終わり。research のカード(`task new --research`、`[triggers] drift_report`)は作る前に `gh label create --force` も |
@@ -1640,7 +1654,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task _fix` のエージェントの外(git、push)で `task stop` が届いた | エージェントの失敗と同じく、マージを取り消し、カードを Blocked にしてコメントする。取り消しとコメントの間に届いた SIGINT は無視する |
 | `task change find` で読めない、AI の失敗、書き換え | その行は `unchecked`。`start` は断る |
 | `task change start` が途中で止まった | もう一度動かすと、前のカードを見つけて続ける。カードは増えない |
-| B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。出力の終わりの 4,000 字を Issue に付ける |
+| A と B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。Issue には落ちた確認、終了コード、ログの場所だけを書く。出力はログと、次の実行のプロンプト(終わりの 4,000 字)にだけ入る |
 | 相手のリポジトリに書けない | 確認の済んだ変更を `patches/` に残し、Blocked にして場所を書く |
 | 約束を読めない | カードを始めず、`github_errors` に出す。実行の終わりなら `outlast` で待つ |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |
@@ -1911,14 +1925,16 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_3_new_tests_that_pass_without_the_fix_open_no_pr`)
 76. 読めなかったリポジトリは `no` にならず、判定は調べた版だけに効く
     (`test_find_never_says_no_for_what_was_not_read`、`test_a_verdict_counts_only_for_the_version_it_was_made_for`)
-77. A の PR がマージされるまで B は始まらず、全部の B と `task change clean` がそろうまで C は始まらない
+77. A の PR がマージされるまで B は始まらず、今の Affects の全部の相手と `task change clean` がそろうまで C は始まらない
     (`test_4_no_partner_card_starts_before_the_new_form_is_merged`、
-    `test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why`)
+    `test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why`、
+    `test_the_old_form_stays_while_affects_names_a_team_that_did_not_merge`、`test_a_reverted_fix_holds_the_removal`)
 78. `task change start` と B の実行は、途中で kill してやり直しても、カードも PR も増えない
     (`test_9_start_again_or_after_a_kill_makes_nothing_twice`、
     `test_9_a_run_killed_after_it_opened_its_pr_opens_no_second_one`)
-79. 版が変わると古い版の PR は止まり、催促と知らせは 1 回ずつで、上限を超えると新しい AI は始まらない
+79. 版が変わると古い版の PR は止まり、新しい版の分には数えず、催促と知らせは 1 回ずつで、上限を超えると新しい AI は始まらない
     (`test_6_a_contract_changed_midway_stops_the_prs_of_the_old_version`、
+    `test_an_edit_and_a_start_between_two_checks_stop_the_open_prs_all_the_same`、
     `test_7_silence_is_told_to_the_tie_break_person_and_is_no_yes`、
     `test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up`)
 

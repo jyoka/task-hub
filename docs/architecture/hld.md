@@ -171,7 +171,7 @@ flowchart TB
 | `task intake` | ntfy のトピックを購読し、合言葉の付いた文を Backlog のカードにする。In review の通知のボタン(Merge、Reject)の文も受ける | Backlog のカードの登録、トークンの合ったボタンの PR をマージキューに入れる、または PR を閉じてカードを Blocked にする、ntfy への返事だけ(Ready には動かさない) |
 | マージキュー(`[merge] queue`、既定はオフ) | 人が承認した PR(`task merge`、wait for merge の列)を、リポジトリごとに 1 つずつ base に追いつかせ、チェックを待ってマージする。競合は `task _fix` がエージェントに解かせる。キューにない In review の PR の競合は知らせるだけ。マージのあと base の CI を見て、そのマージで赤くなったら revert の PR を作り、そのリポジトリのキューを止める。runner が付かなかった CI は失敗に数えず、もう一度動かす。`[merge] <repo>.local_ci` を書いたリポジトリでは、その間に `task _local-ci` が同じテストをこのマシンで動かし、通ればそのチェックの代わりにする | `merge-queue.json`、`local-ci/`、手元のテストの結果の PR へのコメント、PR のブランチへのマージコミットの push、承認した PR のマージ、止めたときの Blocked とコメント、revert の PR(新しいブランチ。base には push しない)とその Issue へのコメント |
 | `task check <番号>` | 着手前チェック(Ready の前)。文脈のない Goldfish(Comprehension、4 視点の批評を同時に、Implementation Readiness)が、Goal と base ブランチのコードだけを読んで GO / NO-GO を出す。`[runner] pre_start_check` が `warn`(既定)なら、`sync` は今の Goal への GO がない Ready のカードも始めて知らせ、`require` なら始めない | Issue の判定のコメント、カードの Pre-start check 欄(なければ作る。`Readiness` 欄があればそれ)、Goldfish ごとの使い捨ての worktree(変えたら戻して blocked) |
-| `task change`(チームをまたぐ変更) | 約束を 1 つの Issue(ラベル `change`、Project には載せない)に書き、影響するリポジトリを調べ、A(新しい形を足す)、B(相手ごとに 1 枚)、C(古い形を消す)のカードを順番に始める。相手に送る前に、task-hub が設定ファイルのコマンドで 4 つの確認をする。相手の PR はマージしない | 約束の Issue と印つきコメント、カード、相手のリポジトリの `task/<番号>` のブランチと PR とコメント、確認用の使い捨ての worktree、`patches/` |
+| `task change`(チームをまたぐ変更) | 約束を 1 つの Issue(ラベル `task-hub-contract`、Project には載せない)に書き、影響するリポジトリを調べ、A(新しい形を足す)、B(相手ごとに 1 枚)、C(古い形を消す)のカードを順番に始める。相手に送る前に、task-hub が設定ファイルのコマンドで 4 つの確認をする。相手の PR はマージしない | 約束の Issue と印つきコメント、カード、相手のリポジトリの `task/<番号>` のブランチと PR とコメント、確認用の使い捨ての worktree、`patches/` |
 | `task _fix <番号> <base>` | 1 回の競合の解消(base のマージを始め、エージェントがファイルを直し、task-hub がマージコミットを作って push) | そのタスクの worktree、PR のブランチ、Issue のコメント、カード(Blocked のときだけ) |
 
 ## 4. データの流れ
@@ -440,7 +440,7 @@ flowchart LR
     affects -- "task change start<br/>(unchecked があれば断る)" --> a["A: 新しい形を足す"]
     a -- "PR がマージされた" --> b["B: 相手ごとに 1 枚"]
     b -- "4 つの確認が通った" --> pr["相手の PR"]
-    b -- "落ちた" --> you(["あなた: Blocked と出力"])
+    b -- "落ちた" --> you(["あなた: Blocked とログの場所"])
     pr -- "相手がマージ" --> clean["task change clean<br/>(もう使われていない理由)"]
     clean --> c["C: 古い形を消す"]
     pr -- "返事がない" --> tie(["決める人に 1 回だけ知らせる"])
@@ -460,7 +460,7 @@ flowchart LR
 | 止まった理由を仕分ける(replanner) | 判定の読み取り、reviewer の書き換えの取り消し |
 | Goal で実装に入れるかを判定する(`task check` の Goldfish) | 判定の読み戻し、Goal のハッシュの照合、開始の門(`[runner] pre_start_check`)、Goldfish の書き換えの取り消し |
 | 会話を分けて提案する(/chief) | replanner の根拠と実物の照合、通知、並び順、アーカイブ |
-| 変更の約束の下書き、リポジトリが影響を受けるかの判断(`task change new`、`find`) | 言葉での検索、書かれた場所が本当にあるか、版、カードの順番、B の 4 つの確認、PR の本文、催促、使った量の上限 |
+| 変更の約束の下書き、リポジトリが影響を受けるかの判断(`task change new`、`find`) | 言葉での検索、書かれた場所が本当にあるか、版、カードの順番、A と B の 4 つの確認、PR の本文、催促、使った量の上限 |
 | マージの競合を解く(`task _fix`) | マージキューの順番、base の取り込み、マージコミットと push、競合の印の確認、チェック待ち、マージ、base の CI が赤くなったかと前から赤かったかの判定、revert の PR、キューを止める |
 
 ## 6. 信頼の境界
@@ -485,11 +485,13 @@ flowchart LR
   トークンなどの環境変数は渡しません。`HOME` のファイルは読めるので、隔離ではありません
 - `task change` の相手のリポジトリの文は、データです。検索の結果は引用にして渡し、`find` の AI の書き換えは戻し、答えは
   1 行に直してから Issue に書きます。約束の文も、カードには引用で入れます。印つきコメントは、自分のアカウントのものだけを
-  信じます。`not needed:` は、約束に書いた決める人のものだけを数えます
+  信じます。`not needed:` は約束に書いた決める人の、`confirmed:` は owner か決める人のものだけを、今の版の分だけ数えます
 - `[change] <repo>.check` は、相手のリポジトリの AI が変えたコードを、このマシンであなたの権限で動かします
-  (`[sandbox] mode = user` なら専用のユーザー)。コマンドは設定ファイルからだけ読みますが、そのコマンドが読む相手の
-  テストの設定(`package.json` など)は、AI が変えられます。変えたファイルは PR に全部並びます
-- 相手のリポジトリの PR は、`[merge]` や `[autopilot]` に書いてあってもマージしません
+  (`[sandbox] mode = user` なら専用のユーザー)。コマンドは設定ファイルからだけ読みます。テストの動かし方を決めるファイル
+  (`package.json`、コマンドに書いたスクリプトなど)を AI が変えたら、人がそのコミットを `task change allow` で通すまで、
+  確かめも PR もしません。それより奥で呼ばれるファイルは `<repo>.guard` に書いた分だけ分かります
+- 相手のリポジトリの PR は、`[merge]` や `[autopilot]` に書いてあってもマージしません。だれの PR かは、カードの本文ではなく
+  約束の記録で決めます
 - base が赤くなったときも、task-hub は revert の PR を開くだけで、base には push しません(force-push も履歴の書き換えも
   しない)。戻すかは、その PR をマージするあなたが決めます
 - 共有先のつなぎ先は、今ログインしているアカウント自身が書いたコメントだけを信頼します。共有時に選んだ Project も保存します
