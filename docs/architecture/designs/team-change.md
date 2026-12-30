@@ -125,8 +125,8 @@ B では draft の PR を作りません。
 
 - 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`<repo>.guard`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
-  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`allow`、`usage` を書く。カードの Issue には `answered <内容のハッシュ>` を書く。PR には `changed`、`stopped`、`held`、`free`、`reminder` と、直して
-  確認し直したことを知らせる `renewed` を書く。カードの本文には `goal <ハッシュ>`、書き直す前の Goal を残すコメントには `replaced` を書く。PR の本文には、確認した版の `checked` を書く。
+  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`gone`、`allow`、`usage` を書く。カードの Issue には `answered <内容のハッシュ>` を書く。PR には `changed`、`stopped`、`held`、`free`、`reminder` と、直して
+  確認し直したことを知らせる `renewed` を書く。カードの本文には `goal <ハッシュ>`、書き直す前の Goal を残すコメントには `replaced`、そのあとの `start` で C の Goal を確かめた印に `seen` を書く。PR の本文には、確認した版の `checked` を書く。
   gh にサインインしている人が書いたものだけを数える(PR のコメントも同じ)。印のあるコメントは、だれのアカウントで書いたものでも、人の決定
   (`not needed:`)としては読まない。task-hub を動かす人が、決める人(`tie-break`)でもあることがあるため
 - 実行の記録(`runs/<id>.json`)に `contract`、`part`、`change_used` を足す。カードの本文から行を消しても、B だと分かる
@@ -238,7 +238,10 @@ B では draft の PR を作りません。
   待ち続けるので、数えなかったことを画面に出す(`Change.not_taken`)
 - C は、push する前だけでなく、マージの前にも確かめる(`removal_held`)。PR が開いている間に、相手が取り消したり、新しい
   相手が見つかったりするため。GitHub が答えないときは、断らずに次の確認でもう一度見る。人が GitHub で
-  直接マージするときは止められないので、開いている間は 10 分ごとに見て、PR に `held`、解けたら `free` を書く(`change_removal`)
+  直接マージするときは止められないので、開いている間は 10 分ごとに見て、PR に `held`、解けたら `free` を書く(`change_removal`)。
+  カードを In review に戻すのは、この理由で Blocked にしたものだけ(`held_by_removal`)。それでもマージされたら、約束に `gone` を書く
+- カードの PR は、実行の記録が消えたあとはブランチの名前で探す。相手も task-hub を使っていて同じ番号のタスクがあることがあるので、
+  カードの Issue を閉じると書いてあるか、確認の印があるものだけを自分の PR とみなす(`change_pull`)
 - カードの Goal の最後に、task-hub が書いた文のハッシュを `goal <ハッシュ>` の目印で書く。版が変わって書き直すとき、人が
   直していたら、前の文をカードのコメントに残し、Backlog で待つ。人の条件を黙って消したまま AI を動かさないため
 - 閉じたカードの相手がまた必要になったら、`start` が開き直す(`change_reopen`)。マージ済みの PR があるカードは開き直さない

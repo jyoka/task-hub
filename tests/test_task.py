@@ -420,7 +420,7 @@ elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?he
             "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
             "user": {"login": p.get("author") or "jyoka"}, "number": int(p["url"].rsplit("/", 1)[1]) if p.get("url") else 0,
             "base": {"ref": p.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": p.get("merge_sha")}
-           for p in prs if state == "all" or p["state"] != "OPEN"][:1]
+           for p in prs if state == "all" or p["state"] != "OPEN"][:int((re.search(r"per_page=(\d+)", a[1]) or [0, 1])[1])]
 elif a[0] == "api" and "/compare/" in a[1]:  # REST: repos/<owner>/<name>/compare/<base>...<head>, from the origin
     import subprocess, urllib.parse
     repo, spec = a[1].split("/", 1)[1].split("/compare/")
