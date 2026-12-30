@@ -314,6 +314,50 @@ class FindTest(ChangeCase):
             self.assertRegex(self.rows(n)["mate/legacy"], r"^unchecked \| could not be read")
             self.assertRegex(self.rows(n)["mate/report"], r"^no \| searched for amount: 2 hits")
 
+    def test_only_the_word_itself_is_a_verdict(self):
+        n = self.contract(UNSEARCHED)
+        self.script({"find mate/report": answer("no")})
+        for said in ("No answer: it ran out of context", "No idea", "no?", "not sure", "yes or no", "no\nyes", "none"):
+            self.script({**self.scripted, "find mate/pay": answer(said)})
+            self.task("change", "find", n)
+            self.assertRegex(self.rows(n)["mate/pay"], r"^unchecked \| ", said)
+        for said in ("**No**", "`no`", "No."):
+            self.script({**self.scripted, "find mate/pay": answer(said)})
+            self.task("change", "find", n)
+            self.assertRegex(self.rows(n)["mate/pay"], r"^no \| ", said)
+
+    def test_more_words_than_are_searched_are_never_a_no(self):
+        old = {f"field{n}": 1 for n in range(150)}
+        n = self.contract(UNSEARCHED.replace(OLD, json.dumps(old)).replace(NEW, '{"all": 1}'))
+        self.script({"find mate/pay": answer("no"), "find mate/report": answer("yes", "refund.py:2")})
+        self.task("change", "find", n)
+        self.assertRegex(self.rows(n)["mate/pay"], r"^unchecked \| only the first 100 of 150 words were searched")
+        self.assertEqual(self.rows(n)["mate/report"], "yes | refund.py:2")
+
+    def test_a_row_is_read_or_said_to_be_unreadable(self):
+        """As a person writes it: a link, a note after the name; and what cannot be read is quoted, never dropped."""
+        rows = lambda text: UNSEARCHED.replace("## Affects\n", f"## Affects\n{text}\n")
+        n = self.contract(rows("- [mate/pay](https://github.com/mate/pay) | yes | refund.py:2 | @sato\n"
+                               "* `mate/report` (the old one) | unchecked | no right to read\n"
+                               "https://github.com/mate/desk | no | asked @kei"))
+        out = self.show(n)
+        self.assertIn('mate/pay,yes,"refund.py:2",@sato', out)
+        self.assertIn("mate/report: unchecked (no right to read (the old one))", out)
+        self.assertIn("mate/desk,no,", out)
+        for line in ("- the desk team | yes | ui/a.ts:3 | @kei", "- [mate/pay](https://github.com/mate/desk) | no | x",
+                     "- mate/pay and mate/desk | no | asked", "mate/desk reads it, says @kei", "- mate/desk: yes"):
+            self.write_contract(n, rows("- mate/pay | no | asked\n- mate/report | no | asked\n" + line))
+            for command in ("start", "find"):
+                out = self.task("change", command, n, code=1)
+                self.assertIn(f"## Affects: this line does not read: {line}", out)
+        self.assertEqual(self.gh()["items"], {})
+        self.write_contract(n, rows("Asked in the weekly.\n\n| repo | verdict | place |\n|---|---|---|\n| mate/pay | no | asked |\n"
+                                    "| mate/report | no | asked |"))
+        self.assertNotIn("does not read", self.show(n))
+        self.script({})
+        self.task("change", "find", n)
+        self.assertIn("Asked in the weekly.", self.body(n))
+
     def test_find_keeps_what_the_owner_wrote(self):
         n = self.contract(UNSEARCHED)
         self.script({"find mate/pay": answer("unchecked"), "find mate/report": answer("yes", "refund.py:2")})
@@ -398,7 +442,13 @@ class FindTest(ChangeCase):
         self.assertEqual(words(OLD, NEW), ["amount"])
         self.assertEqual(words('{"order": {"id": 1, "total_yen": 5}}', '{"order": {"id": 1, "total": 5}}'), ["total_yen"])
         self.assertEqual(words('{"amount": 12.5}', '{"amount": 1250}'), ["amount"])
-        self.assertEqual(words('{"state": "paid"}', '{"state": "PAID"}'), ["paid"])
+        self.assertEqual(words('{"state": "paid"}', '{"state": "PAID"}'), ["state", "paid"])
+        # a field that stays, and means something else now
+        self.assertEqual(words('{"order": {"id": 7, "total": 12.5, "state": "paid"}}', '{"order": {"id": 7, "total": 1250, "state": "settled"}}'),
+                         ["total", "state", "paid"])
+        self.assertEqual(words('{"items": [{"id": 1, "at": "a"}]}', '{"items": [{"id": 1, "at": "a"}, {"id": 2, "at": "b"}]}'), ["items", "id", "at"])
+        names = [f"field{n}" for n in range(30)]
+        self.assertEqual(words(json.dumps({"box": dict.fromkeys(names, 1)}), json.dumps({"box": {f"{n}_mm": 1 for n in names}})), names)
         self.assertEqual(words("GET /orders/list", "GET /orders/all"), ["list"])
         self.assertEqual(words(OLD, NEW, "search: price, amount"), ["price", "amount"])
         self.assertEqual(hub.word_spellings("total_yen"), ["total_yen", "total-yen", "totalyen"])

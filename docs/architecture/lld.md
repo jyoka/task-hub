@@ -1096,6 +1096,7 @@ sequenceDiagram
 
 - 約束: `read_change` が Issue(ラベル `task-hub-contract`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
   自分のアカウントの印つきコメントです。`started`、`stopped`、`cards`、`waived`、`cleaned`、`decided_for` はそこから求めます
+- `change_lines`: Affects を、行、ほかの説明文、読めない行の 3 つに分けます。読めない行があると `find`、`start`、`clean` は断ります
 - `change_find`: リポジトリごとに `ensure_clone` → `change_grep`(`git grep`)→ `goldfish`(読むだけ。書き換えは戻す)→
   `place_there`(書かれた行が本当にあるか)。どこで失敗しても `unchecked` です。書く直前に Issue を読み直し、版が変わって
   いれば何も書きません

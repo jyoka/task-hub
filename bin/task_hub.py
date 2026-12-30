@@ -11699,7 +11699,8 @@ class Change:
                 self.decide.setdefault(m[1].lower().replace(" ", "-"), m[2])
         self.limits, self.budget_error = change_budget(self.decide.get("budget", ""))
         self.rows, self.row_twice = {}, []  # lower-case repo -> its Affects row
-        for row in change_rows(self.sections.get("Affects", "")):
+        rows, self.prose, self.unread = change_lines(self.sections.get("Affects", ""))
+        for row in rows:
             key = row["repo"].lower()
             if key in self.rows:
                 self.row_twice.append(row["repo"])
@@ -11847,9 +11848,15 @@ class Change:
         m = self.last("find", "start")
         return m[1][0] if m and m[1] and m[1][0] != self.version else ""
 
+    def affects_problems(self):
+        """The lines of ## Affects that do not say one thing: guessing one, or passing over it, would miss a team."""
+        return [*(f"## Affects has {repo} twice" for repo in dict.fromkeys(self.row_twice)),
+                *(f"## Affects: this line does not read: {clip(line, 160)} (write `- owner/name | yes | file:line | "
+                  "@login`)" for line in self.unread)]
+
     def impact_problems(self, cfg):
         """The repos nobody can say yet whether the change affects: never taken for `no`."""
-        found = [f"## Affects has {repo} twice" for repo in dict.fromkeys(self.row_twice)]
+        found = self.affects_problems()
         if not cfg["repos"]:
             found.append(f"[change] repos is empty in {home(CONFIG)}: which repos to search")
         if not self.repo:
@@ -11872,18 +11879,39 @@ class Change:
         return found
 
 
-def change_rows(text):
-    """The rows of ## Affects: `- owner/name | yes | src/refund.ts:41 | @login`. A line whose first cell is no repo is
-    prose; its repo then counts as missing, never as `no`."""
-    rows = []
+def change_lines(text):
+    """## Affects as (its rows, its other lines, the lines that seem to be about a repo and do not read). A row:
+    `- owner/name | yes | src/refund.ts:41 | @login`; the name may be a link to the repo, with a note after it in
+    brackets or after a dash. A line with no `|` that does not begin with a repo is prose."""
+    rows, prose, unread = [], [], []
+    url = rf"https?://github\.com/({CHANGE_REPO})/?"
     for line in without_comments(text).splitlines():
-        cells = [c.strip() for c in re.sub(r"^\s*(?:[-*+]\s+)?\|?", "", line).split("|")]
-        repo = cells[0].strip("`* ")
-        if re.fullmatch(CHANGE_REPO, repo):
+        plain = re.sub(r"^\s*(?:[-*+]\s+)?(?:\[[ xX]\]\s+)?\|?", "", line).strip()
+        cells = [c.strip() for c in plain.split("|")]
+        while len(cells) > 4 and not cells[-1]:
+            cells.pop()
+        name = cells[0].strip("`* ")
+        m = (re.match(rf"\[[`*]*([^\]]*?)[`*]*\]\({url}\)", name) or re.match(rf"<?(){url}>?(?![\w/#.-])", name)
+             or re.match(rf"()({CHANGE_REPO})(?![\w/])", name))
+        note = name[m.end():].strip("`* ") if m else ""
+        clear = m and (not re.fullmatch(CHANGE_REPO, m[1]) or m[1].lower() == m[2].lower()) and (
+            not note or re.match(r"[(（:：–—-]", note)) and not re.search(CHANGE_REPO, note)
+        if clear and len(cells) <= 4 and (len(cells) > 1 or not note):
             cells += [""] * 3
-            rows.append({"repo": repo, "verdict": cells[1].strip("`* ").lower(), "evidence": cells[2],
+            note = f"({note.strip('()（）:：–—- ')})" if note else ""
+            rows.append({"repo": m[2], "verdict": cells[1].strip("`* ").lower(), "evidence": f"{cells[2]} {note}".strip(),
                          "contact": cells[3]})
-    return rows
+        elif re.fullmatch(r"[\s|:-]*", plain) or [c.lower() for c in cells[:2]] == ["repo", "verdict"]:
+            prose += [] if plain else [""]  # the head of a table: the rows are written back as a list
+        elif m or len(cells) > 1 or re.search(url, plain):
+            unread.append(line.strip())
+        else:
+            prose.append(line)
+    return rows, "\n".join(prose).strip("\n"), unread
+
+
+def change_rows(text):
+    return change_lines(text)[0]
 
 
 def read_change(number):
@@ -12003,38 +12031,49 @@ def change_todo(problems):
     return [f"to_fix[{len(problems)}]:", *(f"  - {p}" for p in problems)] if problems else []
 
 
-CHANGE_WORDS, CHANGE_HITS = 8, 200  # how many words `task change find` searches for; how many hits its agent is shown
+CHANGE_WORDS, CHANGE_HITS = 100, 200  # how many words `task change find` searches for; how many hits its agent is shown
 # words of an example that is not JSON which say nothing about it
 CHANGE_COMMON = {"the", "and", "for", "get", "post", "put", "http", "https", "true", "false", "null", "none", "string", "number"}
 
 
 def change_words(change):
-    """The words `task change find` searches for: `search:` under Decide, else what is in the Old example and no longer
-    in the New one (field names, and names among the values), else every field name of Old."""
+    """The words `task change find` searches for: `search:` under Decide, else what of the Old example is not in the New
+    one as it was: a field that is gone, is somewhere else or has another value (its meaning may have changed), and a
+    name among the values that is gone; else every field name of Old."""
     said = [w.strip("`* ") for w in re.split(LIST_COMMA, change.decide.get("search", ""))]
     if any(said):
         return [w for w in dict.fromkeys(said) if w]
 
-    def names(text):
-        """(the field names, the values that read like a name) of an example."""
-        try:
-            data, keys, values = json.loads(text), [], []
-        except ValueError:
-            return [w for w in re.findall(r"[^\W\d][\w-]{2,}", text) if w.lower() not in CHANGE_COMMON], []
-        todo = [data]
+    def plain(text):
+        return [w for w in re.findall(r"[^\W\d][\w-]{2,}", text) if w.lower() not in CHANGE_COMMON]
+
+    def fields(data):
+        """({the path of a field: what it holds, once per item of a list}, the values that read like a name)."""
+        found, values, todo = {}, [], [((), data)]
         while todo:
-            x = todo.pop(0)
+            path, x = todo.pop(0)
+            if path:
+                found.setdefault(path, []).append("{}" if isinstance(x, dict) else f"[{len(x)}]" if isinstance(x, list)
+                                                  else json.dumps(x))
             if isinstance(x, dict):
-                keys += x
-                todo += x.values()
+                todo += [((*path, k), v) for k, v in x.items()]
             elif isinstance(x, list):
-                todo += x
+                todo += [((*path, ""), v) if isinstance(v, list) else (path, v) for v in x]
             elif isinstance(x, str) and re.fullmatch(r"[^\W\d][\w-]{2,}", x):
                 values.append(x)
-        return keys, values
-    (keys, values), new = names(change.example("Old")), sum(names(change.example("New")), [])
-    gone = [w for w in keys + values if w not in new]
-    return list(dict.fromkeys(gone or keys))[:CHANGE_WORDS]
+        return found, values
+    old, new = change.example("Old"), change.example("New")
+    try:
+        (was, names), (now_, still) = fields(json.loads(old)), fields(json.loads(new))
+        gone = [path[-1] for path, held in was.items() if path[-1] and now_.get(path) != held]
+        gone += [w for w in names if w not in still]
+        every = [path[-1] for path in was if path[-1]]
+    except ValueError:  # not JSON: line by line
+        gone, still, every = [], set(plain(new)), plain(old)
+        for line in old.splitlines():
+            if line.strip() not in {x.strip() for x in new.splitlines()}:
+                gone += [w for w in plain(line) if w not in still] or plain(line)
+    return list(dict.fromkeys(gone or every))
 
 
 def word_spellings(word):
@@ -12080,14 +12119,15 @@ def change_search(change, repo, words, agent, say):
         commit = git_shared(repo_dir, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").stdout.strip()
         if not commit:
             return unchecked("it has no commit to read")
-        hits = change_grep(repo_dir, commit, words)
+        searched = words[:CHANGE_WORDS]
+        hits = change_grep(repo_dir, commit, searched)
         rules, _, part = instruction_parts(WORKER_CHANGE)
         shown = [f"{path}:{n}: {clip(text, 200)}" for path, n, text in hits[:CHANGE_HITS]]
         prompt = "\n".join([
             rules, "", part, "", "# The change", "", f"Task {change.id}: does this repository depend on the old form?",
             f"Repository: {repo}", "", "Change:", "", quoted(without_comments(change.sections.get("Change", ""))), "",
             "Old form:", "", quoted(change.example("Old")), "", "New form:", "", quoted(change.example("New")), "",
-            "# The search", "", f"Words: {', '.join(words)}", f"Hits: {len(hits)}"
+            "# The search", "", f"Words: {', '.join(searched)}", f"Hits: {len(hits)}"
             + (f" (the first {CHANGE_HITS} are below; search again for the rest)" if len(hits) > CHANGE_HITS else ""), "",
             quoted("\n".join(shown)) if shown else "None. Look for another way it could read this data.", ""])
         text, why = goldfish(agent, f"impact {repo}", prompt, repo_dir, commit, {"id": change.id}, say, [], CHANGE_FILE)
@@ -12096,7 +12136,8 @@ def change_search(change, repo, words, agent, say):
     if not text:
         return unchecked(why)
     text = text.replace("\r\n", "\n")
-    verdict = (re.findall(r"\w+", section(text, "Verdict")) or [""])[0].lower()
+    # the word alone: "No answer: ..." and "no idea" are none
+    verdict = m[1].lower() if (m := re.fullmatch(r"[\s*_`-]*(yes|no|unchecked)[\s*_`.]*", section(text, "Verdict"), re.I)) else ""
     places = list(dict.fromkeys(filter(None, (place_there(repo_dir, commit, line) for line in
                                               section(text, "Places").splitlines()))))
     if verdict == "yes" and places:
@@ -12107,16 +12148,22 @@ def change_search(change, repo, words, agent, say):
         return unchecked(f"the agent said no, but named {places[0]}")
     if verdict == "no" and git_shared(repo_dir, "cat-file", "-e", f"{commit}:.gitmodules").returncode == 0:
         return unchecked("its submodules were not searched")
+    if verdict == "no" and len(words) > len(searched):
+        return unchecked(f"only the first {len(searched)} of {len(words)} words were searched; `search:` under ## Decide "
+                         "can name fewer")
     if verdict == "no":
-        return "no", one_line(f"searched for {', '.join(words)}: " + (f"{len(hits)} hits, none of them this data" if hits
+        shown = ", ".join(words[:8]) + (f" and {len(words) - 8} more words" if len(words) > 8 else "")
+        return "no", one_line(f"searched for {shown}: " + (f"{len(hits)} hits, none of them this data" if hits
                                                                      else "no hits")), commit
-    return unchecked(section(text, "Reason") or "the agent gave no verdict")
+    return unchecked(section(text, "Reason") if verdict else "the agent did not answer with yes, no or unchecked alone")
 
 
 def change_with_rows(body, rows):
-    """The contract's body with these rows as its ## Affects; the rest of it stays as it is."""
+    """The contract's body with these rows as its ## Affects, after the prose there; the rest of it stays as it is."""
     lines = body.rstrip("\n").split("\n")
+    prose = change_lines(change_sections(body)[0].get("Affects", ""))[1]
     text = [" | ".join([f"- {r['repo']}", r["verdict"], r["evidence"], r["contact"]]).rstrip(" |") for r in rows]
+    text = [*prose.split("\n"), "", *text] if prose else text
     code = {n for first, last in fences(lines) if last is not None for n in range(first, last + 1)}
     heads = [n for n, line in enumerate(lines) if n not in code and re.match(r" {0,3}##[ \t]", line)]
     at = next((n for n in heads if re.match(r"(?i) {0,3}##[ \t]+affects[ \t#]*$", lines[n])), None)
@@ -12141,6 +12188,9 @@ def change_find(a):
         if problems := change.draft_problems():
             out("change:", f"  id: {change.id}", "  state: draft", *change_todo(problems))
             fail("the contract is not written yet: nothing was searched", "correct the Issue, then run this again")
+        if problems := change.affects_problems():  # the search writes these rows anew: a line it cannot read would be lost
+            out("change:", f"  id: {change.id}", *change_todo(problems))
+            fail("a line of ## Affects does not read: nothing was searched", "correct the Issue, then run this again")
         others = [r for r in cfg["repos"] if r.lower() != change.repo.lower()]
         if not others:
             fail("[change] repos names no other repo to search", f"list them in {home(CONFIG)} (docs/usage.md)")
