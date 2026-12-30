@@ -31,7 +31,7 @@
 ```ini
 [notify]
 ntfy = https://ntfy.sh/<推測されにくいトピック名>
-events = In review, Blocked, replan, slow, over budget
+events = In review, Blocked, replan, slow, reminder, checks failed, over budget
 ```
 
 - スマートフォンに ntfy のアプリを入れ、同じトピックを購読します

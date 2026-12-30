@@ -130,7 +130,8 @@ WATCH_SECONDS = 60
 # "conflict": an In review PR that conflicts with its base now ([merge] queue = on);
 # "autopilot": a card [autopilot] moved to Ready or queued for merge in the human's place;
 # "over budget": a run used more than its budget (over_budget)
-NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback"
+NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, " \
+                "over budget, agent fallback"
 # told whatever [notify] events says: the merge queue undid a merge that turned the base red, or could not learn
 # whether a merge did, since GitHub had no runner for the base's CI
 ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
@@ -146,6 +147,12 @@ GOAL_SETTING = r"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_`]*{key}[*_`]*[:：][*_`]*[ \t\u
 # a live run is "slow" once it runs SLOW_TIMES the median of its agent's finished runs, at least SLOW_FLOOR;
 # with fewer than SLOW_MIN_RUNS finished runs, after SLOW_DEFAULT. Constants on purpose: nothing to configure
 SLOW_TIMES, SLOW_FLOOR, SLOW_DEFAULT, SLOW_MIN_RUNS = 3, 15 * 60, 30 * 60, 3
+SLOW_AGAIN = 3600  # `slow` again once the run is twice as long as at the last one, never sooner than this after it
+# a card that waits for a person (StatusLifecycle.to_decide) gets a `reminder` after REMIND_FIRST in its column, then
+# every REMIND_AGAIN. Constants too: 7 of 10 cards are decided within an hour, so few ever get one
+REMIND_FIRST, REMIND_AGAIN = 2 * 3600, 24 * 3600
+CHECKS_EVERY = 5 * 60  # how often the checks of a PR that waits for a person are read, while they are not green
+CHECKS_PENDING = 30 * 60  # in review this long: a failed check is told though others have not ended (one may never)
 # a run is "over budget" once what its launches used passes the Goal's Budget; without one, BUDGET_TIMES the median
 # of its agent's finished runs, at least BUDGET_FLOOR; with fewer than BUDGET_MIN_RUNS of them, BUDGET_DEFAULT.
 # Per measure: seconds, tokens (Claude Code, pi), cost in USD (pi) and credits (Kiro). Only an event, for now
@@ -210,6 +217,7 @@ DATA = Path.home() / ".local" / "share" / "task-hub"
 SANDBOX_USED = DATA / "sandbox-used"
 STATE = Path.home() / ".local" / "state" / "task-hub"
 LOGS = STATE / "logs"
+TELL_LOCK = STATE / "tell.lock"  # held while a reminder is written, so two task-hubs never tell one twice
 REPORTS = DATA / "reports"  # reports kept whole here: GitHub did not take all of it, or it never got there (keep_report)
 RUNS = STATE / "runs"  # what this machine knows about each run: never on GitHub
 METRICS = STATE / "metrics.jsonl"  # one line per finished run on this machine, for `task stats`
@@ -910,7 +918,7 @@ def fit_report(t, parsed, render):
     return render(cut), path
 
 
-DIGEST_KEYS = ["verdict", "findings", "reason", "choices", "report", "check", "review", "decision", "question", "answer", "goal_change", "pr"]
+DIGEST_KEYS = ["verdict", "findings", "reason", "doing", "choices", "report", "check", "review", "decision", "question", "answer", "goal_change", "pr"]
 DIGEST_ITEM, DIGEST_TEXT, DIGEST_REVIEW_ITEMS = 120, 240, 3  # the caps keep one digest under ~1000 chars
 
 
@@ -1943,7 +1951,8 @@ def notify(e):
         return
     title, body = notification(e)
     if herdr_available():
-        sound = "request" if e["event"] in (BLOCKED, "replan", "slow", "conflict", *ALWAYS_NOTIFY) else "done"
+        sound = "request" if e["event"] in (BLOCKED, "replan", "slow", "reminder", "checks failed", "conflict",
+                                            *ALWAYS_NOTIFY) else "done"
         cmd = ["herdr", "notification", "show", title, "--body", body, "--sound", sound]
     elif shutil.which("osascript"):  # arguments, not a script built from the text: no quoting to get wrong
         cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
@@ -2383,11 +2392,32 @@ def events_named(name):
     return events
 
 
-def check_slow(t):
-    """Emit `slow` once per run for a live run that takes longer than usual; the human decides whether to stop it.
+def doing(t):
+    """What the agent of a live run is at, from the end of its log: the tool of its newest step, or, while that is a
+    subagent's work, the subagent's; and how long ago the log last moved. "" without a step. Names only, never a
+    command: this goes into notifications and to the phone, and a command may hold a key."""
+    log = LOGS / f"{t['id']}.log"
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 64 * 1024))
+            lines = f.read().decode(errors="replace").splitlines()
+        quiet = time.time() - log.stat().st_mtime
+    except OSError:
+        return ""
+    # tool_step's form only: the agent's own text may begin with "· " too
+    step = next(filter(None, (re.match(r"( *)· ([\w.-]{1,60})(?::|$)", line) for line in reversed(lines))), None)
+    if not step:
+        return ""
+    return ("waits for its subagent, whose last step was " if step[1] else "its last step was ") \
+        + f"{step[2]}, {waited(quiet)} ago"
 
-    "Once" is read from EVENTS, never written to RUNS: the run's own `_run` process writes that file.
-    Returns the reason when it emitted one.
+
+def check_slow(t):
+    """Emit `slow` for a live run that takes longer than usual, and again (`again`: how many came before) each time it
+    has become twice as long, with what its agent does; the human decides whether to stop it.
+
+    What was told is read from EVENTS, never written to RUNS: the run's own `_run` process writes that file.
+    Returns the event's lines when it emitted one.
     """
     if not t.get("started"):
         return ""
@@ -2396,13 +2426,128 @@ def check_slow(t):
     limit, usual = slow_threshold(agent)
     if elapsed < limit:
         return ""
-    if any(e.get("id") == t["id"] and e.get("time", "") >= t["started"] for e in events_named("slow")):
-        return ""
+    told = [e for e in events_named("slow") if e.get("id") == t["id"] and e.get("time", "") >= t["started"]]
+    if told:
+        ago = event_age(told[-1]) or 0
+        if ago < max(SLOW_AGAIN, elapsed - ago):  # elapsed - ago: how long it had run at the last one
+            return ""
     reason = f"running {round(elapsed / 60)} min, " + (f"usually {round(usual / 60)} min for {agent}" if usual is not None
                                                        else f"no usual time for {agent} yet (under {SLOW_MIN_RUNS} "
                                                             f"finished runs, so {SLOW_DEFAULT // 60} min)")
-    emit(t, "slow", reason=reason)
-    return reason
+    now_ = doing(t)
+    emit(t, "slow", reason=reason, digest={"doing": now_} if now_ else None, again=len(told))
+    return reason + (f"; doing: {now_}" if now_ else "")
+
+
+# ---------- what waits for a person, or for nobody ----------
+
+def event_age(e):
+    """Seconds since the event, or None when its time does not read (a line edited by hand)."""
+    try:
+        return seconds_since(e["time"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def event_digest(e):
+    return e["digest"] if isinstance(e.get("digest"), dict) else {}
+
+
+def since_status(t, events):
+    """The event that brought the card to the column it is in, and the card's events after it; (None, []) when this
+    machine did not bring it there. By the place in the file, not the time: two events may share a second."""
+    mine = [e for e in events if e.get("id") == t["id"]]
+    at = next((n for n in reversed(range(len(mine))) if mine[n]["event"] in StatusLifecycle.all), None)
+    return (None, []) if at is None or mine[at]["event"] != t["status"] else (mine[at], mine[at + 1:])
+
+
+def tell_waiting(t, pull, events):
+    """The events about a card that waits for a person: its PR's checks first, then the reminder, which names them.
+    pull: the merge watch's own REST read of its PR, or None. events: all_events(), read once for the whole check."""
+    lines = []
+    for due in (checks_due(t, pull, events), lambda now_: reminder_due(t, pull, now_)):
+        if not due(events):
+            continue
+        with file_lock(TELL_LOCK, wait=True):  # another task-hub on this machine may have told it since that read
+            events = all_events()
+            if found := due(events):
+                event, fields = found
+                emit(t, event, **fields)
+                if fields.get("reason"):
+                    lines.append(f"{event.split()[0]}: task {t['id']} {fields['reason']}")
+                    events = all_events()  # the reminder reads what was just told of the checks
+    return lines
+
+
+def reminder_due(t, pull, events):
+    """("reminder", its fields) for a card that has waited for a person since REMIND_FIRST ago, then every REMIND_AGAIN,
+    with what it waits for; None when none is due, or when its wait is not known here (as in decide_lines)."""
+    came, since = since_status(t, events)
+    wait = event_age(came) if came else None
+    if wait is None or wait < REMIND_FIRST:
+        return None
+    # red checks told a moment ago are a word to the same person about the same card
+    if any(e["event"] == name and (event_age(e) or 0) < quiet for e in since
+           for name, quiet in (("reminder", REMIND_AGAIN), ("checks failed", REMIND_FIRST))):
+        return None
+    d, pr, tid = event_digest(came), t.get("pr") or came.get("pr") or "", t["id"]
+    if t["status"] == BLOCKED:
+        question = next((event_digest(e).get("question") for e in reversed(since) if e["event"] == "replan"), "")
+        reason = str(came.get("reason") or d.get("reason") or "")
+        what = str(question or next_step(reason) or reason or f"`task show {tid} --digest` says why it stopped")
+    elif not pr:
+        what = f"read its report, then `task done {tid}` or send it back"
+    elif pull and pull.get("state") == "closed":
+        what = f"its PR was closed without a merge: `task done {tid}` or send it back"
+    elif red := failed_checks(t, events):
+        what = f"its checks are red ({red.get('checks')}): send it back with what to fix, or run them again"
+    elif pull and pull.get("mergeable_state") == "dirty":
+        what = "its PR conflicts with its base: have that resolved before you merge it"
+    else:
+        what = "read the result, then merge it or send it back" + (f" (review: {d['verdict']})" if d.get("verdict") else "")
+    return "reminder", {"reason": f"waiting for you {waited(wait)}: {clip(what, DIGEST_TEXT)}", "pr": pr,
+                        "digest": {k: d[k] for k in ("choices", "check") if d.get(k)}}
+
+
+CHECKS_READ = {}  # {PR: when this process last read its checks (time.monotonic)}
+
+
+def checks_due(t, pull, events):
+    """A function of all_events() that gives ("checks failed", its fields), once per commit, when the checks of an In
+    review PR are red: the run ended, and its review with it, before they did, so nobody would learn of it;
+    ("checks passed", ...) once they are green after that; else None. A queued PR is the merge queue's. pull says for
+    nothing whether all is green; only while it is not, `gh pr checks` is asked here, every CHECKS_EVERY."""
+    nothing = lambda _events: None
+    sha = ((pull or {}).get("head") or {}).get("sha") or ""
+    if t["status"] != IN_REVIEW or not sha or pull.get("state") == "closed":
+        return nothing
+    passed = lambda now_: ("checks passed", {"pr": t["pr"], "sha": sha}) if failed_checks(t, now_) else None
+    if pull.get("mergeable_state") in ("clean", "has_hooks"):
+        return passed
+    read = CHECKS_READ.get(t["pr"])
+    if read is not None and time.monotonic() - read < CHECKS_EVERY:
+        return nothing
+    CHECKS_READ[t["pr"]] = time.monotonic()
+    checks = pr_checks(t["pr"], False)
+    named = lambda bucket, says: [f"{c.get('name')} {says}" for c in checks if c.get("bucket") == bucket]
+    red, pending = named("fail", "failed") + named("cancel", "was cancelled"), named("pending", "has not ended")
+    came = since_status(t, events)[0]
+    if pending and (not red or came and (event_age(came) or 0) < CHECKS_PENDING):
+        return nothing  # the rest may still fail: one word about all of them
+    if not red:
+        return passed if checks else nothing
+    what = clip(", ".join(red + pending), DIGEST_ITEM)
+    fields = {"pr": t["pr"], "sha": sha, "checks": what,
+              "reason": f"{what} on {sha[:7]} after the run ended; nobody is on it: `task send-back {t['id']}` with what "
+                        "to fix, or run them again"}
+    return lambda now_: None if (failed_checks(t, now_) or {}).get("sha") == sha else ("checks failed", fields)
+
+
+def failed_checks(t, events):
+    """The card's `checks failed` event that still holds: none came after it that says they passed, and the card has
+    not left its column since. None without one."""
+    last = next((e for e in reversed(since_status(t, events)[1]) if e["event"] in ("checks failed", "checks passed")), {})
+    return last if last.get("event") == "checks failed" else None
 
 
 # ---------- displays: where you watch the runs ----------
@@ -4277,7 +4422,8 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
             if line is None:
                 break
             if line:
-                dog.heard()
+                if not is_heartbeat(line):
+                    dog.heard()
                 for shown in steps.read(line.rstrip("\n")):
                     say(shown)
                     if shown.lstrip().startswith("· "):  # tool_step's form (indented: a subagent's)
@@ -4809,7 +4955,8 @@ def stream_json_lines(line, wt):
         return [line]
     if not isinstance(d, dict) or "type" not in d:
         return [line]
-    if d["type"] in ("system", "user", "rate_limit_event", "stream_event"):  # hooks, tool results, partial messages
+    # hooks, tool results, partial messages, that a tool still runs
+    if d["type"] in ("system", "user", "rate_limit_event", "stream_event", "tool_progress"):
         return []
     try:
         if d["type"] == "result":
@@ -4829,6 +4976,18 @@ def stream_json_lines(line, wt):
         return [cut(s) for s in shown]
     except (KeyError, TypeError, AttributeError):  # a shape we do not know
         return [cut(line)]
+
+
+def is_heartbeat(line):
+    """Whether it is Claude Code's word, every 30 seconds, that a tool still runs. It comes just the same while the tool
+    hangs, so it is no sign of work to the Watchdog."""
+    if '"heartbeat"' not in line:
+        return False
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get("type") == "tool_progress" and d.get("heartbeat") is True
 
 
 def tool_step(name, args, wt):
@@ -8183,8 +8342,9 @@ def sync(started_here=False):
                 changed.append({"id": t["id"], "title": t.get("title", ""),
                                 "now": f"cleaned up (card is {DONE if card else 'off the board'})"})
     busy = sum(t["status"] == IN_PROGRESS for t in open_)
+    noted = all_events() if any(t["status"] in StatusLifecycle.to_decide for t in open_) else []
     for t in open_:
-        before = t["status"]
+        before, pull = t["status"], None
         try:
             if limits and t.get("limit_until") and before in (BLOCKED, IN_PROGRESS) and not alive(t):
                 # stopped at its agent's usage limit (limit_stop): from its stage once it reset, in a free slot
@@ -8229,7 +8389,7 @@ def sync(started_here=False):
                 shared_unlink(kept)
                 held.unlink(missing_ok=True)
                 set_status(t, BLOCKED, reason=reason)
-            elif before == IN_PROGRESS:  # alive: tell once if it runs much longer than usual
+            elif before == IN_PROGRESS:  # alive: tell if it runs much longer than usual
                 slow = check_slow(t)
                 if slow:
                     lines.append(f"slow: task {t['id']} {slow} ({slow_advice(t['id'])})")
@@ -8239,6 +8399,10 @@ def sync(started_here=False):
                     close_merged(t, pull)  # None (found by its branch): read again by the branch
                 elif merge["queue"] and pull and t["id"] not in queued:
                     lines += watch_conflict(t, pull, merge)
+            # last: what the checks above moved on, a PR merged meanwhile say, waits for nobody any more
+            if before in StatusLifecycle.to_decide and t["status"] == before and t["id"] not in queued \
+                    and not (limits and t.get("limit_until")) and not alive(t):
+                lines += tell_waiting(t, pull, noted)
         except RuntimeError as e:
             errors.append({"id": t["id"], "error": str(e)})
             continue
@@ -9267,9 +9431,21 @@ def review_findings(board_):
             t["review"] += f" ({d['findings'].split(' (')[0]})"
 
 
-def newest_status_events():
-    """{task id: its newest Status event on this machine}."""
-    return {e.get("id"): e for e in all_events() if e["event"] in StatusLifecycle.all}
+def newest_status_events(events=None):
+    """{task id: its newest Status event on this machine}. events: all_events(), when the caller has read them."""
+    return {e.get("id"): e for e in (all_events() if events is None else events) if e["event"] in StatusLifecycle.all}
+
+
+def long_line(t):
+    """`task list`'s line for a live run that `slow` was told of or is about to be, else ""."""
+    if t["status"] != IN_PROGRESS or not t.get("running") or not t.get("started"):
+        return ""
+    elapsed = seconds_since(t["started"])
+    if elapsed < slow_threshold(load_run(t["id"]).get("agent") or t.get("agent") or config()["runner"]["agent"])[0]:
+        return ""
+    at = doing(t)
+    return clip_cells(f"also: #{t['id']} {IN_PROGRESS} for {round(elapsed / 60)} min, longer than usual"
+                      + (f": {at}" if at else ""), DECIDE_CELLS)
 
 
 DECIDE_CELLS = 150  # one card's row: at most two lines of an 80-column terminal, whatever its reason says
@@ -9322,9 +9498,11 @@ def decide_lines(board_):
     cards = [t for t in board_ if t["status"] in StatusLifecycle.to_decide]
     backlog = sum(t["status"] == BACKLOG for t in board_)
     also = [f"also: {BACKLOG} {backlog} (start them when you like)"] if backlog else []
+    also += filter(None, map(long_line, board_))
     if not cards:
         return ["decide today: 0, nothing waits for your decision", *also]
-    newest, t_now, rows = newest_status_events(), time.time(), []
+    events, t_now, rows = all_events(), time.time(), []
+    newest = newest_status_events(events)
     for t in cards:
         e = newest.get(t["id"]) or {}
         e = e if e.get("event") == t["status"] else {}
@@ -9333,7 +9511,10 @@ def decide_lines(board_):
         with contextlib.suppress(KeyError, ValueError, TypeError, AttributeError):  # a line edited by hand
             since = datetime.datetime.fromisoformat(e["time"].replace("Z", "+00:00")).timestamp() if e else None
         reason = str(e.get("reason") or d.get("reason") or "") if t["status"] == BLOCKED else ""
-        rows.append((since, t, next_step(reason) or reason if reason else str(d.get("verdict") or "")))
+        what = next_step(reason) or reason if reason else str(d.get("verdict") or "")
+        if e and t["status"] == IN_REVIEW and (red := failed_checks(t, events)):
+            what = f"{what or 'done'}, but its checks: {red.get('checks')}"
+        rows.append((since, t, what))
     rows.sort(key=lambda r: (r[0] is None, r[0] or 0, r[1]["status"] != BLOCKED))
     wide = max(len(t["id"]) for t in cards)
     lines = [f"decide today: {len(cards)}"]
@@ -10240,7 +10421,7 @@ def cmd_stats(a):
             runs.append(json.loads(line))
         except json.JSONDecodeError:
             continue
-    slow = f"slow: {len(events_named('slow'))} run(s) got a `slow` event (ran much longer than usual for their agent)"
+    slow = f"slow: {sum(not e.get('again') for e in events_named('slow'))} run(s) got a `slow` event (ran much longer than usual for their agent)"
     budget = f"over budget: {len(events_named('over budget'))} `over budget` event(s) (a run used more than its " \
              "Goal's Budget, or than usual for its agent; one event per measure and run)"
     checks = checks_line()

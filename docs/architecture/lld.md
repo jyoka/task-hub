@@ -276,6 +276,7 @@ flowchart LR
   `cleanup` も、worktree を消す前に同じように止めます。差し込み口のないエージェント(codex、kiro)、Windows、
   `[sandbox] mode = user`(組み込みの pi のコマンドから `-e` を外す)では何も記録せず、今までどおりです
   ([durable-runs-comparison.md](../durable-runs-comparison.md) の「A でツールのコマンドを止める」)
+- Claude Code が 30 秒ごとに出す「道具がまだ動いている」の行(`is_heartbeat`)は、出力に数えません。道具が固まっていても出るためです。
 - `agent_process` はエージェントの出力を別のスレッドで読み、`task _run` の側で watchdog(`Watchdog`)を動かします。
   出力が `SILENT_SECONDS`(45 分)なく、かつエージェントの子孫(ppid をたどった先と、グループに残ったもの。エージェント自身と、
   `[sandbox] mode = user` の `sudo` は除く)が前の確認から CPU を使っていない(`ps -o time` の値もプロセスの顔ぶれも同じ)ときだけ、
@@ -373,9 +374,10 @@ sequenceDiagram
         else In progress で、プロセスが消えて、resumable でない
             S->>GH: コメント、Blocked(理由に、再開しなかったわけ)
         else In progress で、生きている
-            S->>L: check_slow(長引いたら slow を 1 回)
+            S->>L: check_slow(長引いたら slow。2 倍になるたびにもう一度)
         else In review、wait for merge
             S->>GH: PR がマージ済みか(REST)
+            S->>GH: tell_waiting(In review の PR が緑でない間だけ、5 分ごとに gh pr checks。reminder、checks failed)
             S->>GH: Issue を閉じる、Done、delete_merged_branch
         end
     end
@@ -635,7 +637,8 @@ sequenceDiagram
 `task show <番号>` も、カードをまずこの流れ(`max_age` は 90 秒)で探します。開いているカードにないとき(Done など)だけ、
 Done を含む全部のカードを GitHub から読みます。`get` を使うほかのコマンドは、いつも GitHub から全部を読みます。
 
-先頭の `decide today:` は `decide_lines` が作ります(`task` も同じ)。`events.jsonl` を読むだけで、GitHub は呼びません。
+先頭の `decide today:` は `decide_lines` が作ります(`task` も同じ)。`events.jsonl` と、長い実行(`long_line`)ではそのログの終わりを
+読むだけで、GitHub は呼びません。
 
 - 出すのは `StatusLifecycle.to_decide`(In review、Blocked)のカードです。`needs_user` と `needs_you:` は変えていません
 - 待ち時間は、カードのいちばん新しい Status の出来事(`newest_status_events`)が今の列と同じときだけ、その `time` から数えます。
@@ -1021,6 +1024,7 @@ sequenceDiagram
 | `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
+| `state/tell.lock` | `file_lock`(中身は空) | 同じ | `tell_waiting` が `reminder`、`checks failed`、`checks passed` を出す直前に `events.jsonl` を読み直して書くあいだ持つ。2 つの task-hub が同じことを 2 回知らせないため |
 | `state/local-ci/<key>.json` | 起動の前は `local_ci_start`、あとは `task _local-ci` | `local_ci_result`、`local_ci_sweep`(読み終えたら消す) | `{key, mark, id, repo, pr, sha, base, command, seconds, worktree, log, started, pgid, leader}`、終わったら `result`(`passed` か `failed`)、`why`、`counts`、`tests`、`took` |
 | `state/local-ci.lock` | `local_ci_start`(動かす key を書く) | `local_ci_alive` | 1 台に 1 つの `task _local-ci` が、受け取った fd で終わるまで持つ |
 | `state/logs/local-ci-<id>.log` | `task _local-ci` | 人、`local_ci_read` | テストの出力。始めるたびに空にする |
@@ -1076,7 +1080,8 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
  "pr": "https://github.com/...", "reason": "...", "digest": {"verdict": "pass", "review": "...", "pr": "..."}}
 ```
 
-`event` は Status の名前(Backlog、Ready、In progress、In review、wait for merge、Blocked、Done)、`replan`、`slow`、
+`event` は Status の名前(Backlog、Ready、In progress、In review、wait for merge、Blocked、Done)、`replan`、`slow`(2 回目からは `again` に前の回数)、
+あなたを待っている `reminder`、レビュー待ちの PR の `checks failed`(`sha`、`checks`)と `checks passed`(既定の `[notify] events` には入れない)、
 予算を超えた `over budget`(`reason` に何がどの予算を超えたか)、
 再開の `resumed`(`stage` と `reason`。既定の `[notify] events` には入れない)、
 利用の上限で止まった `limit`(`agent`、`stage`、`until`、`reason` にエージェントの言った 1 行。カードの Blocked が通知されるので、
