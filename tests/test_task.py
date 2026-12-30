@@ -8048,6 +8048,34 @@ esac""")
                                 capture_output=True, text=True).stdout
         self.assertEqual(pushed, "hello from mode ok\n")
 
+    def test_what_a_person_wrote_in_the_worktree_during_a_review_is_kept_on_a_branch(self):
+        # restore cannot tell it from the reviewer's edits: it was deleted, and nothing said so
+        self.write_config(reviewer=True)
+        for mode, status in (("edit", "Blocked"), ("leftover", "In review")):
+            with self.subTest(mode):
+                tid = self.new(f"ok REVIEW={mode}")
+                self.task("start", tid)
+                self.assertEqual(self.wait(tid), status)
+                self.wait_ended(tid)
+                branch = self.git(self.root / self.CLONE_GIT, "branch", "--list", f"kept/task/{tid}-*", "--format=%(refname:short)")
+                self.assertRegex(branch, rf"^kept/task/{tid}-\w+$")
+                file, text = ("hello.txt", "reviewer was here") if mode == "edit" else ("coverage.out", "tests ran")
+                self.assertIn(text, self.git(self.root / self.CLONE_GIT, "show", f"{branch}:{file}"))
+                self.assertIn(branch, self.task("log", tid, "--full"))
+                self.assertNotIn(text, self.on_origin(f"task/{tid}", "show", f"task/{tid}:hello.txt"))
+                if mode == "edit":
+                    self.assertIn(branch, self.comments(tid)[-1])
+                    self.assertIn(branch, self.kept_events(tid)[-1]["reason"])
+                else:  # most often what the reviewer's tests left: nobody is called for it
+                    self.assertEqual(self.kept_events(tid), [])
+
+    def test_a_review_that_changes_nothing_leaves_no_branch(self):
+        self.write_config(reviewer=True)
+        tid = self.new("ok REVIEW=boldpass")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(self.git(self.root / self.CLONE_GIT, "branch", "--list", "kept/*"), "")
+
     def review_died_twice(self, mode="ok REVIEW=edithang"):
         """A card whose run died in its review with its one resume used: Blocked. Its number and its worktree."""
         self.write_config(reviewer=True)

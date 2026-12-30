@@ -528,6 +528,10 @@ PR も Issue も通知も通りません。exclude は worktree を用意する�
 節を足さず、再開は今までどおり進みます。`runs/<id>.json` の項目と `MAX_RESUMES` は変わりません。
 - reviewer には見せません。`run_review` の `launch` が起動の前に `hide_notes` で `prompts/<id>-notes.md` へバイトのまま移し、
   終わったら(`finally`)`unhide_notes` で戻します。レビューの途中で実行が止まっても、次の `task _run` が最初に戻します。
+- reviewer と replanner が終わると、`release_snapshot` が worktree を `snap` に戻します。人がその間に直したものと見分けが付かないので、
+  何か変わっていれば、戻す前に `keep_worktree` で `kept/task/<id>-...` のブランチに残します。追跡しているファイルか commit が
+  変わったときだけ `cleanup`(`kept`)を書き、新しいファイルだけのとき(多くはテストの残り)はログだけです。残せなければ
+  何も戻さずに失敗し、`snap` も残します
 - レポートがある実行が `finish` を終えたあと、`task _run` がメモを消します。レポートなしで終わった実行(2 回目に落ちた
   Blocked など)のメモは残り、人が始め直した実行の最初の起動(`run_worker` の `agent` の段階)が、同じ節で渡します。
   再開(`run_resumed_worker`)は、そのときのメモを読み直します。
