@@ -2454,22 +2454,25 @@ def event_digest(e):
 
 
 def since_status(t, events):
-    """The event that brought the card to the column it is in, and the card's events after it; (None, []) when this
-    machine did not bring it there. By the place in the file, not the time: two events may share a second."""
+    """The event that brought the card to the column it is in, and the card's events after it; None and all of its events
+    when this machine did not bring it there. By the place in the file, not the time: two events may share a second."""
     mine = [e for e in events if e.get("id") == t["id"]]
     at = next((n for n in reversed(range(len(mine))) if mine[n]["event"] in StatusLifecycle.all), None)
-    return (None, []) if at is None or mine[at]["event"] != t["status"] else (mine[at], mine[at + 1:])
+    return (None, mine) if at is None or mine[at]["event"] != t["status"] else (mine[at], mine[at + 1:])
 
 
-def tell_waiting(t, pull, events):
+def tell_waiting(t, pull, events, lost=False):
     """The events about a card that waits for a person: its PR's checks first, then the reminder, which names them.
-    pull: the merge watch's own REST read of its PR, or None. events: all_events(), read once for the whole check."""
-    lines = []
-    for due in (checks_due(t, pull, events), lambda now_: reminder_due(t, pull, now_)):
+    pull: the merge watch's own REST read of its PR, or None. events: all_events(), read once for the whole check.
+    lost: this check of the card ended in an error."""
+    lines, came = [], since_status(t, events)[0]
+    for due in (checks_due(t, pull, events), lambda now_: reminder_due(t, pull, now_, lost)):
         if not due(events):
             continue
         with file_lock(TELL_LOCK, wait=True):  # another task-hub on this machine may have told it since that read
             events = all_events()
+            if since_status(t, events)[0] != came:  # it was moved on meanwhile (`task send-back`)
+                return lines
             if found := due(events):
                 event, fields = found
                 emit(t, event, **fields)
@@ -2479,7 +2482,7 @@ def tell_waiting(t, pull, events):
     return lines
 
 
-def reminder_due(t, pull, events):
+def reminder_due(t, pull, events, lost=False):
     """("reminder", its fields) for a card that has waited for a person since REMIND_FIRST ago, then every REMIND_AGAIN,
     with what it waits for; None when none is due, or when its wait is not known here (as in decide_lines)."""
     came, since = since_status(t, events)
@@ -2501,6 +2504,8 @@ def reminder_due(t, pull, events):
         what = f"its PR was closed without a merge: `task done {tid}` or send it back"
     elif red := failed_checks(t, events):
         what = f"its checks are red ({red.get('checks')}): send it back with what to fix, or run them again"
+    elif lost:
+        what = "task-hub cannot follow its PR: `task` says why under github_errors"
     elif pull and pull.get("mergeable_state") == "dirty":
         what = "its PR conflicts with its base: have that resolved before you merge it"
     else:
@@ -2545,7 +2550,7 @@ def checks_due(t, pull, events):
 
 def failed_checks(t, events):
     """The card's `checks failed` event that still holds: none came after it that says they passed, and the card has
-    not left its column since. None without one."""
+    not left its column since (all of its events, when this machine did not bring it there). None without one."""
     last = next((e for e in reversed(since_status(t, events)[1]) if e["event"] in ("checks failed", "checks passed")), {})
     return last if last.get("event") == "checks failed" else None
 
@@ -8399,12 +8404,17 @@ def sync(started_here=False):
                     close_merged(t, pull)  # None (found by its branch): read again by the branch
                 elif merge["queue"] and pull and t["id"] not in queued:
                     lines += watch_conflict(t, pull, merge)
-            # last: what the checks above moved on, a PR merged meanwhile say, waits for nobody any more
-            if before in StatusLifecycle.to_decide and t["status"] == before and t["id"] not in queued \
-                    and not (limits and t.get("limit_until")) and not alive(t):
-                lines += tell_waiting(t, pull, noted)
         except RuntimeError as e:
             errors.append({"id": t["id"], "error": str(e)})
+        lost = bool(errors) and errors[-1]["id"] == t["id"]
+        # last: what the checks above moved on, a PR merged meanwhile say, waits for nobody any more
+        if before in StatusLifecycle.to_decide and t["status"] == before and t["id"] not in queued \
+                and not (limits and t.get("limit_until")) and not alive(t):
+            try:
+                lines += tell_waiting(t, pull, noted, lost)
+            except RuntimeError as e:
+                errors.append({"id": t["id"], "error": str(e)})
+        if lost:
             continue
         if t["status"] != before:
             changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})

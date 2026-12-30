@@ -7312,6 +7312,29 @@ wait
         self.in_review_for(tid, 35)
         self.assertIn(f"checks: task {tid} test failed, deploy has not ended on", self.task())
 
+    def test_red_checks_of_a_card_moved_to_in_review_on_github_are_told_once(self):
+        tid, = self.in_review("ok")
+        self.set_pr(tid, ("test", "fail"), merge_state="UNSTABLE")
+        self.in_review_for(tid, 180)
+        self.note_events((60, tid, "Blocked", {"reason": "x"}))  # then someone dragged it back on the board
+        for _ in range(3):
+            self.task()
+        self.assertEqual([e["event"] for e in self.events_of(tid)], ["In review", "Blocked", "checks failed"])
+        self.set_pr(tid, ("test", "pass"), merge_state="CLEAN")
+        self.task()
+        self.assertEqual(self.events_of(tid)[-1]["event"], "checks passed")
+
+    def test_a_card_whose_pr_cannot_be_read_is_still_reminded_of(self):
+        tid, = self.in_review("ok")
+        self.in_review_for(tid, 180)
+        db = self.gh()
+        db["broken_repos"] = ["jyoka/app"]
+        self.save_db(db)
+        for _ in range(2):
+            self.assertIn("github_errors", self.task())
+        self.assertEqual([e.get("reason") for e in self.events_of(tid)[1:]],
+                         ["waiting for you 3 h: task-hub cannot follow its PR: `task` says why under github_errors"])
+
     def test_two_task_hubs_tell_what_waits_only_once(self):
         ids = self.in_review("ok a", "ok b")
         self.events_file().write_text("")
