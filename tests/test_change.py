@@ -1012,6 +1012,26 @@ class DecideTest(ChangeCase):
         self.assertIn("started[1]", self.task())
         self.wait(cards["B mate/report"])
 
+    def test_what_task_hub_wrote_itself_is_never_the_word_of_the_tie_break_person(self):
+        """The account that runs task-hub decides here too: its comments show the line to write, and that is no decision."""
+        n, cards = self.overlap("B mate/report", body=CONTRACT.replace("@yamada", "@jyoka"))
+        tid = cards["B mate/pay"]
+        self.later(8)
+        self.assertIn("not needed: mate/pay", self.marks(n, "escalated")[0])
+        self.assertIn("is not merged", self.task("change", "clean", n, "--unused", "x", code=1))
+        subprocess.run([str(self.root / "gh"), "pr", "close", self.pr_of(tid)["url"]], env=self.env, check=True)
+        self.edited_on_github()
+        self.task()
+        self.assertIn("not needed: mate/pay", self.marks(n, "refused")[0])
+        self.assertIn("state: migrating", self.show(n))
+        self.assertIn("is not merged", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.assertEqual(self.status(cards["C"]), "Backlog")
+        (self.root / "said.md").write_text("not needed: mate/pay")
+        subprocess.run([str(self.root / "gh"), "issue", "comment", n, "--body-file", str(self.root / "said.md")], env=self.env,
+                       check=True)
+        self.edited_on_github()
+        self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
+
     def test_stop_says_so_on_the_open_prs_and_lists_the_merged_ones(self):
         n, cards = self.overlap("B mate/report")
         tid = cards["B mate/pay"]

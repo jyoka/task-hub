@@ -254,7 +254,7 @@ elif cmd == ["issue", "comment"]:
         fail("HTTP 502: Bad Gateway")
     too_long()
     db["issues"][a[2]]["comments"].append({"body": open(opt("--body-file")).read(),
-                                           "viewerDidAuthor": True,
+                                           "viewerDidAuthor": True, "author": {"login": "jyoka"},
                                            "createdAt": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())})
 elif cmd == ["issue", "view"]:
     db["issue_view_calls"] = db.get("issue_view_calls", 0) + 1

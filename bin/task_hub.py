@@ -11705,9 +11705,11 @@ class Change:
 
     @property
     def waived(self):
-        """The repos the tie-break person wrote `not needed: owner/name` about: lower case."""
+        """The repos the tie-break person wrote `not needed: owner/name` about: lower case. Never in a comment with a mark:
+        task-hub writes that line too, to show what to write, and may do so with that person's account."""
         who = self.person("tie-break").lower()
         return {repo.lower() for c in self.comments if who and c["author"].lower() == who
+                and not c["body"].lstrip().startswith("<!-- task-hub")
                 for repo in re.findall(rf"(?mi)^[ \t]*[*_`]*not needed[*_`]*[ \t]*[:：][ \t]*[*_`]*({CHANGE_REPO})", c["body"])}
 
     @property

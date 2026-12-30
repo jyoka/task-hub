@@ -109,7 +109,8 @@ B では draft の PR を作りません。
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
   `stop`、`stopped`、`changed`、`refused`、`escalated`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
   確認し直したことを知らせる `renewed` を書く。PR の本文には、確認した版の `checked` を書く。
-  gh にサインインしている人が書いたものだけを数える
+  gh にサインインしている人が書いたものだけを数える。印のあるコメントは、だれのアカウントで書いたものでも、人の決定
+  (`not needed:`)としては読まない。task-hub を動かす人が、決める人(`tie-break`)でもあることがあるため
 - 実行の記録(`runs/<id>.json`)に `contract`、`part`、`change_used` を足す。カードの本文から行を消しても、B だと分かる
 - 出来事 `change` を足す。約束の Issue の番号か、B のカードの番号を持つ
 - `change-told.json`: 催促のために PR を読んだ結果の写し。読む回数を減らすだけで、消えても催促は増えない
