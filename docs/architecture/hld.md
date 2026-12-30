@@ -74,7 +74,7 @@ flowchart TB
         display["表示役<br/>display_for、HerdrDisplay、RexDisplay"]
         links["つなぎ先<br/>task share、to_team、つなぎ手 TeamGitHub"]
         mergeq["マージキュー(任意)<br/>task merge、merge_queue"]
-        check["Goal の確かめ<br/>task check、readiness_gate"]
+        check["着手前チェック<br/>task check、readiness_gate"]
     end
 
     subgraph runner["実行(タスクごとの別プロセス: task _run)"]
@@ -113,9 +113,9 @@ flowchart TB
     cli --> sync
     cli --> trig
     cli --> check
-    sync -- "[runner] readiness" --> check
+    sync -- "[runner] pre_start_check" --> check
     check -- "起動(Goldfish)" --> agents
-    check -- "判定のコメント、Readiness 欄" --> board
+    check -- "判定のコメント、Pre-start check 欄" --> board
     trig -- "カードを作る(create_task)" --> board
     trig -- "gh run list、gh issue list" --> gh
     trig --> state
@@ -158,12 +158,12 @@ flowchart TB
 | B の実行役(実験、`durable/`) | エージェントの 1 つ([durable/README.md](../../durable/README.md))。worktree の `.task-durable/` に会話と途中のツールの呼び出しを SQLite で持ち、同じ `{session}` で起動し直されると、そこから続ける(`harness.resume()`)。pi のログインを読むだけで使う | worktree のファイルと `.task-report.md`、自分の `.task-durable/` だけ |
 | スキル(/task、/chief) | 会話を登録する、ボードを見張って知らせる | `task` の呼び出しだけ(人が頼んだとき) |
 | mod、Kiro の拡張 | ボードを表示する。どちらも 1 分ごとに `task list` で読み、Kiro の拡張は手元のファイルが変わったときにも読む(4.4)。Kiro の拡張(VS Code でも動く)は、カードの Goal、変更、ログを読み取り専用のタブで開く。ボードの下に `events.jsonl` の出来事を新しい順に出し、カードで絞れる。カードの行を押すと、どの列のカードも判断の画面(1 つのタブ。`task show --json --files` で読み、レポートと PR の大きさ、変えたファイルを出す。前に読んだ中身をメモリに持ち、先に出して裏で読み直す。判断を待つカードは開く前に読んでおく)で開き、人が押したときだけ `task merge`、`task send-back`、`task comment`、`task start`、`task done` を動かす(ボードの行の始める、取り消すも同じ)。Backlog は Goal を読んで承認でき、どのカードにもメモを残せる。task-gpui と同じキーでも操作できる。操作が済むと、次の判断を待つカードへ進む | 自分では何も書かない(`task list` と手元のファイルを読む。拡張は worktree を読むだけの git で読む。判断の画面の操作は `task` が書き、チェックは Kiro の globalState)。拡張そのものは、リリースに付いた VSIX を `task update` が入れ直し、拡張のない Kiro にはかんたんセットアップ(Mac、Windows)が入れる(入れたことは `install-manifest.json` に残る) |
-| task-rs(実験、`rust/`) | ターミナルの画面(`task-rs tui`)で、ボード、実行、出来事を表示する。判断の画面で、人が `y` で確かめたときだけ `task merge`、`task start`、`task send-back`、`task comment` を子プロセスで動かす(メモの `task comment` は Issue の表示からも)。エージェントのように端末のないところから起動されると、herdr のペインか Rex の block を横に開いて、そこで動く([rust/README.md](../../rust/README.md)、[designs/task-rs-decision-view.md](designs/task-rs-decision-view.md)) | `board-cache.json`(人が読み直したときと、操作のあと)、自分のフォルダ `state/task-rs/`(コメントの控え、チェック)。GitHub には何も書かない(書くのは `task`) |
+| task-rs(実験、`rust/`) | ターミナルの画面(`task-rs tui`)で、ボード、実行、出来事を表示する。判断の画面で、人が `y` で確かめたときだけ `task merge`、`task start`、`task send-back`、`task comment` を子プロセスで動かす(メモの `task comment` は Issue の表示からも)。エージェントのように端末のないところから起動されると、herdr のペインか Rex の block を横に開いて、そこで動く。`task-rs tui --frames` は同じ画面を端末なしで動かし、画面を標準出力へ、キーを標準入力から、1 行 1 つの JSON で別のプログラム(Rex の block の `rex/init.lua`)とやり取りする。block は画面を描いてキーを渡すだけで、操作の意味も `task` の呼び出しも task-rs が持つ([rust/README.md](../../rust/README.md)、[rex/README.md](../../rex/README.md)、[designs/task-rs-decision-view.md](designs/task-rs-decision-view.md)) | `board-cache.json`(人が読み直したときと、操作のあと)、自分のフォルダ `state/task-rs/`(コメントの控え、チェック)。GitHub には何も書かない(書くのは `task`) |
 | Kiro の hook と workflow、Pi の拡張 | 出来事を会話に届ける | 自分のカーソルのファイルだけ |
 | Slackトリアージ | スレッドからタスクの案を作る | 人が「登録」を押したときの `task new` だけ |
 | `task intake` | ntfy のトピックを購読し、合言葉の付いた文を Backlog のカードにする。In review の通知のボタン(Merge、Reject)の文も受ける | Backlog のカードの登録、トークンの合ったボタンの PR をマージキューに入れる、または PR を閉じてカードを Blocked にする、ntfy への返事だけ(Ready には動かさない) |
-| マージキュー(`[merge] queue`、既定はオフ) | 人が承認した PR(`task merge`、wait for merge の列)を、リポジトリごとに 1 つずつ base に追いつかせ、チェックを待ってマージする。競合は `task _fix` がエージェントに解かせる。キューにない In review の PR の競合は知らせるだけ。マージのあと base の CI を見て、そのマージで赤くなったら revert の PR を作り、そのリポジトリのキューを止める。runner が付かなかった CI は失敗に数えず、もう一度動かす | `merge-queue.json`、PR のブランチへのマージコミットの push、承認した PR のマージ、止めたときの Blocked とコメント、revert の PR(新しいブランチ。base には push しない)とその Issue へのコメント |
-| `task check <番号>` | Ready の前の Goal の確かめ。文脈のない Goldfish(Comprehension、4 視点の批評を同時に、Readiness)が、Goal と base ブランチのコードだけを読んで GO / NO-GO を出す。`[runner] readiness` が `warn`(既定)なら、`sync` は今の Goal への GO がない Ready のカードも始めて知らせ、`require` なら始めない | Issue の判定のコメント、カードの Readiness 欄(なければ作る)、Goldfish ごとの使い捨ての worktree(変えたら戻して blocked) |
+| マージキュー(`[merge] queue`、既定はオフ) | 人が承認した PR(`task merge`、wait for merge の列)を、リポジトリごとに 1 つずつ base に追いつかせ、チェックを待ってマージする。競合は `task _fix` がエージェントに解かせる。キューにない In review の PR の競合は知らせるだけ。マージのあと base の CI を見て、そのマージで赤くなったら revert の PR を作り、そのリポジトリのキューを止める。runner が付かなかった CI は失敗に数えず、もう一度動かす。`[merge] <repo>.local_ci` を書いたリポジトリでは、その間に `task _local-ci` が同じテストをこのマシンで動かし、通ればそのチェックの代わりにする | `merge-queue.json`、`local-ci/`、手元のテストの結果の PR へのコメント、PR のブランチへのマージコミットの push、承認した PR のマージ、止めたときの Blocked とコメント、revert の PR(新しいブランチ。base には push しない)とその Issue へのコメント |
+| `task check <番号>` | 着手前チェック(Ready の前)。文脈のない Goldfish(Comprehension、4 視点の批評を同時に、Implementation Readiness)が、Goal と base ブランチのコードだけを読んで GO / NO-GO を出す。`[runner] pre_start_check` が `warn`(既定)なら、`sync` は今の Goal への GO がない Ready のカードも始めて知らせ、`require` なら始めない | Issue の判定のコメント、カードの Pre-start check 欄(なければ作る。`Readiness` 欄があればそれ)、Goldfish ごとの使い捨ての worktree(変えたら戻して blocked) |
 | `task _fix <番号> <base>` | 1 回の競合の解消(base のマージを始め、エージェントがファイルを直し、task-hub がマージコミットを作って push) | そのタスクの worktree、PR のブランチ、Issue のコメント、カード(Blocked のときだけ) |
 
 ## 4. データの流れ
@@ -340,6 +340,10 @@ sequenceDiagram
             Task->>GH: gh pr checks(ci-wait)
             Task->>GH: 落ちたら gh run rerun --failed(コミットごとに 1 回、ci-rerun)。また落ちたら Blocked
             Task->>GH: cancel のチェックは annotation を 1 回読む。runner が付かなかったなら rerun(run ごとに 3 回まで、no-runner)。過ぎたら Blocked
+            opt runner が付かず、[merge] <repo>.local_ci がある
+                Task->>Task: task _local-ci を起動(専用の worktree、local-ci-start)
+                Task->>GH: 結果を PR にコメント。通れば、そのチェックは済んだものとする(local-ci-passed)
+            end
             Task->>GH: 走らせ直すときだけ、落ちたジョブのログを読む(落ちたテストの名前を ci-rerun に。task stats が数える)
             Task->>GH: CLEAN なら gh pr merge --merge(merged、Done)、task/<id> のブランチを消す
             Task->>Q: マージコミットを watch に足す([merge] revert)
@@ -400,7 +404,7 @@ flowchart LR
 
 詳しくは [autopilot.md](../autopilot.md) です。
 
-### 4.7 Ready の前の確かめ
+### 4.7 着手前チェック
 
 `task check` は、Elephant-Goldfish Model の Goldfish を task-hub に入れたものです。Goal を書いた側(人、`/chief`)は
 会話の文脈を持っているので、Goal の抜けに気づきにくい。Goal とコードしか知らないエージェントに読ませ、実装に入れるかを
@@ -411,12 +415,12 @@ flowchart LR
     goal["Goal(Issue の本文)<br/>+ base ブランチのコード"] --> comp["Comprehension Check"]
     comp --> critics["Design Critic / Naive Reader /<br/>Codebase Auditor(同時に)"]
     critics --> ready["Implementation Readiness"]
-    ready --> verdict["Issue: Verdict と Goal のハッシュ<br/>Project: Readiness 欄"]
-    verdict -- "[runner] readiness = require<br/>今の Goal への GO" --> start["sync が開始"]
-    verdict -- "NO-GO、stale" --> you(["あなた: Goal を直す / Backlog に戻す"])
+    ready --> verdict["Issue: Verdict と Goal のハッシュ<br/>Project: Pre-start check 欄"]
+    verdict -- "[runner] pre_start_check = require<br/>今の Goal への GO" --> start["sync が開始"]
+    verdict -- "NO-GO、goal changed" --> you(["あなた: Goal を直す / Backlog に戻す"])
 ```
 
-詳しくは [task-format.md](../task-format.md#ready-の前の確かめtask-check) です。
+詳しくは [task-format.md](../task-format.md#着手前チェックtask-check) です。
 
 ## 5. 責任の分担
 
@@ -425,7 +429,7 @@ flowchart LR
 | 実装する(worker) | いつ始めるか(Ready、待ち先、枠)。`[autopilot]` のリポジトリでは Ready に移すことも |
 | 評価する(reviewer。`[autopilot]` ではその `pass` がマージの承認になる) | git、push、PR、Issue へのコメント |
 | 止まった理由を仕分ける(replanner) | 判定の読み取り、reviewer の書き換えの取り消し |
-| Goal で実装に入れるかを判定する(`task check` の Goldfish) | 判定の読み戻し、Goal のハッシュの照合、開始の門(`[runner] readiness`)、Goldfish の書き換えの取り消し |
+| Goal で実装に入れるかを判定する(`task check` の Goldfish) | 判定の読み戻し、Goal のハッシュの照合、開始の門(`[runner] pre_start_check`)、Goldfish の書き換えの取り消し |
 | 会話を分けて提案する(/chief) | replanner の根拠と実物の照合、通知、並び順、アーカイブ |
 | マージの競合を解く(`task _fix`) | マージキューの順番、base の取り込み、マージコミットと push、競合の印の確認、チェック待ち、マージ、base の CI が赤くなったかと前から赤かったかの判定、revert の PR、キューを止める |
 
@@ -446,6 +450,9 @@ flowchart LR
 - マージキューに入るのは、あなたが承認した PR(`task merge`、wait for merge の列)と、`[autopilot]` に書いたリポジトリで
   自動レビューが `pass`(指摘が minor の `Known issues` だけのものを含む)の PR だけです。競合を解くエージェントもファイルを直すだけで、マージコミット、push、マージは
   task-hub が行います。`[autopilot]` のリポジトリにチェックもブランチの保護もなければ、マージを止めるのはレビューの判定だけです
+- `[merge] <repo>.local_ci` を書いたリポジトリでは、PR のコードをこのマシンであなたの権限で動かします。動かすのは、
+  あなたが作った PR で、同じリポジトリの `task/<番号>` のブランチだけです。コマンドは設定ファイルからだけ読み、
+  トークンなどの環境変数は渡しません。`HOME` のファイルは読めるので、隔離ではありません
 - base が赤くなったときも、task-hub は revert の PR を開くだけで、base には push しません(force-push も履歴の書き換えも
   しない)。戻すかは、その PR をマージするあなたが決めます
 - 共有先のつなぎ先は、今ログインしているアカウント自身が書いたコメントだけを信頼します。共有時に選んだ Project も保存します
@@ -488,7 +495,7 @@ flowchart TB
 
 | 項目 | 目標と、守っている仕組み |
 |---|---|
-| GitHub の利用上限 | `task watch` は 1 時間で約 60 ポイント。必要な欄だけを取る問い合わせ、ボードのキャッシュ、マージの確認は REST。マージキューは、キューのあるリポジトリごとに 1 分に `gh pr view` と `gh pr checks` を 1 回ずつ足す(キューが空なら 0)。マージのあと base の CI を見る間(`ci_minutes` まで)はマージごとに 1 分に `gh run list` を 1 回、止めたリポジトリ(`resume = green`)ごとにも 1 回足す。承認していない PR の競合はマージの確認の REST から読むので増えない。トリガーは 5 分に 1 回まで(リポジトリごとに 1 時間 12〜24 ポイント) |
+| GitHub の利用上限 | `task watch` は 1 時間で約 60 ポイント。必要な欄だけを取る問い合わせ、ボードのキャッシュ、マージの確認は REST。マージキューは、キューのあるリポジトリごとに 1 分に `gh pr view` と `gh pr checks` を 1 回ずつ足す(キューが空なら 0)。マージのあと base の CI を見る間(`ci_minutes` まで)はマージごとに 1 分に `gh run list` を 1 回、止めたリポジトリ(`resume = green`)ごとにも 1 回足す。承認していない PR の競合はマージの確認の REST から読むので増えない。手元のテストを使う間は、1 分に base の先頭の REST を 1 回足す。トリガーは 5 分に 1 回まで(リポジトリごとに 1 時間 12〜24 ポイント) |
 | 止まらない | GitHub の失敗、通知の失敗、キャッシュの失敗で、実行や watch を止めない。Rex が動いていない、タブを開けないときも、実行はバックグラウンドで進む。予期せず止まった実行は 1 回だけ段階から再開する。同じ worktree で 2 つのエージェントを動かさない(再開の前に残ったエージェントと、そのツールのコマンドを止める) |
 | 壊れない | 手元の JSON は一時ファイルから置き換える。1 つのファイルに書くのは 1 者だけ([lessons.md](../lessons.md)) |
 | ベンダーに依らない | エージェントはコマンドのひな形。処理の流れにエージェント名の分岐はない |

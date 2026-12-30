@@ -99,6 +99,7 @@ pub struct Ask {
     pub status: String,
     pub text: String, // what a send-back or a note sends; "" for the others
     pub fits: bool, // the last draw showed the whole number and title
+    pub from_box: bool, // asked while writing: a no goes back into the comment box
     ready: Instant,
 }
 
@@ -113,7 +114,7 @@ pub enum Answer {
 
 impl Ask {
     pub fn new(action: Action, id: String, title: String, status: String, text: String, now: Instant) -> Ask {
-        Ask { action, id, title, status, text, fits: false, ready: now + QUIET }
+        Ask { action, id, title, status, text, fits: false, from_box: false, ready: now + QUIET }
     }
 
     /// Keys (or a paste) that are no answer: the quiet time starts again.

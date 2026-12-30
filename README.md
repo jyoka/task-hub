@@ -87,10 +87,10 @@ flowchart LR
 
 task-hub took every picture here itself, on a made-up board ([docs/media.md](docs/media.md)).
 
-- **Goal check before Ready.** `task check <id>` has agents that know only the Goal and the code ([Goldfish](https://egm.dev/)) say GO or NO-GO. For one card only, write a `Readiness: require` line in its Goal ([how](docs/task-format.md#ready-の前の確かめtask-check)).
+- **Pre-start check.** You know the background, so gaps in a Goal are easy to miss. `task check <id>` gives only the Goal and the code to fresh agents ([Goldfish](https://egm.dev/)), who say GO, or NO-GO with the wording to add ([how](docs/task-format.md#着手前チェックtask-check)).
 - **Continue after a stop.** A run stopped by a crash or a restart resumes once; one stopped by the usage limit waits for the reset ([how](docs/operations.md#利用の上限で止まった)).
 - **Alerts.** You need not watch: In review, Blocked, and runs over budget reach the OS or your phone without an LLM ([how](docs/notifications.md)).
-- **Merge queue.** `task merge` approves a PR. task-hub brings it up to date, waits for its checks, and merges it, one per repository at a time ([how](docs/operations.md#マージキュー)).
+- **Merge queue.** `task merge` approves a PR. task-hub brings it up to date, waits for its checks, and merges it, one per repository at a time ([how](docs/operations.md#マージキュー)). When GitHub has no runner for a check, it can run your tests on this machine instead (off by default).
 - **Dependencies.** A card does not start until the tasks in its GitHub "Blocked by" list are done.
 - **Records kept by code.** task-hub, not the agent, does git, the PR, and the Issue comments, so every agent CLI leaves the same kind of record; `task stats` sums tokens and cost ([how](docs/task-format.md#task-hub-のレポートコメント)).
 - **Light.** Python standard library only. You install one clone.
@@ -125,7 +125,7 @@ agent = claude
 Each run is reviewed before its PR by the same agent in a fresh context. To turn that off, add `reviewer = off`
 under `[runner]`. After a send-back, the next review checks only the findings and what changed since; `re_review = full`
 reads the whole PR again ([how](docs/task-format.md#差し戻しの後のレビューrunner-re_review)).
-For a Goldfish review of one card only, write a `Review: goldfish` line in its Goal ([how](docs/task-format.md#review-と-readinessカードごとの-goldfish)).
+For a Goldfish review of one card only, write a `Review: goldfish` line in its Goal ([how](docs/task-format.md#review-と-pre-start-checkカードごとの-goldfish)).
 A PR that changes only documents gets a light review of the Goal and the diff; `light_review = off` reviews it in full
 ([how](docs/task-format.md#docs-だけの変更の軽い確かめrunner-light_review)).
 Comments on the PR reach the agent only from you and the people you name in `[comments] from` ([how](docs/task-format.md#聞く人を決めるcomments)).
@@ -201,7 +201,7 @@ In Kiro or Claude Code, just say it in the chat ("make this a task", "start #12"
 | `task send-back <id> ("text" \| --file path \| - \| --choice number ["note"])` | Posts the same comment, then runs the card again with it (from In review, wait for merge, or Blocked): same branch, same PR. When a Blocked question lists options, `--choice 2` answers with the number alone. A queued PR leaves the merge queue first ([usage.md](docs/usage.md#差し戻すtask-commenttask-send-back)) |
 | `task watch` | Starts Ready cards automatically (every minute) |
 | `task intake` | Turns messages you send from your phone through [ntfy](https://ntfy.sh) into Backlog cards, and handles the Merge and Reject buttons of In review notifications ([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
-| `task check <id> [--no-write]` | Checks the Goal before Ready: GO or NO-GO on the Issue and in the Project's Readiness field (`[runner] readiness`: by default `warn` says when a card starts without a GO; `require` keeps it from starting) |
+| `task check <id> [--no-write]` | Pre-start check. Agents given only the Goal and the code look for the gaps its writer easily misses, and put GO, or NO-GO with the wording to add, on the Issue and in the Project's Pre-start check field (`[runner] pre_start_check`: by default `warn` says when a card starts without a GO; `require` keeps it from starting) |
 | `task review <id> --no-write --ref <commit>` | Tries the automated review on a card's code at a commit and prints the verdict, to compare `[runner] review_mode` and cheaper reviews on past cards. Writes nothing |
 | `task show <id> [--full \| --digest \| --json [--files]]` | Shows the Issue and the latest report (`--json` for programs such as the Kiro extension; `--files` adds the size of the PR and the files it changes) |
 | `task log <id> [--full]` | Shows the output of the run on this machine |

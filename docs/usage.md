@@ -14,9 +14,9 @@
 - **`### Ready conditions`**(任意): 開始前にそろっているべきこと。依存するタスクとそこから使うもの、決まっているべき
   仕様、`.env` のキーなど。エージェントは最初にこれを確かめ、足りなければ何も変えずに Blocked で止まります
 
-Ready に移す前に `task check <番号>` を動かすと、文脈を持たないエージェント(Goldfish)が Goal とコードだけを読み、
+Ready に移す前に `task check <番号>`(着手前チェック)を動かすと、文脈を持たないエージェント(Goldfish)が Goal とコードだけを読み、
 実装に取りかかれるかを GO / NO-GO で判定します。NO-GO なら、Goal に足す文言案が Issue のコメントに付きます
-([task-format.md](task-format.md#ready-の前の確かめtask-check))。
+([task-format.md](task-format.md#着手前チェックtask-check))。
 
 ### 大きさと分け方
 
@@ -71,7 +71,7 @@ review_stop_blocking = 3 ; 差し戻しのあとの blocking がこの件数以�
 review_mode = agent     ; reviewer に渡すもの。agent(既定。レポートも)/ goldfish(Goal とコードだけ。2 つの視点)。カードの Goal の `Review:` の行が優先
 re_review = delta       ; 差し戻しの後のレビュー。delta(既定。前の指摘とその後の変更だけを 1 体で)/ full(PR の全部を読み直す)
 light_review = docs     ; 文書だけの PR のレビュー。docs(既定。Goal と差分だけを 1 体で)/ off(ほかの PR と同じく全部を読む)
-readiness = warn        ; Ready のカードを始める前に task check の GO を求めるか。off / warn(既定)/ require。カードの Goal の `Readiness:` の行は、これより厳しくするときだけ効く
+pre_start_check = warn  ; 着手前チェック。Ready のカードを始める前に task check の GO を求めるか。off / warn(既定)/ require。カードの Goal の `Pre-start check:` の行は、これより厳しくするときだけ効く。以前の名前の readiness も効く
 checker =               ; task check の Goldfish のエージェント。空か agent = カードの Agent 欄
 limit_resume = on       ; エージェントが利用の上限で止まったら、戻る時刻に再開する(既定 on。off で今までどおりの Blocked)
 
@@ -113,6 +113,8 @@ queue = off               ; on: 承認した PR(task merge、wait for merge の�
 prefix = off              ; on: キューにない In review の PR も、競合したら承認の前に解いておく(マージはしない)
 revert = on               ; キューのマージで base の CI が赤くなったら、revert の PR を作ってキューを止める
 rerun = 1                 ; キューで落ちたチェックを同じコミットで 1 回だけ走らせ直す(既定)。0: すぐ Blocked。落ちたテストは task stats に出る。runner が付かなかったチェックは別に 3 回まで
+; you/app.local_ci = python3 tests/ci/local.py   ; GitHub の runner が付かないときだけ、このマシンで代わりにテストするコマンド(既定はなし)
+; you/app.local_ci_check = macos/test            ; その代わりになるチェック(ワークフロー名/チェック名)。docs/operations.md の「手元のマシンで代わりにテストする」
 
 [autopilot]
 repos = you/app           ; このリポジトリのカードは、承認(Ready)とマージを task-hub がする。[merge] queue = on と reviewer が要る
@@ -133,7 +135,7 @@ user = task-agent       ; そのユーザー(これが既定)
 | 設定 | 有効にすると | 人が決めること |
 |---|---|---|
 | `reviewer`(既定で有効) | 受け入れ条件を 1 つずつ根拠付きで確かめる。blocking の指摘があれば `review_retries` 回まで差し戻し、同じ指摘がまた出るか、変更が収束しないか、差し戻しのあとの blocking が `review_stop_blocking` 件以下なら早めに止める。通らなければドラフト PR で Blocked にし、次の実行への修正指示の下書きを Issue に書く。minor の指摘だけなら In review に進み、PR に「Known issues」として残す([task-format.md](task-format.md#自動レビューの差し戻し))。判定は Project の Review 欄にも入る。`review_mode = goldfish` では、レポートを読まない 2 つの視点が別々に見る([task-format.md](task-format.md#goldfish-のレビューrunner-review_mode))。差し戻しの後のレビューは、既定(`re_review = delta`)では前の指摘とその後の変更だけを読み、実装エージェントのレポートは渡さない(テストはレビュアーが自分で動かす)。変更が 300 行か 10 ファイルを超えるときと `re_review = full` では全部を読み直す。どちらで読んだかは、レビューの節の `Scope:` の行と `metrics.jsonl` に残る([task-format.md](task-format.md#差し戻しの後のレビューrunner-re_review))。文書だけを変えた PR は、既定(`light_review = docs`)では Goal と差分だけを読む軽い確かめにする。これも `Scope:` の行と `metrics.jsonl` に残る([task-format.md](task-format.md#docs-だけの変更の軽い確かめrunner-light_review)) | マージするかどうか。Blocked なら下書きを確かめて Ready に戻すかどうか |
-| `readiness`(既定は `warn`) | `warn`: 今の Goal への `task check` の GO がない Ready のカードも始めるが、`readiness` イベントと `task` の出力で知らせる。`require`: GO がなければ始めず(`waits_for` に理由)、オートパイロットも Ready に移さない。どちらも `task list` に `readiness` の列が付く。`--research` のカードは対象外([task-format.md](task-format.md#開始の門-runner-readiness)) | `task check` の NO-GO を見て Goal を直すか、Backlog に戻すか(task-hub はカードを動かさない) |
+| `pre_start_check`(既定は `warn`) | `warn`: 今の Goal への `task check` の GO がない Ready のカードも始めるが、`readiness` イベントと `task` の出力で知らせる。`require`: GO がなければ始めず(`waits_for` に理由)、オートパイロットも Ready に移さない。どちらも `task list` に `pre_start_check` の列が付く。`--research` のカードは対象外([task-format.md](task-format.md#開始の門-runner-pre_start_check)) | `task check` の NO-GO を見て Goal を直すか、Backlog に戻すか(task-hub はカードを動かさない) |
 | `replanner` | リポジトリから答えられるものは根拠付きで答え(task-hub が根拠を実物と照合)、答えられないものは質問を 1 行にまとめる。コメントするだけで、カードは動かさない | Ready に戻すかどうか |
 | `[env]` | 書いたリポジトリにだけ、ファイルをコピーで渡す | どのリポジトリに秘密情報を渡すか |
 | `[comments]` | 書いた人の PR と Issue のコメントを、あなたのコメントと同じように次の実行に渡す。ほかの人の分は渡さず、レポートに名前とリンクを出す([task-format.md](task-format.md#聞く人を決めるcomments)) | 誰の文をエージェントへの指示にしてよいか |
@@ -141,6 +143,7 @@ user = task-agent       ; そのユーザー(これが既定)
 | `[sandbox]` | エージェントと、worktree への git を専用の Linux ユーザーで動かし、あなたの HOME(ほかのリポジトリ、鍵、`gh` のログイン)に届かせない([sandbox.md](sandbox.md)) | そのユーザーを用意し、GitHub のトークンをどこまで許すか |
 | `[triggers]` | `task watch` が CI の失敗、割り当てられた Issue、繰り返しの目標のカードを 1 回に 1 枚作る([triggers.md](triggers.md)) | Ready に移すかどうか(`ready` に書いた繰り返しの目標だけは Ready に入る)。`drift_report` に書いた目標は、文書とコードの食い違いを調べる research カードになる |
 | `[merge] queue` | 承認した PR を 1 つずつ base に追いつかせ(競合はエージェントが解く)、チェックが通ったらマージする。解けない競合と、走らせ直しても落ちたチェックは Blocked。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める([operations.md](operations.md#マージで-base-が赤くなったときrevert)) | どの PR をマージしてよいか(`task merge`)、revert の PR をマージするか |
+| `[merge] <repo>.local_ci` | GitHub の runner が付かなかったチェックを、このマシンで代わりにテストし、通ったらキューを進める([operations.md](operations.md#手元のマシンで代わりにテストする)) | どのリポジトリの PR のコードを、自分のマシンで動かしてよいか |
 | `[autopilot]` | 書いたリポジトリの Backlog のカードを、待ち先が終わったら Ready に移す。自動レビューが `pass` の PR をマージキューに入れる([autopilot.md](autopilot.md)) | どのリポジトリを任せるか。任せたくないカードには Goal に `Autopilot: off` |
 
 `reviewer` と `replanner` には `codex` などのエージェント名も書けます。`off` か空なら、その自動化は行いません。
@@ -253,7 +256,7 @@ Ctrl-C と同じ扱いで、途中までの変更は push され、カードは 
 | 実行ごとの結果(レビューの判定、差し戻し、Blocked の理由、起動ごとの秒数とトークン数) | `~/.local/state/task-hub/metrics.jsonl`(`task stats`) |
 | `task check` ごとの判定と、起動ごとの秒数とトークン数 | `~/.local/state/task-hub/checks.jsonl`(`task stats` の `checks:` 行)。ログは `logs/<番号>-check.log` |
 | `task review --no-write` ごとの判定と、起動ごとの秒数とトークン数 | `~/.local/state/task-hub/review-trials.jsonl`。ログは `logs/<番号>-review-trial.log` |
-| 最後に読んだ各カードの判定(`[runner] readiness` が `off` 以外のとき) | `~/.local/state/task-hub/readiness.json` |
+| 最後に読んだ各カードの判定(`[runner] pre_start_check` が `off` 以外のとき) | `~/.local/state/task-hub/readiness.json` |
 | worktree とリポジトリの clone | `~/.local/share/task-hub/` |
 | task-hub の新しい版を確かめた結果(1 日 1 回まで) | `~/.local/state/task-hub/update.json` |
 

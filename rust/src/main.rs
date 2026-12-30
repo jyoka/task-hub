@@ -14,6 +14,7 @@ use std::{env, fs, thread};
 
 mod actions;
 mod art;
+mod children;
 mod decide;
 mod decision;
 mod gate;
@@ -232,7 +233,7 @@ fn load_local() -> Result<(Vec<Value>, f64, bool), String> {
 /// What `gh` prints, or the last line of its error. Every GitHub call of task-rs goes through here.
 fn gh<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<u8>, String> {
     let gh = env::var("TASK_GH").unwrap_or_else(|_| "gh".into());
-    let o = Command::new(gh).args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run gh: {e}"))?;
+    let o = children::output(Command::new(gh).args(args).stdin(Stdio::null())).map_err(|e| format!("cannot run gh: {e}"))?;
     if !o.status.success() {
         let err = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).to_string();
         return Err(err.trim().lines().last().unwrap_or("gh failed").to_string());
@@ -578,7 +579,7 @@ fn list_lines(board: &[Task], readiness: bool, review: bool) -> Vec<String> {
         lines.push("tasks: 0 open tasks".into());
     } else {
         lines.push(format!("tasks[{}]{{id,title,status,repo,agent,waits_for{}{}}}:", board.len(),
-            if readiness { ",readiness" } else { "" }, if review { ",review" } else { "" }));
+            if readiness { ",pre_start_check" } else { "" }, if review { ",review" } else { "" }));
         for t in board {
             let status = shown_status(t);
             let mut row = vec![&t.id, &t.title, &status, &t.repo, &t.agent, &t.waits_for];
@@ -705,7 +706,8 @@ fn main() {
                          format!("  {LIST_USAGE}  # the open cards from the local board; --fetch reads GitHub first"),
                          "  task-rs fetch  # copy the open cards from GitHub to the local board (reads only)".into(),
                          "  task-rs events [--only \"In review,Blocked\"]  # the last 20 events".into(),
-                         "  task-rs tui  # a live, read-only terminal view of the board, runs and events".into()]);
+                         "  task-rs tui  # a live, read-only terminal view of the board, runs and events".into(),
+                         "  task-rs tui --frames  # the same screen as JSON lines, for another program to draw".into()]);
         }
         _ => {}
     }
@@ -713,7 +715,7 @@ fn main() {
     let known: &[(&str, bool)] = match name {
         "list" => &[("watch", false), ("fetch", false), ("sync", false)], // --sync, sync: the 0.1 names
         "fetch" | "sync" => &[],
-        "tui" => &[],
+        "tui" => &[("frames", false)],
         "events" => &[("only", true), ("digest", false), ("follow", false), ("next", false)],
         _ => fail(&format!("unknown command {}", serde_json::to_string(name).unwrap()), "commands: list, fetch, events, tui", 2),
     };
@@ -739,7 +741,7 @@ fn main() {
     match name {
         "list" => cmd_list(&flags),
         "fetch" | "sync" => cmd_fetch(),
-        "tui" => tui::run(),
+        "tui" => tui::run(flags.contains_key("frames")),
         _ => cmd_events(&flags),
     }
 }

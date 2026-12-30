@@ -34,7 +34,7 @@ An LLM does only three jobs: implement, review, and sort out why a task stopped.
 The features come in the order of three pillars: peace of mind (it is checked before it reaches you), focus (you need not watch), and trust (you can trace everything).
 
 - Check before delivery (peace of mind): an agent in a fresh context, one that did not build the work, checks each acceptance criterion and sends the work back if one fails. On by default, before the PR opens. 2 send-backs at most by default. With `review_mode = goldfish`, two viewpoints that skip the report check it.
-- Goal check (peace of mind): `task check <id>` has agents that know only the Goal and the code say GO or NO-GO. A NO-GO comes with wording to add. With `readiness = require`, a card without a GO does not start.
+- Pre-start check (peace of mind): `task check <id>` has agents that know only the Goal and the code look for gaps its writer easily misses, and say GO or NO-GO. A NO-GO comes with wording to add. With `pre_start_check = require`, a card without a GO does not start.
 - Blocked triage (peace of mind): a run that fails the check stops with its reason instead of reaching you. The reason shows on the board and the Issue. With `replanner`, an agent sorts out why and comments on the Issue. Add the answer to the Goal, move the card to Ready, and the same PR continues.
 - Stop recovery (focus): a run that stops on a crash or a restart resumes once, from where it stopped. A run that hits the usage limit waits for the reset time, then goes on from the same place.
 - Alerts (focus): you need not watch: In review, Blocked, long runs, and runs over budget come to you. They show as OS notifications and on ntfy (your phone). Code decides when to notify; no LLM is used.

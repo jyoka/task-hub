@@ -186,7 +186,7 @@ elif cmd == ["project", "item-edit"] and opt("--project-id").removeprefix("PVT_"
     value = next(o["name"] for o in field["options"] if o["id"] == opt("--single-select-option-id"))
     db["team_items"][opt("--id")]["values"][field["name"]] = value
     out = {"id": opt("--id")}
-elif cmd == ["project", "field-create"]:  # a single-select field, as `task check` makes Readiness
+elif cmd == ["project", "field-create"]:  # a single-select field, as `task check` makes Pre-start check
     assert opt("--data-type") == "SINGLE_SELECT" and a[2] == "2" and opt("--owner") == "jyoka", a
     fid = "F_" + opt("--name").lower().replace(" ", "_")
     db["fields"].append({"id": fid, "name": opt("--name"), "type": "ProjectV2SingleSelectField", "dataType": "SINGLE_SELECT",
@@ -294,17 +294,19 @@ elif cmd == ["pr", "view"]:
         out.update(mergeStateStatus=state, mergeable="CONFLICTING" if state == "DIRTY" else "MERGEABLE")
     if "files" in (opt("--json") or "").split(","):  # only what was asked, as gh: pr["diff"], as gh prints it
         out = {k: pr["diff"][k] for k in opt("--json").split(",") if k in pr["diff"]}
-elif cmd == ["pr", "checks"]:  # db["checks"][url]: [{name, bucket, link, required}]
+elif cmd == ["pr", "checks"]:  # db["checks"][url]: [{name, bucket, link, workflow, required}]
     checks = [c for c in db.get("checks", {}).get(a[2], []) if c.get("required") or "--required" not in a]
     if not checks:
         fail(f"no {'required ' if '--required' in a else ''}checks reported on the 'x' branch")
-    out = [{k: c[k] for k in ("name", "bucket", "link") if k in c} for c in checks]
+    out = [{k: c[k] for k in opt("--json").split(",") if k in c} for c in checks]
     code = 1 if any(c["bucket"] == "fail" for c in checks) else 8 if any(c["bucket"] == "pending" for c in checks) else 0
 elif cmd == ["pr", "merge"]:  # a real merge commit on the base branch of the bare repo
     key, pr = pr_of(a[2])
     head, base = key.split(" ", 1)[1], pr.get("base") or "main"
     if pr["state"] != "OPEN" or merge_state(key, pr) not in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):
         fail("Pull request is not mergeable")
+    if db.get("merge_refused"):  # a rule of the branch, which mergeStateStatus did not say
+        fail(db["merge_refused"])
     if opt("--match-head-commit") and opt("--match-head-commit") != git("-C", bare(key), "rev-parse", head).stdout.strip():
         fail("Head branch was modified. Review and try the merge again.")
     work = tempfile.mkdtemp()
@@ -318,6 +320,11 @@ elif cmd == ["pr", "merge"]:  # a real merge commit on the base branch of the ba
     shutil.rmtree(work)
     pr.update(state="MERGED", merged=True, head_sha=head_sha(key, pr))
     db.setdefault("merged_order", []).append(pr["url"])
+elif cmd == ["pr", "comment"]:
+    if db.get("pr_comment_fails"):
+        fail("HTTP 502: Bad Gateway")
+    pr_of(a[2])[1].setdefault("comments", []).append({"body": open(opt("--body-file")).read(), "user": {
+        "login": "jyoka", "type": "User"}, "created_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())})
 elif cmd == ["pr", "close"]:
     key, pr = pr_of(a[2])
     pr.update(state="CLOSED", close_comment=opt("--comment"))
@@ -361,8 +368,9 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     if repo in db.get("broken_repos", []):
         fail("HTTP 404: Not Found")
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
-    out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr)},
-           "base": {"ref": pr.get("base") or "main"}}
+    out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
+                                                       "repo": {"full_name": pr.get("head_repo") or repo}},
+           "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"}}
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
 elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a branch
@@ -1616,6 +1624,36 @@ finish("All done.\nAdded hello.txt and wrote the report.\n\nThe last line of the
 STATUS_OPTIONS = ["Backlog", "Ready", "In progress", "In review", "Blocked", "Done"]  # GitHub's spelling
 
 
+def heed_ctrl_c():
+    """preexec_fn of a program a test sends SIGINT to: Ctrl-C ends it, as in a terminal. A shell without job control
+    starts `python3 tests/run.py &` with SIGINT ignored, and what the tests start inherits that."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+# the command of [merge] <repo>.local_ci: it notes how it was called, leaves a process in a session of its own behind (as
+# this suite's runs do) and one more in its group, and ends as the file local-mode says ("hold": it waits)
+FAKE_LOCAL_TESTS = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+root = os.path.dirname(os.path.abspath(__file__))
+sleep = "import time; time.sleep(300)"
+left = subprocess.run([sys.executable, "-c", "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', "
+                       "sys.argv[1], sys.argv[2]], start_new_session=True, stdout=subprocess.DEVNULL, "
+                       "stderr=subprocess.DEVNULL).pid)", sleep, root],
+                      capture_output=True, text=True).stdout
+child = subprocess.Popen([sys.executable, "-c", sleep, root])
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+with open(f"{root}/local-runs.jsonl", "a") as f:
+    f.write(json.dumps({"env": dict(os.environ), "cwd": os.getcwd(), "head": head, "files": sorted(os.listdir()),
+                        "nice": os.getpriority(os.PRIO_PROCESS, 0), "pids": [os.getpid(), int(left), child.pid]}) + "\n")
+while (mode := open(f"{root}/local-mode").read()) == "hold":
+    time.sleep(0.05)
+if mode == "fail":
+    print("failed: test_x.XTest.test_flaky\n3 passed, 1 failed, 2 skipped")
+    sys.exit(1)
+print("4 passed, 0 failed, 2 skipped")
+'''
+
+
 def process_gone(pid):
     """No such process, or only its exit status left for its parent to collect (a zombie)."""
     r = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
@@ -1725,6 +1763,8 @@ class TaskTest(unittest.TestCase):
                     os.killpg(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):  # macOS: EPERM if the run just ended and is not reaped yet
                 pass
+        for f in (self.root / ".local/state/task-hub/local-ci").glob("*.json"):  # its command line names only its key
+            subprocess.run(["pkill", "-KILL", "-f", f"_local-ci {f.stem}"], capture_output=True)
         self.stop_notifiers()
         warned = self.unexpected_moves()
         self.tmp.cleanup()
@@ -1764,8 +1804,8 @@ class TaskTest(unittest.TestCase):
 
     def write_config(self, extra="", reviewer=False, replanner="", pass_env="", parallel="", review_retries="",
                      readiness="off", review_mode="", re_review="", light_review="", review_stop_blocking="",
-                     fallback=""):
-        """readiness: off unless a test is about it (the default, warn, reads each Ready card's Issue once more);
+                     fallback="", pre_start_check=""):
+        """readiness (the earlier name of pre_start_check): off unless a test is about it (the default, warn, reads each Ready card's Issue once more);
         "" leaves it out, to the default."""
         cfg = self.root / ".config" / "task-hub" / "config.ini"
         cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -1782,7 +1822,8 @@ class TaskTest(unittest.TestCase):
                        + (f"review_mode = {review_mode}\n" if review_mode else "")
                        + (f"re_review = {re_review}\n" if re_review else "")
                        + (f"light_review = {light_review}\n" if light_review else "")
-                       + (f"readiness = {readiness}\n" if readiness else "") + "checker = goldfish\n\n"
+                       + (f"readiness = {readiness}\n" if readiness else "")
+                       + (f"pre_start_check = {pre_start_check}\n" if pre_start_check else "") + "checker = goldfish\n\n"
                        f"[agents]\nfake = {self.root}/agent {{prompt}}\ngoldfish = {self.root}/goldfish {{prompt}}\n"
                        f"other = {self.root}/agent --other {{prompt}}\nreviewer = {self.root}/reviewer {{prompt}}\n"
                        + extra)
@@ -1867,7 +1908,8 @@ class TaskTest(unittest.TestCase):
         """Wait for the run's process to end: wait returns once the card moved, and the run still writes its record,
         its stage and METRICS after that, runs the replanner of a Blocked card, and moves the team's card. Before a
         check reads them, before a check that nothing more came, or before the next step needs the run gone (`task
-        done`, a start, a Done card's cleanup). Never a sleep: on a busy machine (CI) the run takes longer."""
+        done`, `task merge`, a start, a Done card's cleanup). Never a sleep: on a busy machine (CI) the run takes
+        longer."""
         self.wait_for(lambda: (pid := self.run_state(tid).get("pid")) and process_gone(int(pid)),
                       what=lambda: f"the run of task {tid} to end; run record: {self.run_state(tid)}")
 
@@ -2173,7 +2215,7 @@ class TaskTest(unittest.TestCase):
         for sig, left in ((signal.SIGINT, False), (signal.SIGTERM, True)):
             (self.root / ".local/state/task-hub/watch.json").unlink(missing_ok=True)
             p = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, preexec_fn=heed_ctrl_c)
             try:
                 self.wait_for(lambda: self.watch_json().get("checked_at"))
                 p.send_signal(sig)
@@ -2239,7 +2281,7 @@ os.execv(real, [real, *sys.argv[1:]])
         self.hanging_gh("items(first: 100", skip=1)  # the cards query of the check
         del self.env["TASK_NET_SECONDS"]  # so the time limit is far off: only Ctrl-C can stop it
         p = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, stdin=subprocess.DEVNULL)
+                             text=True, stdin=subprocess.DEVNULL, preexec_fn=heed_ctrl_c)
         try:
             self.wait_for(self.hung_pids)
             p.send_signal(signal.SIGINT)
@@ -5758,6 +5800,7 @@ wait
         for tid in (first, second):
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)  # the Merge button refuses a run still finishing
         self.wait_for(lambda: len(self.ntfy_posts) == 2)
         review = {p["json"]["title"].split(" ")[0]: p["json"] for p in self.ntfy_posts}
         buttons = {b["label"]: b for b in review[f"#{first}"]["actions"]}
@@ -5814,6 +5857,7 @@ wait
         tid = self.new("ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # the Reject button refuses a run still finishing
         self.wait_for(lambda: len(self.ntfy_posts) == 1)
         buttons = {b["label"]: b for b in self.ntfy_posts[0]["json"]["actions"]}
         self.assertEqual(list(buttons), ["Reject", "View PR"])  # the merge queue is off: no Merge button
@@ -6963,6 +7007,173 @@ wait
         self.task("done", tid)
         self.assertNotIn(f"task/{tid}", self.local_branches())
         self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))  # the PR's branch stays
+
+    # --- git's lock on the clone's config, which every worktree of the clone shares ---
+
+    CLONE_GIT = ".local/share/task-hub/repos/jyoka/app/.git"
+
+    def git_calls(self, script):
+        """A git first on PATH that runs `script` (sh; $real is git, $lock the clone's config lock), then git itself."""
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        fake = self.root / "fakebin" / "git"
+        fake.write_text(f"#!/bin/sh\nreal={shlex.quote(shutil.which('git'))}\nlock={shlex.quote(str(self.config_lock))}\n"
+                        f"root={shlex.quote(str(self.root))}\n{script}\nexec \"$real\" \"$@\"\n")
+        fake.chmod(0o755)
+
+    def refuse_config_writes(self, times=1):
+        """Each kind of git call that writes the clone's config meets a lock another git holds, for its first `times`
+        attempts: git itself refuses them. config-writes.txt gets the kind of every attempt."""
+        self.git_calls(f"""kind=
+case " $* " in
+*" worktree add "*" -B "*) kind=worktree ;;
+*" push "*" -u "*|*" --set-upstream-to"*) kind=upstream ;;
+*" branch -D "*) kind=delete ;;
+*" config core.precomposeunicode false "*) kind=precompose ;;
+*" config --remove-section "*) kind=section ;;
+esac
+if [ -n "$kind" ]; then
+  echo "$kind" >> "$root/config-writes.txt"
+  if [ "$(grep -c "^$kind$" "$root/config-writes.txt")" -le {times} ]; then
+    : > "$lock"; "$real" "$@"; code=$?; rm -f "$lock"; exit $code
+  fi
+fi""")
+
+    def config_writes(self, kind):
+        f = self.root / "config-writes.txt"
+        return f.read_text().split().count(kind) if f.exists() else 0
+
+    def upstream(self, tid):
+        """What `git status` in the task's worktree names as the branch's upstream."""
+        wt = self.root / ".local/share/task-hub/worktrees" / tid
+        out = subprocess.run(["git", "-C", str(wt), "status", "-sb"], capture_output=True, text=True).stdout
+        return out.splitlines()[0]
+
+    def test_two_cards_of_one_repo_that_write_the_clones_config_at_once_both_run_to_their_end(self):
+        """The first card's git holds the config's lock (the upstream, at the end of its run) while the second card's
+        `git worktree add` wants it: git refuses that one at once, and the card was Blocked before it started."""
+        first, second = self.new("ok"), self.new("ok")
+        self.git_calls(f"""await() {{ n=0; while [ ! -e "$1" ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done; }}
+case " $* " in
+*"/worktrees/{first} push "*"-u "*|*"/worktrees/{first} branch "*"--set-upstream-to"*)
+  if [ ! -e "$root/held" ]; then : > "$lock"; : > "$root/held"; await "$root/refused"; rm -f "$lock"; fi ;;
+*" worktree add "*" -B task/{second} "*)
+  if [ ! -e "$root/refused" ]; then
+    await "$root/held"; "$real" "$@"; code=$?; echo $code > "$root/refused.tmp"
+    mv "$root/refused.tmp" "$root/refused"; exit $code
+  fi ;;
+esac""")
+        self.task("start", first)
+        self.task("start", second)
+        self.assertNotEqual((self.root / "refused").read_text().strip(), "0", "the two did not meet")
+        self.assertEqual([self.wait(first), self.wait(second)], ["In review", "In review"], self.comments(second))
+        for tid in (first, second):
+            self.wait_ended(tid)
+            self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
+            self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+
+    def test_every_write_of_the_clones_config_waits_for_a_git_that_holds_its_lock(self):
+        self.refuse_config_writes(times=2)
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review", self.comments(tid))
+        self.wait_ended(tid)
+        self.assertEqual(self.config_writes("worktree"), 3)
+        self.assertEqual(self.config_writes("precompose"), 3 if sys.platform == "darwin" else 0)
+        # git push -u says it could not write the upstream, but exits 0: the worktree went on naming origin/main
+        self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
+        self.task("done", tid)
+        self.assertNotIn(f"task/{tid}", self.local_branches())
+        # git branch -D too: it deletes the branch, exits 0, and left its section in the config
+        self.assertNotIn(f"task/{tid}", (self.root / self.CLONE_GIT / "config").read_text())
+        self.assertFalse(self.run_file(tid).exists())
+
+    def test_the_merge_queues_new_worktree_waits_for_the_configs_lock(self):
+        self.queue_on()
+        tid, = self.in_review("ok")
+        clone, wt = self.root / self.CLONE_GIT, self.root / ".local/share/task-hub/worktrees" / tid
+        subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(wt)], check=True)
+        self.push_to_main("other.txt", "someone else's\n")  # the branch is behind: the queue merges main into it
+        self.refuse_config_writes()
+        self.task("merge", tid)
+        self.task()
+        self.assertEqual(self.config_writes("worktree"), 2)
+        self.assertIn("other.txt", self.origin_files(f"task/{tid}"), self.comments(tid))
+
+    def test_a_config_lock_that_never_goes_blocks_the_card_with_gits_words_and_is_left_there(self):
+        earlier = self.new("ok")
+        self.task("start", earlier)  # makes the clone
+        self.wait_ended(earlier)
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1.5"
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        self.config_lock.write_text("left by a git that was killed")
+        tid, began = self.new("ok"), time.time()
+        self.task("start", tid)
+        self.assertGreaterEqual(time.time() - began, 1.5)
+        self.assertEqual(self.status(tid), "Blocked")
+        said = self.comments(tid)[-1]
+        self.assertIn("could not start: git -C", said)
+        self.assertIn("could not lock config file .git/config: File exists", said)
+        self.assertEqual(self.config_lock.read_text(), "left by a git that was killed")
+        self.config_lock.unlink()  # the human's to delete; then the card runs
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_a_config_lock_that_never_goes_costs_a_finished_run_only_its_upstream(self):
+        """The push itself went through: the card goes on to In review, and the log says what is missing."""
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1"
+        self.git_calls("""case " $* " in *" push "*) : > "$lock" ;; esac""")
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+        self.assertRegex(self.task("log", tid, "--full"),
+                         rf"== pushed, but could not set origin/task/{tid} as the branch's upstream: .*could not lock config")
+        self.assertTrue(self.config_lock.exists())
+
+    def test_a_git_refused_for_another_reason_is_not_run_again(self):
+        for said in ("fatal: not enough disk space", "fatal: Unable to create '.git/index.lock': File exists.",
+                     "error: could not lock config file .git/config: Permission denied"):
+            with self.subTest(said):
+                ran = self.root / "worktree-adds.txt"
+                ran.unlink(missing_ok=True)
+                self.git_calls(f"""case " $* " in *" worktree add "*)
+  echo x >> "$root/worktree-adds.txt"; echo {shlex.quote(said)} >&2; exit 128 ;; esac""")
+                tid = self.new("ok")
+                self.task("start", tid)
+                self.assertEqual(self.status(tid), "Blocked")
+                self.assertIn(said, self.comments(tid)[-1])
+                self.assertEqual(ran.read_text(), "x\n")
+
+    def test_the_sandbox_users_git_waits_for_the_configs_lock_too(self):
+        """No second user here: a sudo that passes on nothing of the environment, as a real one, and git's words. The
+        refusal must come in English to be known as one, whatever the language that user's git speaks."""
+        self.write_config("\n[sandbox]\nmode = user\nuser = task-agent\n")
+        ran = self.root / "ran.txt"
+        for name, text in (("sudo", 'while [ "$1" != "--" ]; do shift; done; shift; exec env -i PATH="$PATH" "$@"'),
+                           ("git", f"""echo "$LANGUAGE $*" >> {shlex.quote(str(ran))}
+[ $(wc -l < {shlex.quote(str(ran))}) -ge 3 ] || {{
+  echo 'error: could not lock config file .git/config: File exists' >&2; exit 255; }}""")):
+            (self.root / "fakebin" / name).write_text(f"#!/bin/sh\n{text}\n")
+            (self.root / "fakebin" / name).chmod(0o755)
+        task = self.load_bin()
+        with unittest.mock.patch.dict(os.environ, self.env):
+            self.assertEqual(task.git_config("/clone", "config", "a.b", "c", check=True).returncode, 0)
+        self.assertEqual(ran.read_text().splitlines(), ["C -C /clone config a.b c"] * 3)
+
+    def test_a_rerun_whose_upstream_is_already_set_does_not_write_the_config(self):
+        tid = self.new("blocked")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.config_lock = self.root / self.CLONE_GIT / "config.lock"
+        self.config_lock.write_text("")  # any write now would wait for it, and say so in the end
+        self.env["TASK_CONFIG_LOCK_SECONDS"] = "1"
+        (self.root / ".local/share/task-hub/worktrees" / tid / "more.txt").write_text("more\n")  # something to push
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertIn("more.txt", self.origin_files(f"task/{tid}"))
+        self.assertNotIn("could not lock config", self.task("log", tid, "--full"))
+        self.assertEqual(self.upstream(tid), f"## task/{tid}...origin/task/{tid}")
 
     def test_cleanup_that_fails_keeps_the_record_and_is_retried(self):
         tid = self.new("ok")
@@ -8219,7 +8430,8 @@ wait
         tid = self.new("ok NOTES=ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
-        self.wait_for(lambda: not self.notes_file(tid).exists())
+        self.wait_ended(tid)  # a run still finishing is not started again: the card would stay Ready
+        self.assertFalse(self.notes_file(tid).exists())
         self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "hello.txt"])
         self.move(tid, "Ready")
         self.task()
@@ -9006,6 +9218,7 @@ wait
         tid = self.new("ok", "Add hello", "jyoka/app", "--base", "feat/x")
         self.task("start", tid)
         self.wait(tid)
+        self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         self.move(tid, "wait for merge")
         db = self.gh()
         db["prs"][f"jyoka/app task/{tid}"].update(state="MERGED", merged=True)
@@ -9086,6 +9299,7 @@ wait
         for t in (tid, other):
             self.task("start", t)
             self.wait(t)
+            self.wait_ended(t)  # the cleanup of a Done card refuses a run still finishing
         db = self.gh()
         db["broken_repos"] = ["jyoka/app"]  # its PR check fails
         db["prs"][f"jyoka/other task/{other}"].update(state="MERGED", merged=True)
@@ -9934,11 +10148,13 @@ sys.exit(code)
         self.write_config("[merge]\nqueue = on\n" + extra)
 
     def in_review(self, *modes):
-        """One card per mode, each run to In review: every one writes hello.txt, so any two PRs conflict."""
+        """One card per mode, each run to In review and ended (`task merge` refuses a run still finishing): every one
+        writes hello.txt, so any two PRs conflict."""
         ids = [self.new(mode, f"Task {mode.split()[0]}") for mode in modes]
         for tid in ids:
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
         return ids
 
     def push_to_main(self, filename, text):
@@ -10568,6 +10784,453 @@ sys.exit(code)
         self.save_db(db)
         self.assertIn("merged", self.task())
 
+    # --- [merge] <repo>.local_ci: the PR tested on this machine when GitHub had no runner (designs/local-ci.md) ---
+
+    def local_ci_on(self, mode="pass", extra=""):
+        script = self.root / "local-tests"
+        script.write_text(FAKE_LOCAL_TESTS)
+        script.chmod(0o755)
+        self.local_mode(mode)
+        self.queue_on(f"jyoka/app.local_ci = API_KEY=s3cret-value {script}\n"
+                      f"jyoka/app.local_ci_check = macos/test\n{extra}")
+
+    def local_mode(self, mode):
+        new = self.root / "local-mode.new"
+        new.write_text(mode)
+        new.replace(self.root / "local-mode")
+
+    def local_runs(self):
+        f = self.root / "local-runs.jsonl"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def local_ci(self, tid):
+        queue = json.loads((self.root / ".local/state/task-hub/merge-queue.json").read_text())["queue"]
+        return next(e for e in queue if e["id"] == tid).get("local_ci") or {}
+
+    def local_ci_ended(self):
+        """The test's own process ended: it lets go of the lock last."""
+        def free():
+            with open(self.root / ".local/state/task-hub/local-ci.lock", "a") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return False
+                return True
+        self.wait_for(free, timeout=40, what=lambda: "the local test to end")
+
+    def assert_nothing_left(self, runs=1):
+        """No process of the test, in whatever session, and no worktree."""
+        self.local_ci_ended()
+        self.assertEqual(len(self.local_runs()), runs)
+        self.assertEqual([pid for r in self.local_runs() for pid in r["pids"] if not process_gone(pid)], [])
+        self.assertEqual([d.name for d in (self.root / ".local/share/task-hub/worktrees").glob("local-ci-*")], [])
+
+    def macos_check(self, tid, bucket, job=1, message=None, windows="pass"):
+        """The PR's checks: macos's `test`, and windows's of the same name in another run, as in this repository."""
+        db = self.gh()
+        db.setdefault("checks", {})[self.pr(tid)["url"]] = [
+            {"name": "test", "workflow": "macos", "bucket": bucket,
+             "link": f"https://github.com/jyoka/app/actions/runs/101/job/{job}"},
+            {"name": "test", "workflow": "windows", "bucket": windows,
+             "link": "https://github.com/jyoka/app/actions/runs/202/job/21"}]
+        if bucket == "cancel":
+            db.setdefault("annotations", {})[str(job)] = [message or self.NO_RUNNER]
+        green = bucket == windows == "pass"
+        db["prs"][f"jyoka/app task/{tid}"]["merge_state"] = "" if green else "UNSTABLE"  # as GitHub says it
+        self.save_db(db)
+
+    def stalled(self, mode="pass", extra="", job=1, **checks):
+        """A queued card whose macos check got no runner, and its first look by the queue."""
+        self.local_ci_on(mode, extra)
+        tid, = self.in_review("first")
+        self.macos_check(tid, "cancel", job, **checks)
+        self.task("merge", tid)
+        return tid, self.task()
+
+    def local_events(self, tid):
+        return [e["event"] for e in self.events_of(tid) if e["event"].startswith("local-ci")]
+
+    def pr_comments(self, tid):
+        return [c["body"] for c in self.pr(tid).get("comments", [])]
+
+    def push_to_pr(self, tid, filename):
+        clone = self.root / f"pr-{filename.replace('/', '-')}"
+        subprocess.run(["git", "clone", "-q", "-b", f"task/{tid}", str(self.root / "origins/jyoka/app.git"), str(clone)],
+                       check=True, capture_output=True)
+        (clone / filename).parent.mkdir(parents=True, exist_ok=True)
+        (clone / filename).write_text("changed\n")
+        subprocess.run(["git", "-C", str(clone), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-qm", filename], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(clone), "push", "-q"], check=True, capture_output=True)
+
+    def test_without_local_ci_a_check_no_runner_took_only_runs_again_on_github(self):
+        self.queue_on()
+        tid, = self.in_review("first")
+        self.macos_check(tid, "cancel")
+        self.task("merge", tid)
+        self.assertNotIn("on this machine", self.task())
+        self.assertEqual(self.local_ci(tid), {})
+        self.assertFalse((self.root / ".local/state/task-hub/local-ci").exists())
+        self.assertNotIn("local_ci", self.task("merge"))
+
+    def test_a_pr_no_runner_took_merges_once_its_tests_pass_on_this_machine(self):
+        self.env.update(GH_TOKEN="ghp_not-for-tests", GITHUB_TOKEN="ghs_not-for-tests", MY_API_KEY="sk-not-for-tests",
+                        SSH_AUTH_SOCK="/tmp/agent.sock")
+        tid, out = self.stalled("hold")
+        sha = self.on_origin(f"task/{tid}", "rev-parse").strip()
+        self.assertIn("GitHub had no runner for test; running it again (1 of 3)", out)  # GitHub's rerun goes on beside it
+        self.assertIn(f"testing {sha[:7]} on this machine meanwhile", out)
+        self.assertEqual(len(self.gh()["reruns"]), 1)
+        self.assertRegex(self.task("merge"), rf'local_ci\[1\]\{{id,commit,state,minutes,why\}}:\n  "{tid}",\S+,running,0,')
+        self.wait_for(self.local_runs)
+        self.macos_check(tid, "pending", job=2)  # GitHub's rerun waits for a Mac again
+        self.assertIn("waiting for its checks: test", self.task())
+        self.assertEqual(self.local_events(tid), ["local-ci-start"])
+        self.local_mode("pass")
+        self.local_ci_ended()
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.gh()["merged_order"], [self.pr(tid)["url"]])
+        self.assertEqual(self.on_origin("main^2", "rev-parse").strip(), sha, "the tested commit is what was merged")
+        self.assertEqual(self.local_events(tid), ["local-ci-start", "local-ci-passed"])
+        merged, = [e for e in self.events_of(tid) if e["event"] == "merged"]
+        self.assertIn("macos/test was tested on this machine", merged["reason"])
+        comment, = self.pr_comments(tid)
+        for said in (f"- Commit: {sha}", "- Command: `API_KEY=*** ~/local-tests`", "- Result: passed",
+                     "- Tests: 4 passed, 0 failed, 2 skipped", "- Time: ", "in place of GitHub's CI"):
+            self.assertIn(said, comment)
+        for secret in (str(self.root), "s3cret", "not-for-tests"):
+            self.assertNotIn(secret, comment)
+        run, = self.local_runs()
+        self.assertEqual(run["head"], sha)
+        self.assertIn("hello.txt", run["files"])
+        self.assertIn("/worktrees/local-ci-", run["cwd"])
+        self.assertGreaterEqual(run["nice"], min(os.getpriority(os.PRIO_PROCESS, 0) + 10, 19))
+        # no token under any name, nor the way to your ssh keys
+        self.assertEqual([k for k, v in run["env"].items() if "not-for-tests" in v or k.startswith(("GH_", "TASK_TEST"))
+                          or k == "SSH_AUTH_SOCK"], [])
+        self.assertEqual(run["env"]["HOME"], str(self.root))
+        self.assertEqual(run["env"]["TASK_LOCAL_CI_BASE"], self.on_origin("main^1", "rev-parse").strip())
+        self.assert_nothing_left()
+        self.task()
+        self.assertEqual(list((self.root / ".local/state/task-hub/local-ci").glob("*")), [])  # its record went too
+        self.assertEqual(len(self.pr_comments(tid)), 1)
+
+    def test_a_local_pass_stands_in_for_the_mac_check_alone(self):
+        tid, _ = self.stalled(windows="pending")
+        self.local_ci_ended()
+        self.assertIn("waiting for its checks: test", self.task())  # windows's, of the same name
+        self.assertNotIn("merged_order", self.gh())
+        self.assertEqual(self.local_events(tid), ["local-ci-start", "local-ci-passed"])
+        self.macos_check(tid, "pending", job=2, windows="fail")
+        self.assertIn("test failed; running the failed jobs again once", self.task())
+        self.assertEqual(self.gh()["reruns"][-1]["run"], "202")
+        self.assertNotIn("merged_order", self.gh())
+        db = self.gh()
+        db["checks"][self.pr(tid)["url"]][1]["link"] = "https://github.com/jyoka/app/actions/runs/202/job/22"
+        self.save_db(db)
+        self.task()  # windows failed twice
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertNotIn("merged_order", self.gh())
+        self.assertEqual(len(self.pr_comments(tid)), 1)
+
+    def test_a_windows_check_no_runner_took_is_never_tested_here(self):
+        self.local_ci_on()
+        tid, = self.in_review("first")
+        self.macos_check(tid, "pass", windows="cancel")
+        db = self.gh()
+        db["annotations"] = {"21": [self.NO_RUNNER]}
+        self.save_db(db)
+        self.task("merge", tid)
+        self.assertIn("running it again (1 of 3)", self.task())
+        self.assertEqual((self.local_runs(), self.local_ci(tid)), ([], {}))
+
+    def test_a_local_failure_waits_for_github_whose_green_merges(self):
+        tid, _ = self.stalled("fail")
+        self.local_ci_ended()
+        self.macos_check(tid, "pending", job=2)
+        self.assertIn("waiting for its checks: test", self.task())
+        self.task()
+        self.assertEqual(self.status(tid), "In review")
+        self.assertEqual(self.local_events(tid), ["local-ci-start", "local-ci-failed"])
+        event = [e for e in self.events_of(tid) if e["event"] == "local-ci-failed"][0]
+        self.assertEqual(event["tests"], ["test_x.XTest.test_flaky"])
+        comment, = self.pr_comments(tid)
+        self.assertIn("- Tests: 3 passed, 1 failed, 2 skipped", comment)
+        self.assertIn("- `test_x.XTest.test_flaky`", comment)
+        self.assertIn("counts for nothing", comment)
+        self.macos_check(tid, "pass", job=2)
+        self.assertIn("merged", self.task())
+        self.assert_nothing_left()
+
+    def test_a_local_failure_is_in_the_reason_once_github_gives_up_too(self):
+        tid, _ = self.stalled("fail")
+        self.local_ci_ended()
+        for job in (2, 3):
+            self.macos_check(tid, "cancel", job=job)
+            self.assertIn(f"({job} of 3)", self.task())
+        self.macos_check(tid, "cancel", job=4)
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        reason = self.blocked_reason(tid)
+        self.assertIn("GitHub had no runner for test, 3 reruns included", reason)
+        self.assertIn("tested on this machine meanwhile, it failed", reason)
+        self.assertIn("test_x.XTest.test_flaky", reason)
+        self.assertEqual(len(self.local_runs()), 1)
+
+    def test_the_card_is_not_blocked_while_the_test_here_still_runs(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        for job in (2, 3, 4):
+            self.macos_check(tid, "cancel", job=job)
+            out = self.task()
+        self.assertIn("3 reruns included; waiting for the test on this machine", out)
+        self.assertEqual(self.status(tid), "In review")
+        self.local_mode("pass")
+        self.local_ci_ended()
+        self.assertIn("merged", self.task())
+
+    def test_a_check_that_failed_is_not_tested_here(self):
+        self.local_ci_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        self.macos_check(tid, "fail")
+        self.assertIn("running the failed jobs again once", self.task())
+        self.macos_check(tid, "cancel", job=3)  # its rerun got no Mac: the commit has failed on GitHub all the same
+        self.assertIn("GitHub had no runner for test; running it again", self.task())
+        self.assertEqual(self.local_runs(), [])
+        self.assertEqual(self.local_events(tid), [])
+        self.assertFalse((self.root / ".local/state/task-hub/local-ci").exists())
+
+    def test_a_mac_check_cancelled_by_a_newer_run_is_not_tested_here(self):
+        self.local_ci_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        self.macos_check(tid, "cancel", message="Canceling since a higher priority waiting request exists")
+        self.assertIn("running the failed jobs again once", self.task())
+        self.assertEqual((self.local_runs(), self.local_ci(tid)), ([], {}))
+
+    def test_a_check_that_ran_on_github_and_failed_is_not_replaced_by_a_local_pass(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.macos_check(tid, "fail", job=2)  # the rerun got a Mac
+        self.assertIn("running the failed jobs again once", self.task())
+        self.assert_nothing_left()
+        self.macos_check(tid, "cancel", job=3)  # and no Mac again: this commit has failed on GitHub
+        self.task()
+        self.macos_check(tid, "pending", job=4)
+        self.task()
+        self.assertEqual(len(self.local_runs()), 1)
+        self.assertNotIn("merged_order", self.gh())
+
+    def test_a_result_counts_only_for_the_tested_commit(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.push_to_pr(tid, "more.txt")
+        self.macos_check(tid, "pending", job=2)
+        self.task()
+        self.assertEqual(self.local_ci(tid), {})
+        self.assert_nothing_left()
+        self.local_mode("pass")
+        self.task()
+        self.assertNotIn("merged_order", self.gh())
+        self.assertEqual(self.pr_comments(tid), [])
+        self.macos_check(tid, "cancel", job=3)  # the new commit gets a test of its own
+        self.task()
+        self.local_ci_ended()
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.local_runs()[1]["head"], self.on_origin("main^2", "rev-parse").strip())
+
+    def test_a_result_is_dropped_when_the_base_moves_on(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.local_mode("pass")
+        self.local_ci_ended()
+        self.push_to_main("other.txt", "someone else's\n")
+        self.macos_check(tid, "pending", job=2)  # GitHub says UNSTABLE: only a rule of the branch makes it say BEHIND
+        self.assertIn("waiting for its checks: test", self.task())
+        self.assertNotIn("merged_order", self.gh())
+        self.assertEqual(self.local_ci(tid)["state"], "moved")
+        self.assertEqual(self.pr_comments(tid), [])
+        self.macos_check(tid, "cancel", job=2)  # no Mac again: main is merged in, and that commit is tested
+        self.assertIn("main moved on; merging it in at the next check", self.task())
+        self.assertIn("merged main into", self.task())
+        self.macos_check(tid, "cancel", job=5)
+        self.task()
+        self.local_ci_ended()
+        self.assertIn("merged", self.task())
+        self.assertIn("other.txt", self.local_runs()[1]["files"])
+
+    def test_a_pr_that_may_not_run_here_is_left_to_github(self):
+        self.local_ci_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        db = self.gh()
+        for change, why in (({"head_repo": "stranger/app"}, "a fork"), ({"author": "stranger"}, "someone else opened it")):
+            with self.subTest(why):
+                db["prs"][f"jyoka/app task/{tid}"] = {**self.pr(tid), "head_repo": None, "author": None, **change}
+                self.save_db(db)
+                self.macos_check(tid, "cancel")
+                self.task()
+                self.assertEqual(self.local_ci(tid)["state"], "off")
+                self.assertIn(why, self.task("merge"))
+                self.task("merge", tid, "--cancel")
+                self.task("merge", tid)
+        self.assertEqual(self.local_runs(), [])
+
+    def test_a_pr_that_changes_what_ci_runs_is_left_to_github(self):
+        self.local_ci_on()
+        for filename in (".github/workflows/macos.yml", "tests/ci/local.py"):
+            with self.subTest(filename):
+                tid, = self.in_review(f"m{filename[1:3]}")
+                self.push_to_pr(tid, filename)
+                self.macos_check(tid, "cancel")
+                self.task("merge", tid)
+                self.assertIn("running it again (1 of 3)", self.task())  # GitHub's rerun, as ever
+                self.assertEqual(self.local_ci(tid)["why"], f"it changes {filename}, which says what CI runs")
+                self.task("merge", tid, "--cancel")
+        self.assertEqual(self.local_runs(), [])
+
+    def test_the_test_goes_on_when_task_watch_is_killed_and_the_next_one_uses_its_result(self):
+        self.local_ci_on("hold")
+        tid, = self.in_review("first")
+        self.macos_check(tid, "cancel")
+        self.task("merge", tid)
+        watch = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        self.addCleanup(lambda: watch.poll() is None and os.killpg(watch.pid, signal.SIGKILL))
+        self.wait_for(self.local_runs)
+        os.killpg(watch.pid, signal.SIGKILL)  # as launchd ends a job: its whole process group
+        watch.wait(timeout=10)
+        self.macos_check(tid, "pending", job=2)
+        self.assertIn("on this machine meanwhile", self.task())
+        self.assertEqual(len(self.local_runs()), 1)
+        self.local_mode("pass")
+        self.local_ci_ended()  # while no watch runs
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.local_events(tid), ["local-ci-start", "local-ci-passed"])
+        self.assert_nothing_left()
+
+    def test_a_test_whose_process_was_killed_is_cleared_and_started_once_more(self):
+        tid, _ = self.stalled("hold")
+        self.macos_check(tid, "pending", job=2)
+        for n in (1, 2):
+            self.wait_for(lambda: len(self.local_runs()) == n)
+            self.wait_for(lambda: "pgid" in json.loads(next((self.root / ".local/state/task-hub/local-ci").glob(
+                "*.json")).read_text()))
+            subprocess.run(["pkill", "-KILL", "-f", f"_local-ci {self.local_ci(tid)['key']}"], check=True)
+            self.local_ci_ended()
+            self.task()
+            self.assertEqual([p for p in self.local_runs()[n - 1]["pids"] if not process_gone(p)], [])
+        self.assertEqual(self.local_events(tid), ["local-ci-start", "local-ci-failed"])
+        self.assertIn("gone before it finished, twice", self.local_ci(tid)["why"])
+        self.assert_nothing_left(runs=2)
+        self.assertEqual(self.status(tid), "In review")
+
+    def test_a_test_past_its_time_limit_is_stopped_with_all_it_started(self):
+        self.env["TASK_LOCAL_CI_SECONDS"] = "2"
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.assert_nothing_left()
+        self.macos_check(tid, "pending", job=2)
+        self.task()
+        self.assertEqual(self.local_ci(tid)["state"], "failed")
+        self.assertIn("it did not finish in 2 s", self.pr_comments(tid)[0])
+        self.assertEqual(self.status(tid), "In review")
+
+    def test_cancel_stops_the_test_with_all_it_started(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.assertIn("local_ci: stopping", self.task("merge", tid, "--cancel"))
+        self.assert_nothing_left()
+        self.assertEqual(self.pr_comments(tid), [])
+
+    def test_a_green_github_ci_merges_first_and_stops_the_test(self):
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        self.macos_check(tid, "pass", job=2, windows="pending")
+        self.assertIn("waiting for its checks: test", self.task())
+        self.assert_nothing_left()  # though the PR still waits for windows
+        self.macos_check(tid, "pass", job=2)
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.local_events(tid), ["local-ci-start"])
+        self.assertEqual(self.pr_comments(tid), [])
+
+    def test_a_merge_github_does_not_allow_is_left_to_its_own_ci(self):
+        tid, _ = self.stalled()
+        self.local_ci_ended()
+        db = self.gh()
+        db["prs"][f"jyoka/app task/{tid}"]["merge_state"] = "BLOCKED"  # the branch's rules want GitHub's check
+        db["checks"][self.pr(tid)["url"]][0].update(bucket="pending", link="https://github.com/jyoka/app/actions/runs/101/job/2")
+        self.save_db(db)
+        self.assertIn("waiting for its checks: test", self.task())
+        self.assertEqual(self.local_ci(tid)["state"], "passed")  # nothing was asked of GitHub, nor refused
+        db = self.gh()  # or it says so only when asked to merge
+        db["prs"][f"jyoka/app task/{tid}"]["merge_state"] = "UNSTABLE"
+        db["merge_refused"] = "the base branch policy prohibits the merge"
+        self.save_db(db)
+        self.assertIn("GitHub refused the merge of a commit tested on this machine", self.task())
+        self.assertEqual(self.local_ci(tid)["state"], "refused")
+        out = self.task()
+        self.assertIn("waiting for its checks: test", out)
+        self.assertNotIn("refused", out)  # not asked again: GitHub's own check decides
+        self.assertEqual(self.status(tid), "In review")
+        db = self.gh()
+        del db["merge_refused"]
+        self.save_db(db)
+        self.macos_check(tid, "pass", job=2)
+        self.assertIn("merged", self.task())
+
+    def test_a_result_that_cannot_be_written_on_the_pr_does_not_count(self):
+        tid, _ = self.stalled()
+        self.local_ci_ended()
+        db = self.gh(); db["pr_comment_fails"] = True; self.save_db(db)
+        self.macos_check(tid, "pending", job=2)
+        for _ in range(5):
+            self.assertIn("waiting for its checks: test", self.task())
+        self.assertEqual(self.local_ci(tid)["state"], "off")
+        self.assertNotIn("merged_order", self.gh())
+
+    def test_only_one_test_runs_on_this_machine_at_a_time(self):
+        self.origin("jyoka/lib")
+        tid, _ = self.stalled("hold")
+        self.wait_for(self.local_runs)
+        cfg = self.root / ".config/task-hub/config.ini"
+        cfg.write_text(cfg.read_text() + f"jyoka/lib.local_ci = {self.root}/local-tests\njyoka/lib.local_ci_check = macos/test\n")
+        other = self.new("ok", "Other", "jyoka/lib")
+        self.task("start", other)
+        self.assertEqual(self.wait(other), "In review")
+        self.wait_ended(other)
+        db = self.gh()
+        pr = db["prs"][f"jyoka/lib task/{other}"]
+        pr["merge_state"] = "UNSTABLE"
+        db["checks"][pr["url"]] = [{"name": "test", "workflow": "macos", "bucket": "cancel",
+                                    "link": "https://github.com/jyoka/lib/actions/runs/301/job/31"}]
+        db["annotations"]["31"] = [self.NO_RUNNER]
+        self.save_db(db)
+        self.task("merge", other)
+        self.task()
+        self.assertEqual(self.local_ci(other)["state"], "waiting")
+        self.assertEqual(len(self.local_runs()), 1)
+        self.task("merge", tid, "--cancel")
+        self.assert_nothing_left()
+        self.local_mode("pass")
+        self.task()  # its turn, though GitHub's rerun is listed as before
+        self.wait_for(lambda: len(self.local_runs()) == 2)
+        self.local_ci_ended()
+        self.assertIn("merged", self.task())
+        self.assertEqual(self.gh()["merged_order"], [pr["url"]])
+
+    def test_a_bad_local_ci_setting_stops_before_anything_changes(self):
+        for lines, said in (("jyoka/app.local_ci = make test\n", "needs jyoka/app.local_ci_check"),
+                            ("jyoka/app.local_ci = make test\njyoka/app.local_ci_check = test\n", "local_ci_check"),
+                            ("app.local_ci = make test\n", "takes <owner>/<repo>.local_ci"),
+                            ("local_ci_minutes = soon\n", "local_ci_minutes must be a whole number"),
+                            ("jyoka/app.local_ci = make test\njyoka/app.local_ci_check = macos/test\n\n[sandbox]\n"
+                             "mode = user\n", "[sandbox] mode = off")):
+            with self.subTest(said):
+                self.queue_on(lines)
+                self.assertIn(said, self.task("merge", code=1))
+
     def test_a_push_that_fails_blocks_the_card_and_keeps_the_merge_commit(self):
         self.queue_on()
         tid, = self.in_review("first")
@@ -11155,6 +11818,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task("start", tid)
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         self.task()
         self.assertEqual(self.status(tid), "In review")  # its PR is open: the branch is its work
         self.assertNotEqual(self.branch_on_origin(tid), "")
@@ -11169,6 +11833,7 @@ sys.exit(code)
         for tid in (moved, base):
             self.task("start", tid)
             self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)  # the cleanup of a Done card refuses a run still finishing
         merged_head = self.branch_on_origin(moved)
         self.merge_on_github(moved, head_sha=merged_head)
         seed = self.root / "seed-moved"  # someone pushed to the branch after the merge
@@ -12387,6 +13052,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task()
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # autopilot does not merge the PR of a run still finishing
         out = self.task()  # queued, then the queue merges it: no checks on this PR, so the review is the only gate
         self.assertIn("merged", out)
         self.assertEqual(self.status(tid), "Done")
@@ -12402,6 +13068,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.task()
         self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)  # autopilot does not merge the PR of a run still finishing
         self.assertIn("reviewed by the agent itself", self.comments(tid)[-1])
         self.task()
         self.assertEqual(self.status(tid), "Done")
@@ -12553,7 +13220,7 @@ sys.exit(code)
             self.env.pop("TASK_WATCH_ONCE")
         self.assertEqual(self.status(tid), "Backlog")
 
-    # --- `task check`: the Goldfish's GO / NO-GO on a Goal, and [runner] readiness ---
+    # --- `task check`: the pre-start check, the Goldfish's GO / NO-GO on a Goal, and [runner] pre_start_check ---
 
     def goldfish_calls(self):
         f = self.root / "goldfish-calls.txt"
@@ -12563,7 +13230,7 @@ sys.exit(code)
         return [c for c in self.comments(tid) if c.startswith("<!-- task-hub readiness -->")]
 
     def readiness_field(self, tid):
-        return self.gh()["items"][f"PVTI_{tid}"]["values"].get("readiness")
+        return self.gh()["items"][f"PVTI_{tid}"]["values"].get("pre-start check")
 
     def worktrees_left(self):
         d = self.root / ".local/share/task-hub/worktrees"
@@ -12771,10 +13438,10 @@ sys.exit(code)
         self.move(tid, "Ready")
         out = self.task()
         self.assertEqual(self.status(tid), "Ready")
-        self.assertIn(f"readiness: its Goal changed since its last check (`task check {tid}`)", out)
+        self.assertIn(f"pre-start check: its Goal changed since its last check (`task check {tid}`)", out)
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)
-        self.assertIn(",stale", listed)
+        self.assertIn("waits_for,pre_start_check}", listed)
+        self.assertIn(",goal changed", listed)
         self.task("check", tid)
         self.assertIn("started", self.task())
         self.assertEqual(self.wait(tid), "In review")
@@ -12798,8 +13465,8 @@ sys.exit(code)
         self.assertEqual(self.wait(research), "In review", "a research card is not gated")
         self.assertEqual([self.status(t) for t in (never, nogo, forged)], ["Ready"] * 3)
         self.assertIn("waiting[3]", out)
-        self.assertIn(f"readiness: its Goal was never checked (`task check {never}`)", out)
-        self.assertIn(f"readiness: its Goal got NO-GO (`task check {nogo}`)", out)
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {never}`)", out)
+        self.assertIn(f"pre-start check: its Goal got NO-GO (`task check {nogo}`)", out)
         calls = self.gh().get("issue_view_calls", 0)
         self.task()
         self.assertEqual(self.gh().get("issue_view_calls", 0), calls, "an unchanged card is not read again")
@@ -12824,13 +13491,13 @@ sys.exit(code)
         self.move(tid, "Ready")
         self.move(go, "Ready")
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)
+        self.assertIn("waits_for,pre_start_check}", listed)
         out = self.task()
         self.assertEqual(self.wait(tid), "In review")
         self.assertEqual(self.wait(go), "In review")
-        self.assertIn(f"readiness: task {tid} started without a GO for its current Goal: its Goal was never checked",
+        self.assertIn(f"pre-start check: task {tid} started without a GO for its current Goal: its Goal was never checked",
                       out)
-        self.assertNotIn(f"readiness: task {go} ", out)
+        self.assertNotIn(f"pre-start check: task {go} ", out)
         self.assertEqual([e.get("reason") for e in self.events_of(tid) if e["event"] == "readiness"],
                          ["started without a GO for its current Goal: its Goal was never checked"])
 
@@ -12842,20 +13509,20 @@ sys.exit(code)
         self.move(tid, "Ready")
         self.assertIn(f'second,"#{first} (Backlog)"', self.task())  # the gate read the GO and keeps it
         db = self.gh()
-        field = next(f for f in db["fields"] if f["name"] == "Readiness")
+        field = next(f for f in db["fields"] if f["name"] == "Pre-start check")
         field.update(type="ProjectV2Field", dataType="TEXT")  # the human made it a text field since
         del field["options"]
         self.save_db(db)
         (self.root / "goldfish-calls.txt.mode").write_text("nogo")  # the same Goal gets a NO-GO this time
         out = self.task("check", tid, code=1)
-        self.assertIn('"Readiness" field is TEXT', out + self.stderr[-1])
+        self.assertIn('"Pre-start check" field is TEXT', out + self.stderr[-1])
         # the whole comment when it fails, with a blocked check's why. Once in CI (#413), before GOLDFISH_WORKTREES:
         # the critics' `git worktree add` at once failed on each other's .git/worktrees/<id>-check-<role>/commondir
         self.assertEqual(self.readiness_comments(tid)[-1].split("\n")[1], "Verdict: NO-GO",
                          self.readiness_comments(tid)[-1])
         self.close(first)
         out = self.task()
-        self.assertIn(f"readiness: its Goal got NO-GO (`task check {tid}`)", out)
+        self.assertIn(f"pre-start check: its Goal got NO-GO (`task check {tid}`)", out)
         self.assertEqual(self.status(tid), "Ready", "the GO the comment replaced does not start it")
 
     def test_readiness_is_warn_when_the_config_leaves_it_out(self):
@@ -12864,10 +13531,10 @@ sys.exit(code)
         self.assertNotIn("readiness", (self.root / ".config/task-hub/config.ini").read_text())
         tid = self.new("ok")
         self.move(tid, "Ready")
-        self.assertIn("waits_for,readiness}", self.task("list"))
+        self.assertIn("waits_for,pre_start_check}", self.task("list"))
         out = self.task()
         self.assertEqual(self.wait(tid), "In review")
-        self.assertIn(f"readiness: task {tid} started without a GO for its current Goal", out)
+        self.assertIn(f"pre-start check: task {tid} started without a GO for its current Goal", out)
         self.assertEqual([e.get("reason") for e in self.events_of(tid) if e["event"] == "readiness"],
                          ["started without a GO for its current Goal: its Goal was never checked"])
 
@@ -12876,7 +13543,7 @@ sys.exit(code)
         tid = self.new("ok")
         self.move(tid, "Ready")
         before = self.gh().get("issue_view_calls", 0)
-        self.assertNotIn("readiness", self.task("list"))
+        self.assertNotIn("pre_start_check", self.task("list"))
         self.task()
         self.assertEqual(self.wait(tid), "In review")
         self.assertFalse([e for e in self.events_of(tid) if e["event"] == "readiness"])
@@ -12894,9 +13561,9 @@ sys.exit(code)
         out = self.task()
         self.assertEqual(self.wait(plain), "In review")
         self.assertEqual(self.status(gated), "Ready")
-        self.assertIn(f"readiness: its Goal was never checked (`task check {gated}`)", out)
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {gated}`)", out)
         listed = self.task("list")
-        self.assertIn("waits_for,readiness}", listed)  # the column, though [runner] readiness is off
+        self.assertIn("waits_for,pre_start_check}", listed)  # the column, though [runner] readiness is off
         self.task("check", gated)
         self.task()
         self.assertEqual(self.wait(gated), "In review")
@@ -12914,6 +13581,105 @@ sys.exit(code)
         self.task("check", held)
         self.task()
         self.assertEqual(self.wait(held), "In review")
+
+    def test_the_config_takes_pre_start_check_and_prefers_it_to_the_earlier_name(self):
+        """docs/task-format.md: `readiness` alone still works (the tests above); with both, pre_start_check counts."""
+        self.write_config(readiness="", pre_start_check="require")
+        tid = self.new("ok")
+        self.move(tid, "Ready")
+        self.assertIn(f"pre-start check: its Goal was never checked (`task check {tid}`)", self.task())
+        self.assertEqual(self.status(tid), "Ready")
+        listed = self.task("list")
+        self.assertIn("waits_for,pre_start_check}", listed)
+        self.assertIn(",not checked", listed)
+        self.write_config(readiness="off", pre_start_check="require")
+        self.task()
+        self.assertEqual(self.status(tid), "Ready")
+        self.write_config(readiness="nonsense", pre_start_check="maybe")
+        self.assertIn("[runner] pre_start_check must be off, warn or require; got 'maybe'", self.task(code=1))
+        self.write_config(readiness="require", pre_start_check="off")
+        self.assertNotIn("pre_start_check", self.task("list"))
+        self.task()
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_a_pre_start_check_line_in_the_goal_gates_that_card_and_the_stricter_of_both_names_counts(self):
+        self.write_config()
+        lines = {"new": "- **Pre-start check: require**", "wide": "Pre-start check：require",
+                 "both": "Pre-start check: warn\nReadiness: require", "other": "Readiness: off\nPre-start check: require"}
+        held = [self.new("ok", title) for title in lines]
+        fenced = self.new("ok", "fenced")
+        for tid, line in zip(held, lines.values()):
+            self.add_goal_line(tid, line)
+        self.add_goal_line(fenced, "```\nPre-start check: require\n```")
+        for tid in (*held, fenced):
+            self.move(tid, "Ready")
+        out = self.task()
+        self.assertEqual(self.wait(fenced), "In review")
+        for tid in held:
+            self.assertEqual(self.status(tid), "Ready")
+            self.assertIn(f"pre-start check: its Goal was never checked (`task check {tid}`)", out)
+
+    def test_a_pre_start_check_line_does_not_loosen_require(self):
+        self.write_config(readiness="", pre_start_check="require")
+        tid = self.new("ok")
+        self.add_goal_line(tid, "Pre-start check: off")
+        self.move(tid, "Ready")
+        self.task()
+        self.assertEqual(self.status(tid), "Ready")
+
+    def add_check_field(self, name):
+        """What a person, or another machine's task-hub, does on GitHub: a single-select field for the verdict."""
+        db = self.gh()
+        fid = "F_" + name.lower().replace(" ", "_")
+        db["fields"].append({"id": fid, "name": name, "type": "ProjectV2SingleSelectField", "dataType": "SINGLE_SELECT",
+                             "options": [{"id": f"{fid}_{n}", "name": n} for n in ("GO", "NO-GO")]})
+        self.save_db(db)
+
+    def check_fields(self):
+        return [f["name"] for f in self.gh()["fields"] if f["name"] in ("Readiness", "Pre-start check")]
+
+    def test_check_makes_one_pre_start_check_field_on_a_board_without_one(self):
+        first, second = self.new("ok READY=go", "first"), self.new("ok READY=nogo", "second")
+        self.assertEqual(self.check_fields(), [])
+        self.assertIn("written: comment on the Issue, Pre-start check field", self.task("check", first))
+        self.task("check", second)
+        self.assertEqual(self.check_fields(), ["Pre-start check"])
+        self.assertEqual((self.readiness_field(first), self.readiness_field(second)), ("GO", "NO-GO"))
+        self.assertIn("\n\n## Pre-start check\n\n", self.readiness_comments(first)[0])
+
+    def test_check_keeps_the_readiness_field_a_board_has_and_follows_its_new_name(self):
+        self.add_check_field("Readiness")
+        tid = self.new("ok READY=go")
+        self.assertIn("written: comment on the Issue, Readiness field", self.task("check", tid))
+        self.assertEqual(self.check_fields(), ["Readiness"])
+        values = self.gh()["items"][f"PVTI_{tid}"]["values"]
+        self.assertEqual((values.get("readiness"), values.get("pre-start check")), ("GO", None))
+        db = self.gh()  # the human renames it on GitHub: the same field, with the values it has
+        next(f for f in db["fields"] if f["name"] == "Readiness")["name"] = "Pre-start check"
+        values = db["items"][f"PVTI_{tid}"]["values"]
+        values["pre-start check"] = values.pop("readiness")
+        self.save_db(db)
+        (self.root / "goldfish-calls.txt.mode").write_text("nogo")
+        self.assertIn("written: comment on the Issue, Pre-start check field", self.task("check", tid))
+        self.assertEqual(self.check_fields(), ["Pre-start check"])
+        self.assertEqual(self.readiness_field(tid), "NO-GO")
+        self.assertNotIn("field-create", self.gh()["gh_calls"])
+
+    def test_check_makes_no_second_field_when_one_appears_while_it_runs(self):
+        """A check takes minutes: another machine's task-hub, an earlier version, may make Readiness meanwhile."""
+        tid = self.new("ok READY=go")
+        (self.root / "goldfish").rename(self.root / "goldfish-itself")
+        field = {"id": "F_readiness", "name": "Readiness", "type": "ProjectV2SingleSelectField",
+                 "dataType": "SINGLE_SELECT", "options": [{"id": f"F_readiness_{n}", "name": n} for n in ("GO", "NO-GO")]}
+        (self.root / "goldfish").write_text(
+            f"#!{sys.executable}\nimport json, os, sys\nif '# Implementation Readiness' in sys.argv[-1]:\n"
+            f"    db = json.load(open({str(self.db)!r}))\n    db['fields'].append({field!r})\n"
+            f"    json.dump(db, open({str(self.db)!r}, 'w'))\n"
+            f"os.execv({str(self.root / 'goldfish-itself')!r}, sys.argv)\n")
+        (self.root / "goldfish").chmod(0o755)
+        self.task("check", tid)
+        self.assertEqual(self.check_fields(), ["Readiness"])
+        self.assertEqual(self.gh()["items"][f"PVTI_{tid}"]["values"].get("readiness"), "GO")
 
     def test_settings_in_fenced_code_are_left_out_as_commonmark_reads_fences(self):
         import importlib.util

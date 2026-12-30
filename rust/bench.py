@@ -45,7 +45,7 @@ def fake_items(n):
         body = "### Goal\n\nDo it.\n\n### Ready conditions\n\n" + " ".join(
             f"- #{rng.randint(1, n)} gives the API" for _ in range(rng.choice([0, 1, 2]))) + (
             f"\n- #{i % n + 1}, then #{i % n + 1} again\n- #{i % n + 1}" if i % 10 == 0 else "") + "\n\nsee a/b#9\n" + (
-            "\nReadiness: require\n" if i % 3 == 0 else "")
+            "\nReadiness: require\n" if i % 3 == 0 else "\nPre-start check: require\n" if i % 3 == 1 else "")
         items.append({
             "id": f"PVTI_{i}", "updatedAt": f"2026-10-{rng.randint(1, 11):02d}T{rng.randint(0, 23):02d}:00:00Z",
             "content": {"number": i, "title": f"{rng.choice(TITLES)} {i}" if i % 3 else rng.choice(TITLES),

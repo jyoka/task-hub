@@ -54,7 +54,7 @@ kiro/board-extension/  Kiro IDE の拡張: ボードをサイドバーとステ�
 slack-triage/          Slackトリアージ: スレッドをコピーして ⌃⌥S でタスクを提案する(docs/slack-triage.md)
 .kiro/steering/        このリポジトリを Kiro で開いたときの約束(「セットアップして」でインストーラを動かす)
 durable/               実験: B の実行役(Pi Durable、Node)。[agents] durable で動くエージェントの 1 つ(durable/README.md)
-rex/                   実験: ボードを Rex の block で出す Lua のプラグイン(task コマンドを呼ぶだけの画面)。task には組み込まない(rex/README.md)
+rex/                   実験: ボードを Rex の block で出す Lua のプラグイン(task-rs の画面を描くだけ)。task には組み込まない(rex/README.md)
 rust/                  実験: task-rs(Rust の一覧と TUI。TUI に判断の画面があり、承認、差し戻し、メモは `task` を呼ぶだけ)。task には組み込まない。配布は task-rs-v* の pre-release(rust/README.md)
 gpui/                  実験: task-gpui(GPUI の窓のアプリ。ボードと判断の画面。承認、差し戻し、メモは `task` を呼ぶだけ)。task には組み込まない。Mac 用のバイナリはリリースごとに .github/workflows/release.yml が作る(gpui/README.md)
 assets/brand/          伝え方の見た目: 色と字の CSS の変数(tokens.css)とバナー(docs/brand.md)
@@ -66,7 +66,7 @@ tests/test_windows.py  Windows だけで動くテスト(GitHub Actions の windo
 tests/bench.py         弱い PC 向けの計測(テストではない。頼まれたときとリリースの前に動かす。docs/benchmark.md)
 tests/durable_bench.py 止まった実行の再開の A・B・C を本物のモデルで比べる実験(テストではない。頼まれたときだけ。docs/durable-runs-comparison.md)
 tests/media.py         README と LP の画像を、架空のカードを動かして撮る(テストではない。画面が変わったときに動かす。docs/media.md)
-tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)
+tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か、rust だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)。local.py だけは手元で動かす(macos.yml と同じテスト。マージキューの `[merge] <repo>.local_ci` 用)
 .github/ISSUE_TEMPLATE/  Issue のフォーム(バグ報告、機能の要望)。task feedback が開く
 docs/                  セットアップ、エージェント、設計、形式、運用、リリース、教訓
 ```
@@ -81,6 +81,7 @@ docs/                  セットアップ、エージェント、設計、形式
 手元の Mac では、変えたところに関係する短いテストだけを動かします。
 PR(外の fork も含む)、main への push、Actions からの手動実行で動きます。
 docs だけの PR では、docs を読むテストだけを動かします([docs だけの PR](#docs-だけの-pr))。
+`rust/` だけの PR では、task-rs と docs のテストだけを動かします([rust だけの PR](#rust-だけの-pr))。
 同じ PR やブランチで新しい実行が始まると、古い実行は取り消します。
 
 - Python の全部のテスト(CLI、インストーラ、Rust TUI の PTY テストも含む)
@@ -129,11 +130,11 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_site.py` | LP([site/README.md](site/README.md)): ブラウザを使わずに読む。リンクと画像の先があり、外から読み込まず、`prefers-reduced-motion` で動かない作り。1 文、機能のカード 8 枚、8 つの層が brand.md と同じ。運営者の私的な名前が出ない |
 | `tests/test_media.py` | `assets/media/` の画像([docs/media.md](docs/media.md)): 全部あり、大きさが上限の内で、写る文字とメタデータに運営者のボード、手元のパス、日付、メールアドレスがない。画像の元の架空のカードが、2 回動かして同じ文字になる |
 | `tests/test_docs.py` | セットアップの docs: 新しい `config.ini` に入る `[merge] queue = on` で起きること(マージ、競合、revert、やめ方)と、マージキューへのリンクがある。リンクの先のファイルと見出しがある |
-| `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更が docs と数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、docs だけでも名前を変えずに結果を返す作り |
+| `tests/test_ci.py` | CI で動かすテストの決め方(`tests/ci/scope.py`): docs だけの変更と rust だけの変更がそう数えられ、ほかのファイルが 1 つでもあれば全部になる。workflow の必須のジョブが、どの変更でも名前を変えずに結果を返す作りと、どのステップがどの変更で動くか。`tests/ci/local.py` が `macos.yml` と同じテストを同じ順で動かし、道具がなければ失敗すること |
 | `tests/test_bench.py` | `tests/bench.py` が本物の HOME に触れず、`gh` を呼ばずに表と合否を出すこと |
 | `tests/test_durable_bench.py` | `tests/durable_bench.py` の 63 回の試行の組み合わせと、`--report` の表(モデルは呼ばない) |
-| `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `readiness`、読む画面(`i`、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)、判断の画面(Enter、チェックの保存、`gh pr view`、Esc で戻る先)、承認、差し戻し、メモ(`a` `s` `m` と `y`、コメント欄、貼り付け、失敗、ターミナルを閉じたとき)、クリック(チェック、畳んだ見出し、PR。操作は動かない)、端末がないときに herdr か Rex の横に開くこと(偽物の `herdr` と `rex`)、本物の `bin/task` と `tests/test_task.py` の偽物の GitHub を使う差し戻しの E2E 1 本。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh、偽物の `task` と一時的な HOME で動かす。cargo がない、または Windows では skip |
-| `tests/test_rex.py` | `rex/` の block(実験)と、Rex のタブに実行のログを出す表示役(`RexDisplay`)。テスト用に別に立てた本物の Rex サーバーの中で、本物の `bin/task` と偽物の gh を使い、一覧、詳しい表示、確認、承認、差し戻し、メモ、失敗の表示を確かめる。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md)) |
+| `tests/test_task_rs.py` | `task-rs tui` の `g` キー、Details の `autopilot` と `pre-start check`、`task-rs list` の `pre_start_check` の列が `task list` と同じこと、読む画面(`i`、`d`、`l`、スクロール、ログの追従、Issue のコメントと Markdown、コメントの開閉と `n` `p`)、判断の画面(Enter、チェックの保存、`gh pr view`、Esc で戻る先)、承認、差し戻し、メモ(`a` `s` `m` と `y`、コメント欄、貼り付け、失敗、ターミナルを閉じたとき)、クリック(チェック、畳んだ見出し、PR。操作は動かない)、端末がないときに herdr か Rex の横に開くこと(偽物の `herdr` と `rex`)、`task-rs tui --frames`(端末と同じ文字と飾り、キー、貼り付け、クリック、大きさ、カードへの移動と問い合わせ、終わり方)、本物の `bin/task` と `tests/test_task.py` の偽物の GitHub を使う差し戻しの E2E 1 本。task-rs を cargo でビルドし、PTY の中で偽物の Lazygit、偽物の gh、偽物の `task` と一時的な HOME で動かす。cargo がない、または Windows では skip |
+| `tests/test_rex.py` | `rex/` の block(実験)と、Rex のタブに実行のログを出す表示役(`RexDisplay`)。テスト用に別に立てた本物の Rex サーバーの中で動かす。block は、cargo でビルドした task-rs を使い、端末の `task-rs tui` と同じ文字と飾り、続けて打ったキーの順、貼り付け、クリック、閉じたあとに残るプロセスがないこと、task-rs がないときや落ちたときの表示を確かめる。差し戻しの E2E 1 本は、本物の `bin/task` と偽物の gh を使う。Rex Server 1.1 以上がなければ skip(CI にはない。[rex/README.md](rex/README.md))。block のテストは cargo も要る |
 | `durable` の `npm test` | B の実行役(実験)。pi-ai の faux provider で、ツールの途中の kill -9 からの再開、ロック、`restart_limit`、ログイン。Node.js 22.19 以上で、先に `npm ci --ignore-scripts`([durable/README.md](durable/README.md)) |
 | `kiro/board-extension` の `npm test` | Kiro IDE の拡張。Node.js 22.18 以上か 23.6 以上([docs/kiro-ide.md](docs/kiro-ide.md)) |
 
@@ -146,7 +147,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
   ([docs/windows.md](docs/windows.md))
 - 後ろで動く実行は、`time.sleep` で待たずに、出来事を待ちます。CI は手元より遅く、決まった時間では間に合わないためです。
   `tests/test_task.py` の `wait`(カードが動いた)、`wait_ended`(実行のプロセスが終わった)、`wait_for`(ほかの出来事)を
-  使います。`task done`、次の開始、Done のカードの片付け、「もう何も来ない」の確認の前は、`wait_ended` です
+  使います。`task done`、`task merge`、次の開始、Done のカードの片付け、「もう何も来ない」の確認の前は、`wait_ended` です
   ([docs/lessons.md](docs/lessons.md))
 
 ### docs だけの PR
@@ -183,6 +184,43 @@ docs だけの PR も、マージした後の main で全部のテストを通�
 
 README、`docs/`、`site/`、`assets/` を読むテストを足したら、`tests/ci/scope.py` の `DOCS_TESTS` にも足します。
 足さないと、docs だけの PR ではそのテストが動かず、マージした後の main で初めて落ちます。
+
+### rust だけの PR
+
+`rust/`(task-rs)だけの PR では、task-rs のテストと docs を読むテストだけを動かします。
+全部のテストは約 30 分かかり、ほとんどは `rust/` を読まないためです(2026-12-29 の `macos` の実行 2 回)。
+
+「rust だけ」は、変わったファイルが全部、次のどれかに入り、docs でないファイルが 1 つ以上あるときです。
+
+- `rust/` の中のファイル(`rust/README.md` も)
+- `tests/test_task_rs.py`
+- docs(上の「docs だけ」のファイル)
+
+1 つでもほかのファイル(`bin/`、`tests/` のほかのファイル、`.github/`、`kiro/`、`claude/`、`gpui/` など)があれば、
+全部のテストを動かします。名前を変えたファイルは前と後の両方を数えるので、`rust/` から `bin/` などへ動かしたときも全部です。
+`tests/test_task_rs.py` を消したときも全部です。task-rs のテストが 0 件のまま通るのを防ぐためです。
+同じ理由で、このファイルを import できないときと、テストが 1 件もないときは、rust だけの PR でも失敗します。
+
+rust だけのときのステップ:
+
+| ジョブ | 動くもの | 動かないもの |
+|---|---|---|
+| `macos / test` | Rust の用意とキャッシュ、`cargo test` と `cargo build`、task-rs と docs のテスト(`python3 tests/ci/scope.py --tests rust` の名前)、Ruff、差分の空白、ログのアップロード | `durable/`、Kiro の拡張、残りの Python のテスト |
+| `windows / test`、`windows / standard-user` | 判定だけ(`rust/` を使うテストはない) | 残りの全部 |
+
+ジョブの名前、比べる相手、main への push と手動実行で全部を動かすことは、docs だけの PR と同じです。
+
+`rust/` を読むテストは `tests/test_task_rs.py` に足します。何も書き足さなくても、rust だけの PR で動きます。
+ほかのファイルに足したら、`tests/ci/scope.py` の `RUST_TESTS` にも足します。
+足さないと、rust だけの PR ではそのテストが動かず、マージした後の main で初めて落ちます。
+workflow にステップを足したら、`tests/test_ci.py` の `STEPS` に、どの変更で動くかを書きます。
+
+### GitHub の Mac が付かないとき
+
+マージキューは、`macos / test` に runner が付かなかったときだけ、持ち主のマシンで `python3 tests/ci/local.py` を
+動かして代わりにできます(既定はオフ。[docs/operations.md](docs/operations.md#手元のマシンで代わりにテストする))。
+`macos.yml` のテストのコマンドを変えたら、`tests/ci/local.py` の `STEPS` も同じに直します。ずれると `tests/test_ci.py` が落ちます。
+全部のテストが動くので、頼まれない限り手では動かしません。
 
 ## README と docs の書き方
 

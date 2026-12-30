@@ -359,7 +359,10 @@
     落ちた CI のままマージしてしまうからです。キューに入れていない In review の PR が競合したことは、毎分すでに読んでいる
     マージの確認(REST)の `mergeable_state` から分かるので、呼び出しを増やさずに `conflict` で 1 回知らせます(PR の
     コミットごとに 1 回)。`[merge] prefix = on` なら承認の前に解いておきますが、マージはしません
-    ([operations.md](operations.md#マージキュー))。
+    ([operations.md](operations.md#マージキュー))。GitHub の runner が付かずにチェックが動かなかったときだけは、
+    `[merge] <repo>.local_ci` を書いたリポジトリで、同じテストをこのマシンで動かして代わりにします。ふだんの CI は
+    GitHub のままです。手元で落ちても Blocked にしないのは、環境の違いかもしれないからです
+    ([local-ci.md](architecture/designs/local-ci.md))。
 27. **スマートフォンからの承認は、In review の通知のボタンで、PR とコミットごとの使い捨てのトークンで受け付けます。**
     マシンが 1 日中開発を続けても、マージを決めるのは人のままにしたいからです。それまでは /chief の会話か GitHub の画面が
     要りました。ntfy の通知に Merge(マージキューに入れる)、Reject、View PR のボタンを付け、Merge と Reject は
@@ -507,7 +510,7 @@
     | 決まり | 正式な定義の置き場所 | 合わせるコード |
     |---|---|---|
     | 差し戻しを止める条件(回数、件数、進まないとき) | [task-format.md の「自動レビューの差し戻し」](task-format.md#自動レビューの差し戻し) | `review_stop`、`REVIEW_RETRIES`、`REVIEW_STOP_BLOCKING` |
-    | 開始の門(`[runner] readiness`)の既定値と振る舞い | [task-format.md の「開始の門」](task-format.md#開始の門-runner-readiness) | `READINESS_DEFAULT`、`readiness_mode`、`readiness_gate` |
+    | 開始の門(`[runner] readiness`)の既定値と振る舞い | [task-format.md の「開始の門」](task-format.md#開始の門-runner-pre_start_check) | `READINESS_DEFAULT`、`readiness_mode`、`readiness_gate` |
     | 止める条件の根拠にした EGM の実験の数字 | この決定事項 | なし |
 
     - 止める条件は、利用者の決定(2026-10-27、タスク 252 と 253 のコメント)です。Goldfish の評価ループは最大 3 回

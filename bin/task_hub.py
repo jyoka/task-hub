@@ -98,10 +98,15 @@ SHARE_NOTICE = "> task-hub overwrites this body from a personal task board. Plea
 # the team's column for a personal Status, when [share] names none and the team has no column of the same name
 SHARE_STATUS = {BACKLOG: "Todo", READY: IN_PROGRESS, IN_PROGRESS: IN_PROGRESS, IN_REVIEW: IN_PROGRESS,
                 WAIT_FOR_MERGE: IN_PROGRESS, BLOCKED: IN_PROGRESS, DONE: DONE}
-READINESS_FIELD = "Readiness"  # the Project's single-select field `task check` fills (made when missing)
+# The people who use it know it as the pre-start check; "readiness" is its earlier name. The code, readiness.json, the
+# comment's mark and the `readiness` event keep that one, for what reads them (task-rs, past comments, `task events`)
+READINESS_FIELD = "Pre-start check"  # the Project's single-select field `task check` fills (made when missing)
+READINESS_FIELD_OLD = "Readiness"  # a Project that has this one keeps it: task-hub renames no field and makes no second
 READINESS_VERDICTS = ["GO", "NO-GO"]  # its options; a blocked check clears it
-READINESS_MODES = ("off", "warn", "require")  # [runner] readiness: what starting a Ready card asks of its Goal
-READINESS_DEFAULT = "warn"  # [runner] readiness left out (docs/task-format.md, the one place it is defined)
+READINESS_MODES = ("off", "warn", "require")  # [runner] pre_start_check: what starting a Ready card asks of its Goal
+READINESS_KEYS = ("pre_start_check", "readiness")  # its names in [runner]; the first one that is set counts
+READINESS_LINES = ("pre-start check", "readiness")  # its names on a line of the Goal; the stricter line counts
+READINESS_DEFAULT = "warn"  # [runner] pre_start_check left out (docs/task-format.md, the one place it is defined)
 REVIEW_FIELD = "Review"  # the Project's single-select field a run's last automated review fills (made when missing)
 REVIEW_VERDICTS = ["pass", "needs changes", "blocked"]  # its options; a run without a review clears it
 DEFAULT_REVIEWER = "agent"  # [runner] reviewer left out: the task's own agent, in a fresh context (off: none)
@@ -135,7 +140,7 @@ ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
 # and keep it: compiling them all at every start took about 10 ms on an efficiency core (docs/benchmark.md)
 AUTOPILOT_OFF = r"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_`]*autopilot[*_`]*:[*_`]*[ \t]*[*_`]*off[*_`]*\.?[*_`]*[ \t]*$"
 # a line of the Goal that sets one [runner] key for this one card, written as AUTOPILOT_OFF is: `Review: goldfish`,
-# `Readiness: require` (docs/task-format.md), with a full-width colon too. {key} and {values} are filled in by
+# `Pre-start check: require` (docs/task-format.md), with a full-width colon too. {key} and {values} are filled in by
 # goal_setting, which leaves out fenced code blocks (a pasted example is no setting)
 GOAL_SETTING = r"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_`]*{key}[*_`]*[:：][*_`]*[ \t\u3000]*[*_`]*({values})[*_`]*\.?[*_`]*[ \t]*$"
 # a live run is "slow" once it runs SLOW_TIMES the median of its agent's finished runs, at least SLOW_FLOOR;
@@ -158,6 +163,7 @@ NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
 # the same for the PR's size in `task show --json --files`: only an extra to the card, which must not wait for it until
 # the Kiro extension gives up on the whole command (60 seconds)
 PR_SECONDS = float(os.environ.get("TASK_PR_SECONDS") or 10)
+CONFIG_LOCK_SECONDS = float(os.environ.get("TASK_CONFIG_LOCK_SECONDS") or 10)  # how long git_config waits for the lock
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
@@ -188,6 +194,7 @@ RULES_FILE = ".claude/settings.local.json"  # the Goal's Rules, as Claude Code p
 RULE_LEVELS = {"can": "allow", "ask": "ask", "never": "deny"}
 CI_MINUTES = 60  # [merge] ci_minutes by default: how long the merge queue waits for a PR's checks before it blocks the card
 NO_RUNNER_RERUNS = 3  # how often a GitHub Actions run no runner took is run again before the human is told
+LOCAL_CI_MINUTES = 60  # [merge] local_ci_minutes by default: how long this machine's own test of a PR may take
 MERGE_RERUNS = 1  # [merge] rerun by default: how often the merge queue runs a commit's failed checks again (0 or 1)
 
 WORKER_PROMPT = BIN.parent.parent / "worker" / "PROMPT.md"
@@ -403,16 +410,21 @@ def kill_call(proc):
         proc.wait(timeout=5)
 
 
-def run(*cmd, cwd=None, check=False, timeout=None):
+def call_failed(r):
+    """The error of a command that failed (a CompletedProcess), with what git or gh said."""
+    return RuntimeError(f"{' '.join(map(str, r.args[:3]))} failed: {git_said(r)}")
+
+
+def run(*cmd, cwd=None, check=False, timeout=None, env=None):
     """timeout: seconds; past it the call and its children are stopped and it raises RuntimeError. Ctrl-C stops them
     too, and goes on as Ctrl-C. The write it was making may have reached the other side all the same: callers read
     the state again, never repeat it at once."""
     watch_step_mark(timeout or 0)
     argv = [str(c) for c in cmd]
     if timeout is None:
-        r = subprocess.run(argv, cwd=cwd, capture_output=True)
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, env=env)
     else:
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **AGENT_GROUP)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **AGENT_GROUP)
         try:
             out_, err_ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -425,7 +437,7 @@ def run(*cmd, cwd=None, check=False, timeout=None):
     # not text=True: its universal newlines split a line git redraws with \r, which git_said keeps whole
     r.stdout, r.stderr = (b.decode(errors="replace").replace("\r\n", "\n") for b in (r.stdout, r.stderr))
     if check and r.returncode != 0:
-        raise RuntimeError(f"{' '.join(map(str, cmd[:3]))} failed: {git_said(r)}")
+        raise call_failed(r)
     return r
 
 
@@ -994,7 +1006,7 @@ def config():
     # no reviewer here: left out, it is DEFAULT_REVIEWER (helper_agent), and review_default_notice tells it apart
     c.read_dict({"runner": {"agent": "claude", "replanner": "", "pass_env": "",
                             "parallel": str(PARALLEL), "review_retries": str(REVIEW_RETRIES),
-                            "review_stop_blocking": str(REVIEW_STOP_BLOCKING), "readiness": READINESS_DEFAULT,
+                            "review_stop_blocking": str(REVIEW_STOP_BLOCKING), **dict.fromkeys(READINESS_KEYS, ""),
                             "checker": "", "review_mode": "agent", "re_review": "delta",
                             "light_review": "docs", "limit_resume": "on", "fallback": ""},
                  "agents": DEFAULT_AGENTS, "check": {}, "board": {}, "share": {},
@@ -1394,14 +1406,42 @@ def git_wait(args):
     return NET_SECONDS * (5 if sub == "clone" else 1) if sub in GIT_NETWORK else None
 
 
-def git_shared(d, *args, check=False):
+def git_shared(d, *args, check=False, env=None):
     """git on one of task-hub's clones or worktrees. With [sandbox] on, the agent can write those, config and hooks
-    included, so git runs as the agent's user: what it set up runs with no more rights than the agent had."""
+    included, so git runs as the agent's user: what it set up runs with no more rights than the agent had.
+    env: variables to set for it, on top of what it gets anyway."""
     wait = git_wait(args)
     if sandbox_mode() == "off":
         refuse_after_user()
-        return run("git", "-C", d, *args, check=check, timeout=wait)
-    return run(*as_agent(["git", "-C", d, *args]), check=check, timeout=wait)
+        return run("git", "-C", d, *args, check=check, timeout=wait, env={**os.environ, **env} if env else None)
+    given = ["env", *(f"{k}={v}" for k, v in env.items())] if env else []  # sudo passes none of ours on
+    return run(*as_agent([*given, "git", "-C", d, *args]), check=check, timeout=wait)
+
+
+# `git config --remove-section` names the file but not why; every other write ends in why: a refusal for another reason
+# (Permission denied, a full disk) must not wait
+CONFIG_LOCKED = r"(?m)could not lock config file .*(: File exists|config)$"
+
+
+def git_config(d, *args, check=False):
+    """git_shared for a call that writes the clone's .git/config: a new branch's upstream, a deleted branch's section.
+    All worktrees of a clone share that file, and git does not wait for its lock: when another git is writing it (another
+    card's run, an agent, a person in a worktree) it refuses at once. So this one, and only this refusal, is tried
+    again for CONFIG_LOCK_SECONDS. The lock is never deleted: it may be another git's. args must be safe to run again
+    after they were refused. LANGUAGE=C: git and the system name the refusal in English, whatever the person's language."""
+    end, pause = time.monotonic() + CONFIG_LOCK_SECONDS, 0.05
+    while True:
+        r = git_shared(d, *args, env={"LANGUAGE": "C"})
+        left = end - time.monotonic()
+        if r.returncode == 0 or left <= 0 or not re.search(CONFIG_LOCKED, r.stderr):
+            break
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.5)
+    if r.returncode != 0:  # its hint (set the upstream by hand) could push the reason itself out of git_said
+        r.stderr = "\n".join(line for line in r.stderr.split("\n") if not line.startswith("hint:"))
+        if check:
+            raise call_failed(r)
+    return r
 
 
 def shared_read(path):
@@ -1545,8 +1585,9 @@ def board(saved_ok=False):
     if missing:
         fail(f"the Project is missing: {', '.join(missing)}",
              f"add them in the Project's settings ({project.get('url', '')}); see docs/setup.md")
-    # optional: `task check` makes Readiness when it is missing, a run's review Review
-    selects = {key: by_name.get(name.lower()) for key, name in (("readiness", READINESS_FIELD), ("review", REVIEW_FIELD))}
+    # optional: `task check` makes Pre-start check when neither of its names is there, a run's review Review
+    selects = {"readiness": by_name.get(READINESS_FIELD_OLD.lower()) or by_name.get(READINESS_FIELD.lower()),
+               "review": by_name.get(REVIEW_FIELD.lower())}
     _board.update(owner=owner, number=number, issues=issues, id=project["id"], url=project.get("url", ""),
                   status_field=status["id"], status_options=options,
                   text_fields={n: by_name[n.lower()]["id"] for n in TEXT_FIELDS},
@@ -1692,7 +1733,7 @@ def tasks(include_done=False, max_age=0):
         t["mentioned"] = mentioned_blockers(content.get("body") or "")
         t["autopilot_off"] = bool(re.search(AUTOPILOT_OFF, content.get("body") or ""))
         t["review_mode"] = goal_setting(content.get("body"), "review", REVIEW_MODES)  # over [runner] review_mode
-        t["readiness_mode"] = goal_setting(content.get("body"), "readiness", READINESS_MODES)  # only stricter (card_readiness)
+        t["readiness_mode"] = goal_readiness(content.get("body"))  # only stricter (card_readiness)
         t["goal_hash"] = goal_hash(content.get("body") or "")  # a readiness verdict counts for this Goal only
         result.append({**load_run(t["id"]), **t})
     statuses = {t["id"]: t["status"] for t in result}
@@ -2182,7 +2223,8 @@ def launch_lock(tid):
 
 @contextlib.contextmanager
 def file_lock(path, wait=False):
-    """An OS file lock on path (POSIX flock, Windows msvcrt.locking); yields False when another process holds it.
+    """An OS file lock on path (POSIX flock, Windows msvcrt.locking); yields False when another process holds it,
+    else the open file: a child given its descriptor (pass_fds) holds the lock on, until it ends too.
     wait: wait for it (on Windows at most about 10 seconds) instead of giving up at once."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
@@ -2196,7 +2238,7 @@ def file_lock(path, wait=False):
         except OSError:
             yield False
             return
-        yield True
+        yield f
 
 
 def set_stage(t, stage):
@@ -2711,7 +2753,7 @@ def ensure_clone(repo):
     if sys.platform == "darwin" and git_shared(d, "config", "--get", "core.precomposeunicode").stdout.strip() != "false":
         # git on macOS reads the names on disk as NFC (git clone sets this): a file the repo tracks under its NFD name
         # then looks untracked, and `add -A` adds it once more under its NFC name. Set on every clone, old ones too
-        git_shared(d, "config", "core.precomposeunicode", "false", check=True)
+        git_config(d, "config", "core.precomposeunicode", "false", check=True)
     git_shared(d, "fetch", "-q", "--prune", "origin", check=True)
     git_shared(d, "remote", "set-head", "origin", "--auto")
     return d
@@ -3111,7 +3153,7 @@ def ensure_worktree(t):
         base = f"origin/{branch}"
     else:
         base = base_ref(t, repo_dir)
-    git_shared(repo_dir, "worktree", "add", "-q", "-B", branch, wt, base, check=True)
+    git_config(repo_dir, "worktree", "add", "-q", "-B", branch, wt, base, check=True)
     t["worktree"] = str(wt)
     save_run(t)  # env files, Issue reads, or herdr may fail next: keep ownership for retries and cleanup
     ensure_internal_excludes(wt)
@@ -3207,12 +3249,13 @@ def start_run(t, status=""):
         start_logged(cmd, here, t["log"])
 
 
-def start_logged(cmd, cwd, log_path):
-    """Start a run in the background, its output appended to its log, outliving the command that starts it."""
+def start_logged(cmd, cwd, log_path, keep=()):
+    """Start a run in the background, its output appended to its log, outliving the command that starts it. keep: the
+    open file descriptors it gets too (a lock it goes on holding)."""
     with open(log_path, "ab") as log:
         start = lambda flags: subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
                                                stderr=subprocess.STDOUT, env=run_env(TASK_RUN_LOGGED="1"),
-                                               **flags)
+                                               pass_fds=keep, **flags)
         try:  # Windows: out of the watch's Task Scheduler job, so stopping the watch leaves the run going
             return start({"creationflags": DETACHED["creationflags"] | subprocess.CREATE_BREAKAWAY_FROM_JOB}
                          if WINDOWS else DETACHED)
@@ -5221,7 +5264,7 @@ def run_replan(t, report, say, usage=None):
     return decision
 
 
-# ---------- readiness: `task check`, the Goldfish's GO / NO-GO on a Goal before it starts (docs/task-format.md) ----------
+# ---------- the pre-start check: `task check`, the Goldfish's GO / NO-GO on a Goal (docs/task-format.md) ----------
 
 def goal_hash(body):
     """The Goal a readiness verdict was given for: 16 hex characters of the SHA-256 of the Issue body, its line ends
@@ -5260,7 +5303,7 @@ class ReadinessResult:
         self.additions = none_text(section(self.markdown, "Goal additions"))
         self.why = blocked
         if not blocked and said not in READINESS_VERDICTS:
-            self.why = f"the readiness agent wrote no verdict GO or NO-GO (it wrote {said or 'none'})"
+            self.why = f"the last Goldfish wrote no verdict GO or NO-GO (it wrote {said or 'none'})"
         if self.why:
             self.verdict = "blocked"
         elif said == "NO-GO" and not self.blocking and self.minor:  # nothing blocking: what it lists can wait
@@ -5272,7 +5315,7 @@ class ReadinessResult:
 
     def comment(self, tid, hash_, about, comprehension=""):
         """The Issue comment: READINESS_MARK, then the two lines task-hub reads back (parse_readiness), then the rest."""
-        parts = [f"{READINESS_MARK}\nVerdict: {self.verdict}\nGoal: {hash_}", "## Readiness", about]
+        parts = [f"{READINESS_MARK}\nVerdict: {self.verdict}\nGoal: {hash_}", f"## {READINESS_FIELD}", about]
         if self.why:
             return "\n\n".join(parts + [f"Blocked: {self.why}.", f"Fix that, then run `task check {tid}` again."])
         parts += [self.summary] * bool(self.summary)
@@ -5321,12 +5364,21 @@ def latest_readiness_comment(comments):
 
 
 def readiness_mode():
-    """[runner] readiness: off, warn (READINESS_DEFAULT), or require."""
-    mode = config()["runner"].get("readiness", "").strip().lower() or READINESS_DEFAULT
+    """[runner] pre_start_check, or its earlier name readiness: off, warn (READINESS_DEFAULT), or require."""
+    set_ = {key: config()["runner"].get(key, "").strip().lower() for key in READINESS_KEYS}
+    key = next((k for k in READINESS_KEYS if set_[k]), READINESS_KEYS[0])
+    mode = set_[key] or READINESS_DEFAULT
     if mode not in READINESS_MODES:
-        fail(f"[runner] readiness must be off, warn or require; got {mode!r}",
+        fail(f"[runner] {key} must be off, warn or require; got {mode!r}",
              f"fix it in {home(CONFIG)} (see docs/task-format.md)")
     return mode
+
+
+def goal_readiness(body):
+    """The mode a Goal asks for itself: its `Pre-start check:` line or, under the earlier name, its `Readiness:` line,
+    the stricter of the two when it has both; "" with neither."""
+    return max(("", *(goal_setting(body, key, READINESS_MODES) for key in READINESS_LINES)),
+               key=("", *READINESS_MODES).index)
 
 
 def readiness_cards():
@@ -5345,7 +5397,8 @@ def note_readiness(tid, entry):
 
 READINESS_WHY = {"NO-GO": "its Goal got NO-GO", "blocked": "its last check was blocked",
                  "stale": "its Goal changed since its last check", "none": "its Goal was never checked",
-                 "unknown": "its readiness was not read on this machine yet"}
+                 "unknown": "its pre-start check was not read on this machine yet"}
+READINESS_SHOWN = {"none": "not checked", "stale": "goal changed"}  # `task list`'s words for readiness_of; others as is
 
 
 def readiness_of(t, entry):
@@ -5362,12 +5415,12 @@ def readiness_of(t, entry):
 
 
 def readiness_gate(board_, mode, repos=(), read=True, errors=None):
-    """[runner] readiness on the board just read. Each Ready card's readiness goes into t["readiness"], and that of
+    """[runner] pre_start_check on the board just read. Each Ready card's readiness goes into t["readiness"], and that of
     the Backlog cards of autopilot's repos: with require, a card without a GO for its current Goal then waits, the
     reason in its waits_for as a blocker's would be, so it is neither started nor moved to Ready.
     read: the Issue's comments and labels are read (one call) when the card's Goal or the card itself changed since
     the last read (`task`, `task watch`); False for the read-only `task list`, which shows what was last read.
-    A card's own `Readiness:` line (t["readiness_mode"]) can only make [runner] readiness stricter (card_readiness).
+    A card's own line (t["readiness_mode"]) can only make [runner] pre_start_check stricter (card_readiness).
     Off: nothing is read, and nothing changes. task-hub never moves a card for its readiness."""
     if all(card_readiness(t, mode) == "off" for t in board_):
         return
@@ -5384,25 +5437,27 @@ def readiness_gate(board_, mode, repos=(), read=True, errors=None):
                 i = issue(t)
             except RuntimeError as e:  # unknown until the next check reads it: never a GO meanwhile
                 if errors is not None:
-                    errors.append({"id": t["id"], "error": f"readiness: {e}"})
+                    errors.append({"id": t["id"], "error": f"pre-start check: {e}"})
             else:
                 entry = {"read": key, "research": i["research"], "verdict": i["readiness"].get("verdict", ""),
                          "hash": i["readiness"].get("hash", "")}
                 note_readiness(t["id"], entry)
         t["readiness"] = readiness_of(t, entry)
         if card_readiness(t, mode) == "require" and t["readiness"] not in ("GO", "research"):
-            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], f"readiness: {READINESS_WHY[t['readiness']]} "
-                                                                     f"(`task check {t['id']}`)"]))
+            why = f"pre-start check: {READINESS_WHY[t['readiness']]} (`task check {t['id']}`)"
+            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], why]))
 
 
 def card_readiness(t, mode):
-    """The card's readiness mode: the stricter of its Goal's `Readiness:` line and mode ([runner] readiness). A line
-    only tightens the gate: anyone who can edit the Issue could otherwise take a card past `require` (decision 44)."""
+    """The card's readiness mode: the stricter of its Goal's line (goal_readiness) and mode ([runner]
+    pre_start_check). A line only tightens the gate: anyone who can edit the Issue could otherwise take a card past
+    `require` (decision 44)."""
     return max(t.get("readiness_mode") or mode, mode, key=READINESS_MODES.index)
 
 
 def set_readiness(t, verdict):
-    """The card's Readiness field: GO or NO-GO, cleared for a blocked check."""
+    """The card's Pre-start check field (Readiness on a Project that has that one): GO or NO-GO, cleared for a
+    blocked check."""
     set_select(t, "readiness", READINESS_FIELD, READINESS_VERDICTS, verdict)
 
 
@@ -5418,12 +5473,16 @@ def set_select(t, key, name, options, value):
     made, with all options, when the Project has none; one of another type, or without the option, is the human's
     to fix."""
     b = board()
+    if not b.get(key):  # read again: `task check` read the Project minutes ago, and another machine may have made it
+        forget_board()
+        b = board()
     if not b.get(key):
         gh("project", "field-create", b["number"], "--owner", b["owner"], "--name", name,
            "--data-type", "SINGLE_SELECT", "--single-select-options", ",".join(options))
         forget_board()
         b = board()
     field = b.get(key) or {}
+    name = field.get("name") or name
     if field.get("type") != "SINGLE_SELECT":
         raise RuntimeError(f'the Project\'s "{name}" field is {field.get("type") or "missing"}, not a '
                            f"single select with the options {', '.join(options)}")
@@ -5564,8 +5623,8 @@ def readiness_check(t, goal, agent, repo_dir, ref, say, usage):
 
 def cmd_check(a):
     """`task check <id>`: Goldfish read only the card's Goal and its repository's base branch, and say GO or NO-GO.
-    The verdict goes on the Issue (READINESS_MARK) and in the Project's Readiness field; --no-write prints it and
-    writes nothing (any card: past cards for a trial, with --ref at the commit before their change)."""
+    The verdict goes on the Issue (READINESS_MARK) and in the Project's Pre-start check field; --no-write prints
+    it and writes nothing (any card: past cards for a trial, with --ref at the commit before their change)."""
     t = get(a["id"])
     write = not a["no_write"]
     if (a["goal_file"] or a["ref"]) and write:  # a verdict on the Issue is for its Goal at the base branch only
@@ -5638,7 +5697,8 @@ def cmd_check(a):
     out("check:", f"  id: {t['id']}", f"  verdict: {result.verdict}", f"  goal: {hash_}",
         f"  blocking: {len(result.blocking)}", f"  minor: {len(result.minor)}", f"  used: {q(spent)}",
         f"  log: {home(log)}", *([f"  why: {q(result.why)}"] if result.why else []),
-        f"  written: {'comment on the Issue, Readiness field' if write else 'nothing (--no-write)'}",
+        "  written: " + (f"comment on the Issue, {board()['readiness']['name']} field" if write else
+                         "nothing (--no-write)"),
         *(["comment:", body] if not write else []),
         "help[1]:", "  " + ("NO-GO: add what the blocking findings need to the Goal, then check again; moving the card "
                             "is yours to decide" if result.verdict == "NO-GO" else
@@ -5979,7 +6039,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     if ahead and sandbox_mode() != "off":
         # the agent's user pushes with its own GitHub sign-in; what reached GitHub is then read from GitHub, never
         # from the git the agent could have set up (decision 28)
-        git_shared(wt, "push", "-q", "-u", "origin", f"HEAD:{t['branch']}", check=True)
+        push_branch(wt, t["branch"], say)
         ahead = (branch_compare(t, base) or {}).get("ahead_by", 0) > 0
 
     # the Watchdog stopped the last agent, after its one resume (run_worker); `interrupted` stays "silent" after a
@@ -5999,7 +6059,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
     head = ""
     if ahead:
         if sandbox_mode() == "off":
-            git_shared(wt, "push", "-q", "-u", "origin", f"HEAD:{t['branch']}", check=True)
+            push_branch(wt, t["branch"], say)
         head = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
         body, kept_pr = fit_report(t, parsed, lambda p: p.pr_body(t))
         if kept_pr:
@@ -6020,6 +6080,19 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         say(f"== could not set the Project's {REVIEW_FIELD} field: {e}")
     set_status(t, status, reason=parsed.blocked, digest_=digest(report=body), sha=head if status == IN_REVIEW else "")
     return status
+
+
+def push_branch(wt, branch, say):
+    """Push the worktree's HEAD to the task's branch and make that its upstream, for a person's `git push` and `git
+    status` there. Not `git push -u`: it writes the clone's config each time, and when another git has it locked it
+    exits 0 with the old upstream (the base). Here only the write is tried again, not the push, and only when needed."""
+    git_shared(wt, "push", "-q", "origin", f"HEAD:{branch}", check=True)
+    if git_shared(wt, "rev-parse", "--symbolic-full-name", "@{u}").stdout.strip() == f"refs/remotes/origin/{branch}" \
+            or git_shared(wt, "symbolic-ref", "-q", "HEAD").returncode != 0:  # on no branch: nothing to set, as push -u
+        return
+    r = git_config(wt, "branch", "-q", f"--set-upstream-to=origin/{branch}")
+    if r.returncode != 0:  # what the card asked for is pushed: it goes on
+        say(f"== pushed, but could not set origin/{branch} as the branch's upstream: {git_said(r)}")
 
 
 def upsert_pr(t, body, draft, base):
@@ -6179,6 +6252,9 @@ def cleanup(t):
         git_shared(repo, "branch", "-D", t["branch"])
         if git_shared(repo, "rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}").returncode == 0:
             return f"branch {t['branch']} could not be deleted"
+        # git deletes the branch and exits 0 even when the config was locked: then its section is still there
+        if git_shared(repo, "config", "--get-regexp", rf"^branch\.{t['branch']}\.").returncode == 0:
+            git_config(repo, "config", "--remove-section", f"branch.{t['branch']}")
     (ASKED / f"{t['id']}.json").unlink(missing_ok=True)
     shutil.rmtree(commands_dir(t), ignore_errors=True)
     (RUNS / f"{t['id']}.json").unlink(missing_ok=True)
@@ -6403,7 +6479,7 @@ def merge_config():
     """[merge]: queue (off by default), prefix (fix In review PRs that conflict before anyone approves them), checks
     (all, or only the required ones), ci_minutes (how long to wait for them), rerun (run a commit's failed checks again
     once before blocking, or not), revert (watch the base's CI after each merge, on by default), resume (when a paused
-    queue goes on: green, or only ack). A bad value stops before anything changes."""
+    queue goes on: green, or only ack), local (local_ci_config). A bad value stops before anything changes."""
     m = config()["merge"]
 
     def switch(key, default="off"):
@@ -6427,13 +6503,41 @@ def merge_config():
         fail(f"[merge] rerun must be 0 or 1; got {rerun!r}",
              f"fix it in {home(CONFIG)} (default {MERGE_RERUNS}: run a commit's failed checks again once; 0: never)")
     return {"queue": switch("queue"), "prefix": switch("prefix"), "required": checks == "required",
-            "ci_seconds": int(minutes) * 60, "rerun": int(rerun), "revert": switch("revert", "on"), "resume": resume}
+            "ci_seconds": int(minutes) * 60, "rerun": int(rerun), "revert": switch("revert", "on"), "resume": resume,
+            "local": local_ci_config(m)}
+
+
+def local_ci_config(m):
+    """{repo, in lower case: {command, workflow, check, seconds}} for the repos whose PRs this machine may test itself
+    when GitHub has no runner for them: [merge] <repo>.local_ci (the command), <repo>.local_ci_check (the one check it
+    stands in for, as workflow/check: two workflows often have a check of the same name) and local_ci_minutes."""
+    found = {}
+    for key, command in m.items():  # configparser gives the names in lower case
+        if not key.endswith(".local_ci") or not command.strip():
+            continue
+        repo = key.removesuffix(".local_ci")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            fail(f"[merge] takes <owner>/<repo>.local_ci; got {key!r}", f"fix it in {home(CONFIG)} (docs/operations.md)")
+        workflow, _, check = (x.strip() for x in m.get(f"{repo}.local_ci_check", "").partition("/"))
+        if not workflow or not check:
+            fail(f"[merge] {repo}.local_ci needs {repo}.local_ci_check: the check it stands in for",
+                 f"set  [merge]  {repo}.local_ci_check = <workflow>/<check>  in {home(CONFIG)}, for example macos/test")
+        found[repo] = {"command": command.strip(), "workflow": workflow, "check": check}
+    minutes = m.get("local_ci_minutes", "").strip() or str(LOCAL_CI_MINUTES)
+    if not re.fullmatch(r"\d+", minutes) or int(minutes) < 1:
+        fail(f"[merge] local_ci_minutes must be a whole number, 1 or more; got {minutes!r}",
+             f"fix it in {home(CONFIG)} (default {LOCAL_CI_MINUTES})")
+    if found and (WINDOWS or sandbox_mode() != "off"):
+        fail("[merge] <repo>.local_ci works on macOS and Linux only, with [sandbox] mode = off",
+             f"take the .local_ci lines out of {home(CONFIG)}: the queue then waits for GitHub alone")
+    return {repo: {**x, "seconds": LOCAL_CI_SECONDS or int(minutes) * 60} for repo, x in found.items()}
 
 
 def read_queue():
-    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner}; none when the file
+    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci}; none when the file
     is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
-    checks. no_runner: the cancelled checks that never got a runner (no_runner_of)."""
+    checks. no_runner: the cancelled checks that never got a runner (no_runner_of). local_ci: this machine's own test
+    of a commit (local_ci)."""
     q = read_json(MERGE_QUEUE).get("queue")
     return [e for e in q if isinstance(e, dict) and e.get("id") and e.get("pr")] if isinstance(q, list) else []
 
@@ -6497,11 +6601,12 @@ def pr_view(url):
                    "url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus")
 
 
-def pr_checks(url, required):
-    """The PR's checks as [{name, bucket, link}] (bucket: pass, fail, pending, skipping or cancel); [] when it has none."""
+def pr_checks(url, required, workflow=False):
+    """The PR's checks as [{name, bucket, link}] (bucket: pass, fail, pending, skipping or cancel); [] when it has none.
+    workflow: each one's workflow too."""
     try:
-        r = run(GH, "pr", "checks", url, *(["--required"] if required else []), "--json", "name,bucket,link",
-                timeout=NET_SECONDS)
+        r = run(GH, "pr", "checks", url, *(["--required"] if required else []), "--json",
+                "name,bucket,link" + (",workflow" if workflow else ""), timeout=NET_SECONDS)
     except FileNotFoundError:
         raise RuntimeError(f"gh not found ({GH})") from None
     if r.stdout.strip():  # it exits 8 while one is pending and 1 when one failed: the JSON says which
@@ -6528,7 +6633,7 @@ def merge_worktree(t, head):
     wt = Path(t.get("worktree") or DATA / "worktrees" / t["id"])
     if not (wt / ".git").exists():  # the task ran on another machine, or its worktree was removed
         git_shared(repo_dir, "worktree", "prune")
-        git_shared(repo_dir, "worktree", "add", "-q", "-B", head, wt, f"origin/{head}", check=True)
+        git_config(repo_dir, "worktree", "add", "-q", "-B", head, wt, f"origin/{head}", check=True)
         t.update(worktree=str(wt), branch=head)
         save_run(t)  # cleanup removes it with the card
         ensure_internal_excludes(wt)
@@ -6589,6 +6694,7 @@ def merge_queue(open_, settings, lines, changed, errors):
             return
         revert_watch(settings, lines, errors)  # before the merges below: a merge made now is first looked at next time
         state = read_merge_state()
+        local_ci_sweep(state["queue"])
         heads = {}
         for e in state["queue"]:
             heads.setdefault(e["repo"].lower(), e)
@@ -6638,9 +6744,13 @@ def merge_step(t, e, column, settings):
     if pr.get("isDraft"):
         return merge_block(t, e, f"its PR is a draft: {e['pr']}")
     t["pr"] = e["pr"]
-    if e.get("step") == "ci":
-        return merge_ci(t, e, pr, settings)
-    return merge_update(t, e, pr, settings)
+    line = merge_ci(t, e, pr, settings) if e.get("step") == "ci" else merge_update(t, e, pr, settings)
+    local = local_ci_of(e, pr["headRefOid"])
+    if local.get("state") == "running":
+        line += f"; testing {local['sha'][:7]} on this machine meanwhile ({local_ci_minutes(local)} min)"
+    if t.get("local_ci_error"):
+        line += f"; its test on this machine: {t['local_ci_error']}"
+    return line
 
 
 def merge_update(t, e, pr, settings):
@@ -6715,35 +6825,58 @@ def git_said(r, limit=300):
 
 def merge_ci(t, e, pr, settings):
     """Wait for the PR's checks, then merge it when GitHub says it can."""
-    checks = pr_checks(e["pr"], settings["required"])
-    failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+    mine, here, tested = settings["local"].get(e["repo"].lower()), "", False
+    checks = pr_checks(e["pr"], settings["required"], workflow=bool(mine))
     waited, limit = seconds_since(e.get("since") or now()), settings["ci_seconds"]
+    state = pr.get("mergeStateStatus") or ""
+    if mine:
+        try:
+            here = local_ci(t, e, pr, mine, checks, waited < limit)
+        except (RuntimeError, OSError) as err:  # GitHub's own CI goes on whatever happens here
+            t["local_ci_error"] = str(err)
+        if here == "update":
+            return f"{pr['baseRefName']} moved on; merging it in at the next check"
+        if here == "passed" and state != "BLOCKED":  # BLOCKED: a rule of the branch may want GitHub's own check
+            tested = any(local_ci_check(mine, c) and c.get("bucket") != "pass" for c in checks)
+            checks = [{**c, "bucket": "pass"} if local_ci_check(mine, c) else c for c in checks]
+    elif e.get("local_ci"):  # taken out of the config: its process stops by itself
+        queue_set(e, local_ci={})
+    in_time = waited < limit or here == "running"  # the test here has a time limit of its own
+    failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
     pending = [c.get("name") or "?" for c in checks if c.get("bucket") == "pending"]
     if failed:
-        return ci_failed(t, e, pr, settings, failed, checks, waited < limit)
+        return ci_failed(t, e, pr, settings, failed, checks, in_time)
     pushed = git_shared(clone_dir(t["repo"]), "log", "-1", "--format=%ct", pr["headRefOid"]).stdout.strip()
     if not checks and pushed.isdigit() and time.time() - int(pushed) < CHECKS_GRACE:
         pending = ["(none reported yet)"]  # just pushed: GitHub may not have started them
     if pending:
-        if waited >= limit:
-            return merge_block(t, e, f"its checks did not finish in {limit // 60} min: {', '.join(pending)}")
+        if not in_time:
+            return merge_block(t, e, f"its checks did not finish in {limit // 60} min: {', '.join(pending)}"
+                               + local_ci_said(e, pr["headRefOid"]))
         ci_wait(t, e, pr, f"waiting for {', '.join(pending)}")
         return f"waiting for its checks: {', '.join(pending)}"
     if checks and rerun_of(e).get("sha") == pr["headRefOid"]:  # none failed or runs: the ones run again passed
         rerun_result(t, e, "passed")
-    state = pr.get("mergeStateStatus") or ""
     if pr.get("mergeable") == "CONFLICTING" or state in ("DIRTY", "BEHIND"):  # the base moved on meanwhile
         queue_set(e, step="update")
         return f"{pr['baseRefName']} moved on; merging it in at the next check"
     # [merge] checks = required: the required ones all passed above, so the ones still running or failed are not
-    # required, and GitHub merges an UNSTABLE PR
-    if state in MERGE_READY or (state == "UNSTABLE" and settings["required"]):
+    # required, and GitHub merges an UNSTABLE PR. tested: every check passed but the one tested on this machine
+    if state in MERGE_READY or (state == "UNSTABLE" and (settings["required"] or tested)):
         # only the commit whose checks passed: a push since then waits for its own
-        gh("pr", "merge", e["pr"], "--merge", "--match-head-commit", pr["headRefOid"])
+        try:
+            gh("pr", "merge", e["pr"], "--merge", "--match-head-commit", pr["headRefOid"])
+        except RuntimeError as err:
+            # no answer, or GitHub is down: the same step again. A refusal is never worked around: GitHub's CI decides
+            if not tested or isinstance(err, NetTimeout) or re.search(r"HTTP 5\d\d", str(err)):
+                raise
+            local_ci_set(e, state="refused", why=f"GitHub refused the merge: {err}")
+            return f"GitHub refused the merge of a commit tested on this machine ({err}); waiting for its own CI"
         queue_drop(t["id"])
         if settings["revert"]:
             watch_merge(t, e, pr)
-        emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue")
+        emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue"
+             + (f"; {mine['workflow']}/{mine['check']} was tested on this machine" if tested else ""))
         close_merged(t, {"merged": True, "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]}})
         return f"merged {e['pr']}"
     if state == "UNSTABLE" and waited < limit:
@@ -6847,6 +6980,8 @@ def ci_no_runner(t, e, pr, settings, stalled, checks, in_time):
     """Checks no runner took: they say nothing about the PR, so run them again whatever [merge] rerun says, up to
     NO_RUNNER_RERUNS times per run; then block, for the human to look at GitHub's runners."""
     known, sha = no_runner_of(e), pr["headRefOid"]
+    here = local_ci_of(e, sha).get("state")
+    running = here == "running"
     names = ", ".join(c.get("name") or "?" for c in stalled)
     links = ", ".join(c["link"] for c in stalled[:3])
     fresh = [c["link"] for c in stalled if c["link"] not in known["rerun"]]
@@ -6854,16 +6989,23 @@ def ci_no_runner(t, e, pr, settings, stalled, checks, in_time):
         if in_time:
             return "waiting for its checks to run again (GitHub had no runner)"
         return merge_block(t, e, f"GitHub had no runner for {names}, and it did not run again in "
-                                 f"{settings['ci_seconds'] // 60} min: {links}")
+                                 f"{settings['ci_seconds'] // 60} min: {links}{local_ci_said(e, sha)}")
     ids = list(dict.fromkeys(ACTIONS_RUN.match(link)[1] for link in fresh))
     if any(known["runs"].get(i, 0) >= NO_RUNNER_RERUNS for i in ids):
+        # the test on this machine can still pass, or did, and GitHub may only want the checks still running
+        if running or in_time and (here == "waiting" or here == "passed" and any(
+                c.get("bucket") == "pending" for c in checks)):
+            return f"GitHub had no runner for {names}, {NO_RUNNER_RERUNS} reruns included; waiting for " + (
+                "the other checks" if here == "passed" else "the test on this machine")
         return merge_block(t, e, f"GitHub had no runner for {names}, {NO_RUNNER_RERUNS} reruns included; "
-                                 f"it never ran: {links}")
+                                 f"it never ran: {links}{local_ci_said(e, sha)}")
     said = f"GitHub had no runner for {names}: {links}"
     if waits := rerun_waits(t, e, pr, settings, ids, checks, in_time, said):
         return waits
     if why := merge_rerun(e["repo"], ids):
-        return merge_block(t, e, f"{said}; {why}")
+        if running:  # asked again at the next check: the test on this machine can pass meanwhile
+            return f"GitHub had no runner for {names}, and {why}; waiting for the test on this machine"
+        return merge_block(t, e, f"{said}; {why}{local_ci_said(e, sha)}")
     known, times = ran_again(e, fresh, ids)
     queue_set(e, no_runner=known, since=now())  # the new attempt gets its own ci_minutes
     again = f"running it again ({times} of {NO_RUNNER_RERUNS})"
@@ -6973,6 +7115,429 @@ def ci_wait(t, e, pr, reason):
     if e.get("ci_wait") != pr["headRefOid"]:
         queue_set(e, ci_wait=pr["headRefOid"])
         emit(t, "ci-wait", pr=e["pr"], reason=reason)
+
+
+# ---------- local CI: the first PR tested on this machine when GitHub had no runner for it (designs/local-ci.md) ----------
+
+LOCAL_CI = STATE / "local-ci"  # <key>.json: one test here, and its result
+LOCAL_CI_LOCK = STATE / "local-ci.lock"  # held by the one `task _local-ci` of this machine; its key is in it
+LOCAL_CI_SECONDS = float(os.environ.get("TASK_LOCAL_CI_SECONDS") or 0)  # tests: a time limit of seconds
+LOCAL_CI_STARTS = 2  # a test whose process is gone without a result (a restart of the machine) starts again once
+LOCAL_CI_COMMENTS = 5  # checks in a row that could not write the result on the PR: then the result does not count
+LOCAL_CI_MARK = "TASK_HUB_LOCAL_CI"  # in the environment of the tests and of all they start: a new value each time
+# what the tests get of the environment, by name: a token is left out whatever it is called
+LOCAL_CI_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "LANG", "LANGUAGE", "DEVELOPER_DIR",
+                "SDKROOT", "CARGO_HOME", "RUSTUP_HOME", "__CF_USER_TEXT_ENCODING")
+# a change of these changes what CI checks: only GitHub's CI, which has the workflow's own steps, can say it is right
+LOCAL_CI_NEVER = (".github/", "tests/ci/")
+# the last such line of the output has the counts: tests/ci/local.py's, and pytest's
+LOCAL_CI_COUNT = re.compile(r"\b(\d+) (passed|failed|skipped)\b")
+
+
+def local_ci_of(e, sha):
+    """The entry's record of this machine's test of the commit sha: {sha, base, key, state, starts, started, why};
+    {} without one. state: waiting (another test runs here), running, passed, failed, or why it does not count: off
+    (a PR that is not tested here), github (GitHub ran the check), moved (the base went on), refused (the merge)."""
+    known = e.get("local_ci")
+    return known if isinstance(known, dict) and known.get("sha") == sha else {}
+
+
+def local_ci_set(e, **changes):
+    queue_set(e, local_ci={**(e.get("local_ci") or {}), **changes})
+
+
+def local_ci_check(mine, c):
+    """Whether the check c is the one this machine's test stands in for."""
+    return (c.get("workflow"), c.get("name")) == (mine["workflow"], mine["check"])
+
+
+def local_ci_minutes(known):
+    return int(seconds_since(known.get("started") or now()) // 60)
+
+
+def local_ci(t, e, pr, mine, checks, in_time):
+    """This machine's own test of the PR's commit, beside GitHub's reruns: starts it once GitHub had no runner for the
+    check it stands in for, and reads how it came out. "passed": that check counts as passed; "running"; "update": the
+    base went on, so it is merged in first; "": nothing to go by here, GitHub decides."""
+    sha, base = pr["headRefOid"], pr["baseRefName"]
+    known = local_ci_of(e, sha)
+    if e.get("local_ci") and not known:  # a new commit: what was tested is not what would be merged
+        queue_set(e, local_ci={})
+    stalled = [c for c in checks if local_ci_check(mine, c) and no_runner_check(e, c, in_time)]
+    if any(local_ci_check(mine, c) and c.get("bucket") != "pending" and c not in stalled for c in checks):
+        if known and known.get("state") != "github":  # it ran there: passed or failed, that is the check's result
+            local_ci_set(e, state="github", why="the check ran on GitHub")
+        return ""
+    if not known and not stalled or known.get("state") in ("off", "failed", "github", "refused"):
+        return ""
+    # it did run on this commit and failed, before the rerun that got no runner (ci_failed): that failure stands
+    failed = {(c.get("name"), (ACTIONS_RUN.match(c.get("link") or "") or [None, None])[1])
+              for c in rerun_of(e).get("checks") or [] if rerun_of(e).get("sha") == sha}
+    if not known and any((c.get("name"), ACTIONS_RUN.match(c["link"])[1]) in failed for c in stalled):
+        return ""
+    if known.get("state") in ("running", "passed") and local_ci_tip(e["repo"], base) != known.get("base"):
+        local_ci_set(e, state="moved", why=f"{base} moved on")
+    # cancelled just now, not one GitHub still lists after its rerun began: nothing of this commit runs there
+    fresh = any(c["link"] not in no_runner_of(e)["rerun"] for c in stalled)
+    state = local_ci_of(e, sha).get("state")
+    if state == "running":
+        state = local_ci_result(t, e, pr, mine)
+    if state in (None, "waiting", "again"):
+        if any(c.get("bucket") in ("fail", "cancel") and not no_runner_check(e, c, in_time) for c in checks):
+            return ""  # another check did fail: that one first
+        state = local_ci_start(t, e, pr, mine)
+    if state == "moved" and fresh:
+        queue_set(e, step="update", local_ci={})
+        return "update"
+    return state if state in ("passed", "running") else ""
+
+
+def local_ci_tip(repo, base):
+    """The base's newest commit on GitHub now."""
+    return gh_json("api", f"repos/{repo}/git/ref/heads/{quote(base, safe='/')}")["object"]["sha"]
+
+
+def local_ci_start(t, e, pr, mine):
+    """Start the test of the PR's commit, when it may run here; the entry's new state."""
+    sha, base, known = pr["headRefOid"], pr["baseRefName"], local_ci_of(e, pr["headRefOid"])
+
+    def settle(state, why):
+        if (known.get("state"), known.get("why")) != (state, why):
+            queue_set(e, local_ci={"sha": sha, "starts": known.get("starts", 0), "state": state, "why": why})
+        return state
+
+    with file_lock(LOCAL_CI_LOCK) as lock:
+        if not lock:
+            return settle("waiting", "another PR is being tested on this machine")
+        if why := local_ci_refused(t, e, pr):
+            return settle("off", why)
+        repo_dir = ensure_clone(t["repo"])  # fetches: the commit, and the base as it is now
+        tip = git_shared(repo_dir, "rev-parse", f"origin/{base}", check=True).stdout.strip()
+        r = git_shared(repo_dir, "merge-base", "--is-ancestor", tip, sha)
+        if r.returncode == 1:
+            return settle("moved", f"{base} moved on")
+        if r.returncode:
+            raise RuntimeError(f"cannot read {sha[:7]} in {home(repo_dir)}: {git_said(r)}")
+        # both sides of a rename: a file moved out of .github/ changes it too
+        changed = git_shared(repo_dir, "diff", "--name-only", "--no-renames", "-z", tip, sha, check=True).stdout
+        if touched := next((f for f in changed.split("\0") if f.lower().startswith(LOCAL_CI_NEVER)), ""):
+            return settle("off", f"it changes {touched}, which says what CI runs")
+        key = f"{t['id']}-{sha[:12]}-{os.urandom(4).hex()}"
+        wt = DATA / "worktrees" / f"local-ci-{key}"
+        if re.search(r"\s", str(wt)):
+            return settle("off", f"there is a space in the path of its folder ({home(wt)}), which tests often cannot take")
+        log = LOGS / f"local-ci-{t['id']}.log"
+        for d in (LOCAL_CI, LOGS):
+            d.mkdir(parents=True, exist_ok=True)
+        log.write_bytes(b"")  # one log per card: the last test's
+        write_atomic(LOCAL_CI / f"{key}.json", json.dumps({
+            "key": key, "mark": os.urandom(16).hex(), "id": t["id"], "repo": t["repo"], "pr": e["pr"], "sha": sha,
+            "base": tip, "command": mine["command"], "seconds": mine["seconds"], "worktree": str(wt), "log": str(log),
+            "started": now()}, indent=1))
+        starts = known.get("starts", 0) + 1
+        queue_set(e, local_ci={"sha": sha, "base": tip, "key": key, "state": "running", "starts": starts,
+                               "started": now()})  # before it starts: it stops when the queue does not name it
+        lock.truncate(0)
+        lock.write(key)
+        lock.flush()
+        # it gets the lock with its descriptor: no moment between this process and that one without its holder
+        start_logged([sys.executable, str(BIN), "_local-ci", key], DATA, log, keep=(lock.fileno(),))
+    if starts == 1:
+        emit(t, "local-ci-start", pr=e["pr"], sha=sha, reason=f"GitHub had no runner for {mine['workflow']}/"
+             f"{mine['check']} on {sha[:7]}; testing it on this machine")
+    return "running"
+
+
+def local_ci_refused(t, e, pr):
+    """Why the PR is not tested here; "" when it may be. It runs the PR's code as you: only a card's own branch, in the
+    repository itself, in a PR you opened. What GitHub does not say counts against it."""
+    pull = gh_json("api", f"repos/{e['repo']}/pulls/{e['pr'].rsplit('/', 1)[1]}") or {}
+    head = pull.get("head") or {}
+    if ((head.get("repo") or {}).get("full_name") or "").lower() != e["repo"].lower() \
+            or (t.get("repo") or "").lower() != e["repo"].lower():
+        return "its branch is not in the repository itself (a fork)"
+    if head.get("ref") != f"task/{t['id']}" or pr["headRefName"] != head["ref"]:
+        return f"its branch is not task/{t['id']}, the card's own"
+    if not (author := (pull.get("user") or {}).get("login")) or author.lower() != signed_in().lower():
+        return "someone else opened it"
+    return ""
+
+
+def local_ci_alive(key):
+    """Whether the test of this key still runs: its process holds the lock, and no other one's key is in it."""
+    with file_lock(LOCAL_CI_LOCK) as lock:
+        return not lock and LOCAL_CI_LOCK.read_text() == key
+
+
+def local_ci_result(t, e, pr, mine):
+    """How the entry's test came out, once it has: written on the PR, in the events and in the entry, each once.
+    "running" while it is not known (or not written yet), "again" when its process went without a result."""
+    known = local_ci_of(e, pr["headRefOid"])
+    path = LOCAL_CI / f"{known['key']}.json"
+    rec = read_json(path)
+    if not rec.get("result"):
+        if local_ci_alive(known["key"]):
+            return "running"
+        rec = read_json(path)  # it may have written its result and ended in between
+    if not rec.get("result"):
+        if rec:
+            local_ci_clean(rec)
+        if known.get("starts", 0) < LOCAL_CI_STARTS:
+            return "again"
+        rec = {**rec, "sha": known["sha"], "command": mine["command"], "result": "failed",
+               "why": "its process was gone before it finished, twice"}
+    try:
+        local_ci_comment(e, rec, mine, known.get("started") or now())
+    except RuntimeError as err:  # GitHub's own CI goes on meanwhile: never an error that stops this check
+        tries = known.get("comments", 0) + 1
+        if tries < LOCAL_CI_COMMENTS:
+            local_ci_set(e, comments=tries, why=f"could not write the result on the PR yet: {err}")
+            return "running"
+        local_ci_set(e, state="off", why=f"could not write the result on the PR: {err}")
+        return "off"
+    said = local_ci_summary(rec)
+    local_ci_set(e, state=rec["result"], why=said)
+    emit(t, f"local-ci-{rec['result']}", pr=e["pr"], sha=rec["sha"], tests=rec.get("tests"),
+         reason=f"{rec['sha'][:7]} {rec['result']} on this machine: {said}"
+                + ("" if rec["result"] == "passed" else "; waiting for GitHub's own CI"))
+    return rec["result"]
+
+
+def local_ci_counts(rec):
+    counts = rec.get("counts") or {}
+    return ", ".join(f"{counts[k]} {k}" for k in ("passed", "failed", "skipped") if k in counts)
+
+
+def local_ci_summary(rec):
+    """The result in one line: why it failed or the failed tests, the counts, the time."""
+    tests = rec.get("tests") or []
+    which = f" ({', '.join(tests[:3])}{f' and {len(tests) - 3} more' if len(tests) > 3 else ''})" if tests else ""
+    said = local_ci_counts(rec) or "it did not say how many tests ran"
+    return f"{rec['why'] + '; ' if rec.get('why') else ''}{said}{which}, in {span(rec.get('took') or 0)}"
+
+
+def local_ci_said(e, sha):
+    """What this machine's own test says of a commit the queue blocks for want of GitHub's: the end of the reason."""
+    known = local_ci_of(e, sha)
+    return {"failed": f"; tested on this machine meanwhile, it failed: {known.get('why')}",
+            "passed": "; it passed on this machine, but GitHub does not allow the merge without its own check",
+            "refused": f"; it passed on this machine, but {known.get('why')}"}.get(known.get("state"), "")
+
+
+def local_ci_public(text):
+    """text for the PR: without your home folder, and without the value of any variable the command sets."""
+    for p in {str(Path.home()), str(Path.home().resolve())}:
+        text = text.replace(p, "~")
+    text = re.sub(r"(://)[^/\s@]+@", r"\1***@", text)
+    return re.sub(r"""(?<![\w-])([A-Za-z_]\w*)=(?:"[^"]*"|'[^']*'|[^\s"';&|]+)+""", r"\1=***", text)
+
+
+def local_ci_comment(e, rec, mine, since):
+    """Write the result on the PR, once: a comment this commit's same result has already is left as it is."""
+    passed, check = rec["result"] == "passed", f"`{mine['workflow']}/{mine['check']}`"
+    mark = f"<!-- task-hub local-ci {rec['sha']} {rec['result']} -->"
+    if any((c.get("body") or "").startswith(mark) for c in
+           gh_json("api", f"repos/{e['repo']}/issues/{e['pr'].rsplit('/', 1)[1]}/comments?since={since}"
+                          "&per_page=100") or []):
+        return
+    tests = [local_ci_public(x).replace("`", "'") for x in rec.get("tests") or []]
+    f = DATA / f"local-ci-{rec['sha'][:12]}.md"
+    f.write_text("\n".join([
+        mark, "", "## Tested outside GitHub's CI", "",
+        f"GitHub had no runner for {check}, so task-hub ran the tests on the machine it runs on, "
+        + ("in place of GitHub's CI for this one check. Every other check still has to pass on GitHub." if passed else
+           "as well. They failed there, which may be the machine: this result counts for nothing, and the merge queue "
+           "waits for GitHub's CI."), "",
+        f"- Result: {rec['result']}{' (' + local_ci_public(rec['why']) + ')' if rec.get('why') else ''}",
+        f"- Commit: {rec['sha']}",
+        f"- Command: `{local_ci_public(rec['command']).replace('`', chr(39))}`",
+        f"- Tests: {local_ci_counts(rec) or 'the command did not say how many'}",
+        f"- Time: {span(rec.get('took') or 0)}",
+        *(["", "Failed:", "", *(f"- `{x}`" for x in tests)] if tests else []), ""]))
+    try:
+        gh("pr", "comment", e["pr"], "--body-file", f)
+    finally:
+        f.unlink(missing_ok=True)
+
+
+def local_ci_lines(queue):
+    """`task merge`: the queue's tests on this machine; nothing when there are none."""
+    rows = [{"id": e["id"], "commit": str(x.get("sha") or "")[:7], "state": x["state"], "why": x.get("why") or "",
+             "minutes": local_ci_minutes(x) if x["state"] == "running" else ""}
+            for e in queue if isinstance(x := e.get("local_ci"), dict) and x.get("state")]
+    return table("local_ci", rows, ["id", "commit", "state", "minutes", "why"]) if rows else []
+
+
+def local_ci_sweep(queue):
+    """Clear what tests no entry waits for left here: their records, and the processes and the worktree of one that was
+    killed itself. One that still runs is stopping by itself (local_ci_wanted)."""
+    records = list(LOCAL_CI.glob("*.json")) if LOCAL_CI.is_dir() else []
+    kept = {x.get("key") for e in queue if isinstance(x := e.get("local_ci"), dict) and x.get("state") == "running"}
+    for f in records:
+        if f.stem in kept or local_ci_alive(f.stem):
+            continue
+        with contextlib.suppress(RuntimeError, OSError):  # again at the next check
+            local_ci_clean(read_json(f))
+            f.unlink(missing_ok=True)
+
+
+def local_ci_clean(rec):
+    """Stop what is left of a test whose own process is gone, and remove its worktree. RuntimeError when it stays."""
+    if rec.get("mark") and not local_ci_stop(rec, {}):
+        raise RuntimeError(f"the tests of {rec.get('key')} left on this machine do not stop")
+    wt = Path(rec.get("worktree") or "")
+    if wt.parent == DATA / "worktrees" and wt.name.startswith("local-ci-"):  # never any other folder
+        repo_dir = clone_dir(rec["repo"])
+        if (repo_dir / ".git").exists():
+            git_shared(repo_dir, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        if (repo_dir / ".git").exists():
+            git_shared(repo_dir, "worktree", "prune")
+
+
+def local_ci_env(rec):
+    """The environment of the tests: only what LOCAL_CI_ENV names, no token of yours; the base to compare with."""
+    env = {k: v for k, v in os.environ.items() if k in LOCAL_CI_ENV or k.startswith("LC_")}
+    if sys.platform == "darwin" and not env.get("TMPDIR"):  # a watch may lack it: tests/run.py's lock is in there
+        with contextlib.suppress(OSError, ValueError):
+            env["TMPDIR"] = os.confstr(65537) or "/tmp"  # _CS_DARWIN_USER_TEMP_DIR
+    return {**env, LOCAL_CI_MARK: rec["mark"], "TASK_LOCAL_CI_BASE": rec["base"]}
+
+
+def local_ci_wanted(rec):
+    """Whether the queue still waits for this test: not once the card left it (merged, `task merge --cancel`), GitHub's
+    CI was first, or the PR or its base moved on."""
+    return any(isinstance(x := e.get("local_ci"), dict) and x.get("key") == rec["key"] and x.get("state") == "running"
+               for e in read_queue())
+
+
+def cmd_local_ci(a):
+    """One test of the merge queue's first PR on this machine (local_ci_start), in a worktree of its own: it writes its
+    result in its record, and ends early, without one, once the queue does not wait for it any more. It never asks
+    GitHub anything, and goes on when `task watch` restarts."""
+    path = LOCAL_CI / f"{a['key']}.json"
+    rec = read_json(path)
+    if not rec or rec.get("result") or not local_ci_wanted(rec):
+        return
+
+    def note(**changes):
+        rec.update(changes)
+        write_atomic(path, json.dumps(rec, indent=1))
+
+    def interrupted(signum, _frame):
+        for s in (*INTERRUPTS, signal.SIGINT):  # once: the cleaning up must not be cut short
+            signal.signal(s, signal.SIG_IGN)
+        raise Interrupted(signal.Signals(signum).name)
+
+    for s in (*INTERRUPTS, signal.SIGINT):
+        signal.signal(s, interrupted)
+    say = lambda line: print(line, flush=True)
+    say(f"== local CI of task {rec['id']}: {rec['pr']} at {rec['sha']} | {rec['command']} | {now()}")
+    wt, began, proc, seen, outcome = Path(rec["worktree"]), time.monotonic(), None, {}, None
+    try:
+        git_shared(clone_dir(rec["repo"]), "worktree", "add", "-q", "--detach", wt, rec["sha"], check=True)
+        proc = subprocess.Popen(["nice", "-n", "10", *shell_command(rec["command"])], cwd=wt, env=local_ci_env(rec),
+                                stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT, **AGENT_GROUP)
+        note(pgid=proc.pid, leader=group_leaders().get(proc.pid, ""))
+        looked = 0.0
+        while proc.poll() is None:
+            if not local_ci_wanted(rec):
+                say("== the queue does not wait for this test any more")
+                break
+            if time.monotonic() - began >= rec["seconds"]:
+                outcome = {"result": "failed", "why": f"it did not finish in {span(rec['seconds'])}"}
+                break
+            if time.monotonic() - looked >= 5:
+                seen, looked = local_ci_left(rec, seen) or seen, time.monotonic()
+            time.sleep(0.5)
+        else:
+            outcome = {"result": "passed" if proc.returncode == 0 else "failed",
+                       "why": "" if proc.returncode == 0 else f"exit {proc.returncode}"}
+    except Interrupted as err:  # a shutdown, or a kill: no result, so the queue starts it again
+        say(f"== stopped by {err.args[0]}")
+    except (RuntimeError, OSError) as err:
+        outcome = {"result": "failed", "why": f"could not run it: {err}"}
+    if not local_ci_stop(rec, seen):
+        say("== some of its processes do not stop")
+    if proc:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+    if outcome:
+        counts, tests = local_ci_read(rec["log"])
+        if counts.get("failed") and outcome["result"] == "passed":
+            outcome = {"result": "failed", "why": "exit 0, but tests failed"}
+        note(**outcome, counts=counts, tests=tests, took=round(time.monotonic() - began))
+        say(f"== {outcome['result']}: {local_ci_summary(rec)}")
+    with contextlib.suppress(RuntimeError, OSError):  # what stays, the next check of the queue removes
+        local_ci_clean(rec)
+
+
+def local_ci_read(log):
+    """({passed, failed, skipped}, the failed tests' names) from the output: its last line with such counts."""
+    with contextlib.suppress(OSError):
+        text = re.sub(TERMINAL_ESCAPE, "", Path(log).read_bytes().decode(errors="replace"))
+        found = (dict((k, int(n)) for n, k in LOCAL_CI_COUNT.findall(line)) for line in reversed(text.splitlines()))
+        return next((c for c in found if "passed" in c or "failed" in c), {}), test_names(text)[:FAILED_TESTS_KEPT]
+    return {}, []
+
+
+def local_ci_left(rec, seen):
+    """{pid: start time} of what the test started and that still lives; None when ps cannot be run. Tests start
+    processes in sessions of their own that outlive their parent, so the process group is not enough: also those with
+    the mark in their environment, those seen before (a system program's environment does not show on macOS), and all
+    they started. Never one that is only named alike: the mark is random, and a pid counts with its start time."""
+    mark = f"{LOCAL_CI_MARK}={rec['mark']}"
+    try:
+        r = subprocess.run(["ps", "-A", *(["-E"] if sys.platform == "darwin" else []), "-ww", "-o", "pid=,ppid=,pgid=,"
+                            "stat=,lstart=,command="], capture_output=True, text=True, errors="replace", timeout=10,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    table, ours = {}, set()
+    for line in r.stdout.splitlines():
+        f = line.split(None, 9)
+        if len(f) < 9 or not f[0].isdigit() or f[3].startswith("Z") or int(f[0]) == os.getpid():
+            continue
+        pid, start = int(f[0]), " ".join(f[4:9])
+        table[pid] = (int(f[1]), int(f[2]), start)
+        said = f[9] if len(f) > 9 else ""
+        if sys.platform != "darwin":
+            with contextlib.suppress(OSError):
+                said = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+        if mark in said or seen.get(pid) == start:
+            ours.add(pid)
+    group = int(rec.get("pgid") or 0)
+    # another process that got the group's pid since leads another group
+    if group and (group not in table or table[group][2] == rec.get("leader")):
+        ours |= {pid for pid, (_parent, pgid, _start) in table.items() if pgid == group}
+    while more := {pid for pid, (parent, pgid, _start) in table.items() if pid not in ours
+                   and (parent in ours or pgid in ours)}:
+        ours |= more
+    return {pid: table[pid][2] for pid in ours}
+
+
+def local_ci_stop(rec, seen):
+    """Stop all the test started (local_ci_left): SIGTERM, and AGENT_STOP_SECONDS later SIGKILL; whether nothing is
+    left. What it starts while it is being stopped is stopped too."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        told, end = set(), time.monotonic() + AGENT_STOP_SECONDS
+        while True:
+            left = local_ci_left(rec, seen)
+            if left is None:
+                return False
+            if not left:
+                return True
+            seen = {**seen, **left}
+            for pid in left.keys() - told:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
+            told |= left.keys()
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.2)
+    return False
 
 
 # ---------- revert: the base's CI after a merge the queue made; a revert PR when that merge turned it red ----------
@@ -7592,7 +8157,7 @@ def sync(started_here=False):
         if card_readiness(t, readiness) == "warn" and t.get("readiness") not in ("GO", "research"):  # only said
             why = f"started without a GO for its current Goal: {READINESS_WHY[t.get('readiness') or 'unknown']}"
             emit(t, "readiness", reason=why)
-            lines.append(f"readiness: task {t['id']} {why} (`task check {t['id']}`)")
+            lines.append(f"pre-start check: task {t['id']} {why} (`task check {t['id']}`)")
     if started:
         lines += table("started", started, ["id", "agent", "where"])
         lines += review_default_notice()
@@ -8532,8 +9097,8 @@ def cmd_list(a):
 
 
 def listed(board_):
-    """The board as `task list` shows it: with [runner] readiness on, each Ready card's readiness as this machine last
-    read it (never read here: `task` or `task watch` reads it), and with require why it waits; each card's last
+    """The board as `task list` shows it: with [runner] pre_start_check on, each Ready card's verdict as this machine
+    last read it (never read here: `task` or `task watch` reads it), and with require why it waits; each card's last
     review (review_findings)."""
     readiness_gate(board_, readiness_mode(), autopilot_repos(), read=False)
     review_findings(board_)
@@ -8634,15 +9199,17 @@ def decide_lines(board_):
 
 def list_lines(board_):
     """`task list`'s lines below decide_lines; the row of board_[i] is line i + 2 here (list_watch marks it before it
-    puts the others above). A readiness column only with readiness on, in [runner] or a card's Goal, a review column
-    only when the Project has the Review field (a run's review makes it)."""
+    puts the others above). A pre_start_check column only with it on, in [runner] or a card's Goal, a review
+    column only when the Project has the Review field (a run's review makes it)."""
     counts = {s: sum(t["status"] == s for t in board_) for s in STATUSES if s != DONE}
     mode = readiness_mode()
     cols = ["id", "title", "status", "repo", "agent", "waits_for",
-            *["readiness"] * any(card_readiness(t, mode) != "off" for t in board_),
+            *["pre_start_check"] * any(card_readiness(t, mode) != "off" for t in board_),
             *["review"] * bool(board(saved_ok=True).get("review"))]
     return ["counts: " + ", ".join(f"{s}={n}" for s, n in counts.items()),
-            *(table("tasks", [{**t, "status": shown_status(t)} for t in board_], cols)
+            *(table("tasks", [{**t, "status": shown_status(t),
+                                "pre_start_check": READINESS_SHOWN.get(t.get("readiness"), t.get("readiness", ""))}
+                               for t in board_], cols)
               if board_ else ["tasks: 0 open tasks"]),
             f"needs_you: {StatusLifecycle.needs_user_count(counts)} (Backlog to approve, In review, Blocked)",
             *limit_lines()]
@@ -10103,6 +10670,7 @@ def cmd_merge(a):
         out(*(table("queue", [{**e, "position": position(q[:n + 1], e),
                                "rerun": str(rerun_of(e).get("sha") or "")[:7]} for n, e in enumerate(q)],
                     ["position", "id", "repo", "step", "rerun", "pr"]) if q else ["queue: empty"]),
+            *local_ci_lines(q),
             *(table("paused", [{"repo": p.get("repo") or r, **p} for r, p in state["paused"].items()],
                     ["repo", "id", "revert", "reason"]) if state["paused"] else []))
         return
@@ -10112,10 +10680,12 @@ def cmd_merge(a):
         if not queued:
             out(f"merge: #{t['id']} is not queued (no-op)")
             return
-        queue_drop(t["id"])
+        queue_drop(t["id"])  # a test of it on this machine sees that and stops (local_ci_wanted)
         if t["status"] == WAIT_FOR_MERGE:
             set_status(t, IN_REVIEW)
-        out("merge:", f"  id: {t['id']}", "  queued: no", f"  status: {t['status']}")
+        testing = (queued.get("local_ci") or {}).get("state") == "running"
+        out("merge:", f"  id: {t['id']}", "  queued: no", f"  status: {t['status']}",
+            *(["  local_ci: stopping"] if testing else []))
         return
     if queued:
         out(f"merge: #{t['id']} already queued, step {queued.get('step') or 'update'} (no-op)")
@@ -10215,8 +10785,8 @@ COMMANDS = {
               "its PR then closes both"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
-              "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Readiness field "
-              "([runner] readiness gates starting on it); --no-write prints the verdict and writes nothing (any card), "
+              "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "
+              "([runner] pre_start_check gates starting on it); --no-write prints the verdict and writes nothing (any card), "
               "--ref checks against that commit of the repo, --goal-file checks that text as the Goal (a past card's "
               "Goal before it was edited)"),
     "review": (cmd_review, ["id"], {"no-write": False, "ref": True, "base": True, "mode": True, "goal-file": True,
@@ -10255,6 +10825,8 @@ COMMANDS = {
     "_view": (cmd_view, ["id"], {}, "task _view <id>  # internal: the run's log and the card's state (OSC 7501), in the "
               "Rex tab task-hub opens (not on Windows)"),
     "_fix": (cmd_fix, ["id", "base"], {}, "task _fix <id> <base>  # internal: one conflict fix, started by the merge queue"),
+    "_local-ci": (cmd_local_ci, ["key"], {}, "task _local-ci <key>  # internal: one test of the merge queue's first PR on "
+                  "this machine, started by the merge queue when GitHub had no runner"),
     "_kiro-copy": (cmd_kiro_copy, ["key"], {"to": True},
                    "task _kiro-copy kiro-hook|kiro-workflow [--to FILE]  # internal, for windows/install.ps1 and "
                    "doctor.ps1: writes Kiro's hook or workflow as Kiro on this OS runs it, or without --to prints the "
