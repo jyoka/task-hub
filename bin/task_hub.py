@@ -267,9 +267,10 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
 # link: the team's Issue (`task share`) as launch read it, so finish adds its Closes without asking GitHub again.
 # agent_pid, agent_started: the agent running now (its own process group, agent_process), so what is left of it can be
-# stopped. head: HEAD before the agent's launch, or as its review began. snap: `<tree> <HEAD>` while a reviewer or replanner runs, so a run
-# that dies before restore leaves the next launch something to restore. snap_left: the worktree as that helper left it,
-# in the same form, noted when the card became the human's (settle_dead_run). review_attempt: which review is running
+# stopped. head: HEAD before the agent's launch, or as its review began. snap: `<tree> <HEAD>` while a reviewer or
+# replanner runs, so a run that dies before restore leaves the next launch something to restore. snap_left: the
+# worktree as that helper left it, in the same form, noted when the card became the human's (settle_dead_run).
+# review_attempt: which review is running
 # (0 to [runner] review_retries), and during a retry that retry's number (review_loop).
 # interrupted: why the run or its agent last stopped (SIGHUP, SIGTERM, SIGINT, "the agent was killed (SIGKILL)",
 # "silent" when the Watchdog stopped the agent, "the run process is gone"). resumes: how often this run was resumed
@@ -7145,14 +7146,15 @@ def merge_worktree(t, head):
 
 def note_merge(t, wt):
     """The worktree's HEAD is a merge of the base that task-hub made: the push may fail, and a later one sends it."""
-    note_run(t, merges=[*(t.get("merges") or []), git_out(wt, "rev-parse", "HEAD")][-20:])
+    note_run(t, merges=[*(load_run(t["id"]).get("merges") or []), git_out(wt, "rev-parse", "HEAD")][-20:])
 
 
 def check_unseen(t, wt, head):
     """A person approves what the PR shows on GitHub. Raises NeedsPerson when the worktree has commits it does not
     show, other than task-hub's own merges of the base: the next push would send them, to be merged unseen."""
     ahead = git_out(wt, "rev-list", "--first-parent", f"origin/{head}..HEAD").split()
-    unseen = [c for c in ahead if c not in (t.get("merges") or [])]
+    made = load_run(t["id"]).get("merges") or []  # as it is now: a conflict fix may have ended since t was read
+    unseen = [c for c in ahead if c not in made]
     if unseen:
         raise NeedsPerson(f"the worktree {home(wt)} has {plural(len(unseen), 'commit that is', 'commits that are')} "
                           f"not on GitHub, so the PR does not show them; push (`git push origin HEAD:{head}` there) "

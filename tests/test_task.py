@@ -2556,7 +2556,7 @@ wait
         died = lambda tid, state: self.run_file(tid).write_text(json.dumps({
             **state, "resumes": "1", "resumed": "agent", "resume_stage": "agent", "pid": "",
             "interrupted": "the run process is gone", "resumed_at": "2026-01-01T00:00:00Z", **self.again}))
-        self.again = {}
+        self.again, why = {}, ""
         for again in (False, True):  # a second time in a row: Blocked, so it is not started for ever
             with self.subTest(again=again):
                 tid = self.new("slow")
