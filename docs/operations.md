@@ -11,13 +11,15 @@
   1. `/task` を頼んだ workspace(herdr のペインの中で登録したとき)。登録時の記録がなければ(`gh issue create`
      やほかのスキル、GitHub の画面で作った Issue)、`task start` や `task` を手で実行した workspace。`task watch` が
      始めたものは、watch の場所には置きません
-  2. そのリポジトリの checkout を開いているペインがある workspace(スマホやボードから作ったカードなど)
+  2. そのリポジトリの checkout を開いているペインがある workspace(スマホやボードから作ったカードなど。Rex が動いていれば、
+     記録のないカードは herdr ではなく Rex に開きます)
   3. どちらもなければ、タスク専用の workspace "task <番号> · <リポジトリ名>: <title>" を作る
 
   In review で終わったタブは自動で閉じます(出力は `task log <番号>` で読めます)。Blocked で終わったタブは、
   何が起きたかを見られるように残し、`task done <番号>` か PR のマージで閉じます。task-hub が閉じるのは、自分が
   作ったタブだけです(herdr が同じ id を別のタブに使い回していないか、名前で確かめてから閉じます)。
-- **Rex**: Rex のペインで頼んだタスクは、そのセッションにログを追うタブを開きます。タブは In review と Blocked でも残り、Done か次の開始で閉じます。
+- **Rex**: Rex のペインで頼んだタスクは、そのセッションにログを追うタブを開きます。頼んだ場所の記録がないタスク(スマートフォンや
+  ボードから作ったカードなど)も、Rex が動いていれば、herdr より先に Rex に開きます。タブは In review と Blocked でも残り、Done か次の開始で閉じます。
   実行はバックグラウンドなので、タブの Ctrl-C では止まりません。`task stop <番号>` で止めます([rex.md](rex.md))。
 - **herdr なしの場合**: `task log <番号>` で最後の 40 行を、`task log <番号> --full` ですべてを表示します。
 - **途中経過**: 組み込みのエージェント(claude、codex、pi、kiro)は、手順ごとに 1 行をログ(herdr のタブ、`task log`、
@@ -241,7 +243,7 @@ task-hub は出来事を書くその場で、同じ内容を通知として出�
 - 出し方: herdr が動いていれば `herdr notification show`(Blocked と replan は `--sound request`、ほかは
   `--sound done`)。herdr がなければ macOS の通知(`osascript` の `display notification`)、Windows のトースト、
   Linux の `notify-send`(Blocked と replan は `--urgency critical`)の順で、このマシンにあるもの。どれもなければ出しません。
-  Rex で頼んだタスクの Blocked と In review は、Rex のアプリが自分で通知します。そのときは、このマシンの通知を省きます([rex.md](rex.md#印と通知))
+  Rex のタブがあるタスクの Blocked と In review は、Rex のアプリが自分で通知します。そのときは、このマシンの通知を省きます([rex.md](rex.md#印と通知))
 - スマートフォンへ: `[notify] ntfy` を書くと、上のこのマシンの通知に**加えて**、同じ見出しと本文を
   [ntfy](https://ntfy.sh) のトピックにも送ります(下記)
 
@@ -844,8 +846,10 @@ openai = python3 scripts/check_openai_balance.py   ; 例。worktree で動く。
 
 - コマンドは worktree で、`[setup]` と同じように動きます(`sh -c`、Windows は PowerShell。`[sandbox]` ではエージェントの
   ユーザー)。リポジトリの `.env`(`[env]` で写したもの)も読めます
-- 0 で終われば足りています。0 以外なら、エージェントを起動せずに Blocked にします。理由には、コマンドの出力の
-  最後の行が入ります(`not enough balance on openai ([balance] openai exited 3: ...); add credit, then move the card to Ready again`)
+- 0 で終われば足りています。0 以外なら、エージェントを起動せずに Blocked にします。理由には終了コードと見る場所だけが入ります
+  (``not enough balance on openai ([balance] openai exited 3, see `task log 12`); add credit, then move the card to Ready again``)
+- コマンドの出力は、手元の実行のログ(`task log <番号>`)だけに書きます。Issue、出来事、通知には出しません。
+  ログでも、`pass_env` の値とキーの形をしたものは `***` にします
 - 60 秒で終わらなければ止めて、Blocked にします
 - `[balance]` にその名前がないと、開始の前に Blocked にします(`could not start: ...`)
 - 再開した実行では、もう一度は確かめません(確かめるのは最初から始めるときだけです)

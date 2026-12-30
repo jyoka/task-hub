@@ -1165,7 +1165,7 @@ with open(path + ".lock", "w") as lock:
     db["calls"].append({"argv": argv, "cwd": os.getcwd()})
     save()
     here = os.environ.get("REX_BLOCK") if not server else None  # like Rex, -S leaves the pane's own block out
-    server = server or os.environ.get("REX_SERVER")
+    server = server or os.environ.get("REX_SERVER") or db["server"]  # its default server
     fail = os.environ.get("TASK_TEST_REX_FAIL", "")
     if fail == "hang" and a[:2] == ["window", "new"]:
         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -3795,9 +3795,8 @@ wait
         self.assertEqual(self.agent_calls(), [])
         self.assertFalse((self.root / ".local/share/task-hub/worktrees" / tid).exists())
         why = self.comments(tid)[-1]
-        self.assertIn(f'agent "fake" is not ready: `{check} --quiet` exited 1', why)
-        self.assertIn("Not logged in: run login", why)
-        self.assertIn("token ***", why)  # the last lines, without the key's value
+        self.assertIn('agent "fake" is not ready: `[check] fake` exited 1: not logged in; run that command yourself', why)
+        self.assertNotIn("token", why)  # in task-hub's own words: nothing the check printed
         events = (self.root / ".local/state/task-hub/events.jsonl").read_text()
         self.assertIn("not ready", events)
         self.assertNotIn(secret, why + events)
@@ -3831,7 +3830,8 @@ wait
         said = [c for c in self.comments(tid) if c.startswith("<!-- task-hub agent -->")]
         self.assertEqual(len(said), 1)
         self.assertIn('fake is not ready, so other runs it ([runner] fallback): agent "fake" is not ready', said[0])
-        self.assertIn("OAuth session expired", said[0])
+        self.assertIn("`[check] fake` exited 1; run that command yourself to see why", said[0])
+        self.assertNotIn("OAuth session expired", said[0])
         self.assertEqual([e["event"] for e in self.events_of(tid) if e["event"] == "agent fallback"], ["agent fallback"])
         card = json.loads(self.task("show", tid, "--json"))["task"]
         self.assertIn(card["agent"], ("", "fake"))  # the next run tries the card's own agent first again
@@ -4895,13 +4895,146 @@ wait
                 for k in ("TASK_TEST_REX_DOWN", "TASK_TEST_REX_FAIL", "TASK_REX_SECONDS"):
                     self.env.pop(k, None)
 
-    def test_a_task_not_asked_for_in_rex_opens_no_rex_tab(self):
+    def install_rex(self):
+        """The fake Rex where Rex.app puts its CLI: a watch started by launchd finds it with nothing in its environment."""
         self.use_rex()
-        tid = self.new()  # from a phone, a trigger, gh issue create
+        place = self.root / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
+        place = place / "Rex Server.app/Contents/MacOS"
+        place.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.root / "Rex Server.app/rex", place / "rex")
+
+    def open_in_the_app(self, *sessions, **app):
+        self.connect_rex_app(**app)
+        self.change_rex(lambda db: db["clients"][0].update(session_ids=list(sessions)))
+
+    def run_unasked(self, mode="stuck", status="Blocked"):
+        """A card made on a phone, by a trigger or on GitHub, or approved on the board: the watch starts it."""
+        tid = self.new(mode)
         self.move(tid, "Ready")
         self.task()
-        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(self.wait(tid), status)
         self.wait_ended(tid)
+        return tid
+
+    def test_a_task_asked_for_nowhere_opens_in_the_session_the_rex_app_shows(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])  # still running, but Rex is where you look
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.run_unasked()
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{tid} Add hello"])
+        self.assertEqual(self.rex_windows("session:0"), ["zsh"])
+        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace")], ["rex", self.REX_SESSION])
+        self.task("done", tid)
+        self.assertEqual(self.rex_windows(), ["zsh"])
+        self.assertEqual(self.rex_warnings(), [])
+
+    def test_a_task_asked_for_nowhere_opens_in_rexs_first_session_without_the_app(self):
+        self.install_rex()
+        for app in (None, {"connection_state": "disconnected"}, {"info": {"kind": "cli"}}, {"info": None}):
+            with self.subTest(app=app):
+                if app:
+                    self.open_in_the_app(self.REX_SESSION)
+                    self.change_rex(lambda db: db["clients"][0].update(app))
+                tid = self.run_unasked()
+                self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+                self.task("done", tid)
+
+    def test_a_task_asked_for_nowhere_looks_for_its_session_again_at_each_start(self):
+        self.install_rex()
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.run_unasked()
+        self.open_in_the_app("session:0")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertEqual(self.rex_windows(), ["zsh"])  # the last run's tab
+        self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+        # then Rex is gone, and herdr is there: as for a card that never was in Rex
+        self.env["TASK_TEST_REX_DOWN"] = "1"
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertEqual(self.run_state(tid)["display"], "herdr")
+        self.assertEqual(self.rex_warnings(), [])
+
+    def test_a_start_by_hand_goes_before_the_place_that_was_found(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        for where in ("rex", "herdr"):
+            with self.subTest(where):
+                self.open_in_the_app("session:0")
+                tid = self.run_unasked()
+                self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+                pane = self.in_rex() if where == "rex" else unittest.mock.patch.dict(
+                    self.env, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w2"})
+                with pane:
+                    self.task("start", tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+                self.wait_ended(tid)
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace")],
+                                 ["rex", self.REX_SESSION] if where == "rex" else ["herdr", "w2"])
+                self.assertEqual(self.rex_windows("session:0"), ["zsh"])  # the last run's tab is closed
+                self.task("done", tid)
+                self.assertEqual(self.rex_windows(), ["zsh"])
+
+    def test_an_odd_answer_of_rex_is_no_place_for_a_task_asked_for_nowhere(self):
+        task = self.hub_module()
+        rex = task.RexDisplay()
+        good = {"whoami": {"endpoint": "unix:///s"}, "ls": {"sessions": [{"session_id": "session:1", "label": "work"}]},
+                "client": {"clients": []}}
+
+        def anywhere(**odd):
+            with unittest.mock.patch.object(rex, "rex", lambda _bin, _server, what, *a: ({**good, **odd}[what], "")), \
+                    unittest.mock.patch("shutil.which", lambda *a, **k: "/rex"), \
+                    unittest.mock.patch.dict(os.environ):
+                os.environ.pop("TASK_REX")
+                return rex.anywhere()
+
+        place = {"display": "rex", "workspace": "session:1", "label": "work", "bin": "/rex", "server": "unix:///s"}
+        for clients in (None, {}, {"clients": None}, {"clients": [{"connection_state": "connected"}]}):
+            self.assertEqual(anywhere(client=clients), place)
+        for odd in ({"whoami": None}, {"whoami": {}}, {"whoami": {"endpoint": 7}}, {"ls": None}, {"ls": []},
+                    {"ls": {"sessions": None}}, {"ls": {"sessions": [{"label": "x"}]}}, {"client": {"clients": [7]}},
+                    {"ls": {"sessions": [{"session_id": 7, "label": "x"}]}},
+                    {"ls": {"sessions": [{"session_id": "s", "label": 7}]}}):
+            with self.subTest(odd=odd):
+                self.assertIsNone(anywhere(**odd))
+
+    def test_a_task_asked_for_nowhere_runs_as_before_without_a_rex_to_open_it_in(self):
+        def not_installed():
+            shutil.rmtree(self.root / "Library")
+
+        def down():
+            self.env["TASK_TEST_REX_DOWN"] = "1"
+
+        def no_session():
+            self.change_rex(lambda db: db.update(sessions=[]))
+
+        def off():
+            self.env["TASK_REX"] = "0"
+
+        for without in (not_installed, down, no_session, off):
+            with self.subTest(without.__name__):
+                shutil.rmtree(self.root / "Rex Server.app", ignore_errors=True)
+                self.install_rex()
+                without()
+                self.stderr.clear()
+                tid = self.run_unasked("ok", "In review")
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")], ["", "", ""])
+                self.assertIsNone(self.asked(tid))
+                self.assertEqual(self.rex_warnings(), [])  # nobody asked for a tab there
+                if without in (not_installed, off):
+                    self.assertEqual(self.rex_db()["calls"], [])
+                self.env.pop("TASK_TEST_REX_DOWN", None)
+
+    def test_a_task_asked_for_in_herdr_stays_there_with_rex_running(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.new_in_herdr("w2", "stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertEqual(self.run_state(tid)["display"], "herdr")
         self.assertEqual(self.rex_db()["calls"], [])
 
     def test_a_task_started_in_rex_opens_there_unless_it_was_asked_for_elsewhere(self):
@@ -6790,14 +6923,14 @@ wait
         self.assertEqual(self.wait(tid), "Blocked")
         self.assertFalse(self.calls.exists())  # the agent never started
         reason = self.events_of(tid)[-1]["reason"]
-        self.assertEqual(reason, "not enough balance on openai ([balance] openai exited 3: insufficient_quota: "
-                                 "$0.00 left); add credit, then move the card to Ready again")
+        self.assertEqual(reason, f"not enough balance on openai ([balance] openai exited 3, see `task log {tid}`); "
+                                 "add credit, then move the card to Ready again")
         self.assertIn(reason, self.comments(tid)[-1])
         [record] = self.metrics(1)
         self.assertEqual((record["status"], record["blocked_by"]), ("Blocked", "balance"))
         log = self.task("log", tid, "--full")
         self.assertIn("== balance: openai: echo checking", log)
-        self.assertIn("\nchecking\n", log)
+        self.assertIn("\nchecking\ninsufficient_quota: $0.00 left\n", log)
 
     def test_a_paid_api_with_enough_balance_runs_as_usual(self):
         self.write_config("[balance]\nopenai = test -e .git && test -e README.md\n")
@@ -6812,6 +6945,82 @@ wait
         self.assertEqual(self.wait(tid), "Blocked")
         self.assertIn("[balance] has no openai command", self.events_of(tid)[-1]["reason"])
         self.assertFalse(self.calls.exists())
+
+    # what a provider's error, a request that failed and a script's own debug line look like with the key in them
+    LEAKY = """printf '%s\\n' "GET https://user:$K@api.example.com/v1/balance?key=$K failed" \\
+        "Authorization: Bearer $K" "{\\"error\\": {\\"message\\": \\"Incorrect API key provided: $K\\"}}"; exit 1"""
+
+    def everything_said(self, tid, *outs):
+        """All that task-hub wrote or printed about the card: its comments, the state files, the log, the screens."""
+        state = self.root / ".local/state/task-hub"
+        files = [f.read_text(errors="replace") for d in (state, self.root / ".local/share/task-hub/runs") if d.exists()
+                 for f in d.rglob("*") if f.is_file()]
+        return "\n".join([*self.comments(tid), *files, self.task("log", tid, "--full"),
+                          self.task("list"), self.task("show", tid), *outs])
+
+    def test_a_failed_balance_check_never_shows_the_key_it_used(self):
+        key = "fake" + "-key-from-the-repository-0123456789"  # the repository's own .env: task-hub never had it
+        script = self.root / "balance.sh"
+        script.write_text(f"#!/bin/sh\nK={key}\n{self.LEAKY}\n")
+        self.write_config(f"[balance]\nopenai = sh {script}\n")
+        tid = self.new_with_goal("Say hello. MODE:ok\n\n## Budget\n\n- paid api: openai\n")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        said = self.everything_said(tid, out)
+        self.assertIn(f"([balance] openai exited 1, see `task log {tid}`)", self.comments(tid)[-1])
+        self.assertNotIn(key, said)
+        self.assertNotIn("Incorrect API key", "\n".join(self.comments(tid)))  # none of it, a key or not
+        self.assertIn("Incorrect API key provided: ***", self.task("log", tid, "--full"))  # why, on this machine
+
+    def test_without_secrets_hides_keys_and_leaves_ordinary_lines_alone(self):
+        loader = importlib.machinery.SourceFileLoader("task_bin", str(TASK_HUB))
+        task = importlib.util.module_from_spec(importlib.util.spec_from_loader("task_bin", loader))
+        loader.exec_module(task)
+        task.pass_env = lambda: ["PLAIN_NAME", "SHORT"]
+        key = "fake" + "0123456789abcdef"
+        with unittest.mock.patch.dict(os.environ, {"PLAIN_NAME": key + "-exact", "SHORT": "on"}):
+            for line in (f"got {key}-exact back", f"https://me:{key}@example.com/x", f"GET /v1?api_key={key}&n=1",
+                         f"Authorization: Bearer {key}", f"curl -H 'authorization: {key}'", f"curl --token {key} x",
+                         f'{{"apiKey": "{key}"}}', f"OPENAI_API_KEY={key} python3 check.py", f"password = '{key}'",
+                         f"Incorrect API key provided: {key}.", f"left over: sk-proj-{key}", f"ghp_{key}"):
+                self.assertNotIn(key, task.without_secrets(line), line)
+                self.assertIn("***", task.without_secrets(line))
+            for line in ("insufficient_quota: $0.00 left", "turned on, 3M tokens left", "python3 scripts/check_key.py",
+                         "bearer authentication is missing", "! [rejected] HEAD -> task/1 (fetch first)",
+                         "error: failed to push some refs to 'https://github.com/jyoka/app'", "npm ci && npm test"):
+                self.assertEqual(task.without_secrets(line), line)
+
+    def test_a_failed_check_never_shows_a_key_from_its_output_or_its_command(self):
+        key = "fake" + "-key-from-a-login-file-0123456789"
+        script = self.root / "whoami.sh"
+        script.write_text(f"#!/bin/sh\nK={key}\n{self.LEAKY}\n")
+        self.write_config(f"\n[check]\nfake = sh {script} --api-key {key}\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertNotIn(key, self.everything_said(tid, out))
+        self.write_config(f"\n[check]\nfake = sh {script} --api-key {key}\n", fallback="other")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertNotIn(key, self.everything_said(tid, out))
+        self.write_config(f"\n[check]\nfake = {self.root}/gone-{key} whoami\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertIn("`[check] fake` could not run (No such file or directory)", self.comments(tid)[-1])
+        self.assertNotIn(key, self.everything_said(tid, out))
+
+    def test_a_hook_that_stops_the_commit_never_shows_the_key_it_found(self):
+        key = "sk-" + "fake-a-hook-found-0123456789"  # as a hook that looks for secrets prints it
+        hook = self.root / "pre-commit"
+        hook.write_text(f"#!/bin/sh\necho 'app.py:3: found {key}' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.write_config(f"\n[setup]\njyoka/app = cp {hook} \"$(git rev-parse --git-common-dir)/hooks/\"\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertIn("app.py:3: found ***", self.comments(tid)[-1])  # what a person needs to fix it stays
+        self.assertNotIn(key, self.everything_said(tid, out))
 
     def test_a_balance_check_that_hangs_is_stopped_and_blocks_the_card(self):
         self.write_config("[balance]\nopenai = sleep 120 & sleep 120\n")

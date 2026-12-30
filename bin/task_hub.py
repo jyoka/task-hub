@@ -221,6 +221,9 @@ READINESS = STATE / "readiness.json"  # the last readiness verdict read of each 
 # for whatever watches (see docs/operations.md)
 EVENTS = STATE / "events.jsonl"
 ASKED = STATE / "asked"  # the herdr workspace or Rex session each task was asked for in, so its tab opens there
+# where Rex.app puts its CLI on a Mac: launchd's watch has no REX_BIN_DIR, which only Rex's panes have
+REX_BIN = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
+           / "Rex Server.app/Contents/MacOS")
 LIB = BIN.parent.parent  # the clone `task` runs from (~/.local/lib/task-hub, docs/setup.md)
 # the newest v* tag seen on origin, when origin was asked, and which one was notified; also when the default reviewer
 # was noted (review_default_notice)
@@ -1236,8 +1239,37 @@ def pass_env():
     return [n for n in re.split(r"[\s,]+", config()["runner"].get("pass_env", "")) if n]
 
 
+# secrets by their shape: a URL's user part, a header, the value of a name (`api_key=...`, `API key provided: ...`,
+# `--token ...`), and the usual prefixes
+SECRET_SHAPES = (
+    (r"(://)[^/\s@]+@", r"\1***@"),
+    (r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:\w+\s+)?|bearer\s+(?=\S*\d))[^\s\"',]{8,}", r"\1***"),
+    (r"(?i)(\b[\w-]*(?:key|token|secret|password|passwd)(?:\s+\w+)?[\"']?\s*[=:]\s*[\"']?)[^\s\"'&,;]{8,}", r"\1***"),
+    (r"(?i)(--[\w-]*(?:key|token|secret|password)\s+[\"']?)[^\s\"'&,;]{8,}", r"\1***"),
+    (r"\b(?:sk|pk|rk)[-_][\w-]{12,}|\bgh[a-z]_\w{16,}|\bgithub_pat_\w{16,}|\bAIza[\w-]{16,}|\bAKIA[A-Z0-9]{12,}"
+     r"|\bxox[a-z]-[\w-]{8,}", "***"),
+)
+
+
+def without_secrets(text):
+    """text without the values of [runner] pass_env, and without what looks like a key (SECRET_SHAPES). A key of any
+    other shape stays, so this is for the log and for what git said. What a command that uses a key printed ([check],
+    [balance]) never goes to an Issue, an event or a notification, not even through here."""
+    for k in pass_env():
+        if len(os.environ.get(k, "")) >= 8:  # a short one is a setting, not a key
+            text = text.replace(os.environ[k], "***")
+    for shape, shown in SECRET_SHAPES:
+        text = re.sub(shape, shown, text)
+    return text
+
+
+# what a [check] prints when its agent is logged out: its reason then says so, in task-hub's own words (LOGGED_OUT)
+SAYS_LOGGED_OUT = re.compile(r'not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated', re.I)
+
+
 def check_ready(name):
-    """Run [check] <name>, if set (exit 0 = ready); raise with its last lines when the agent cannot be used now."""
+    """Run [check] <name>, if set (exit 0 = ready); raise when the agent cannot be used now. The reason goes to the
+    Issue and the events, so it has neither the command nor what it printed: either may hold a key."""
     cmd = config()["check"].get(name, "").strip()
     if not cmd:
         return
@@ -1245,16 +1277,14 @@ def check_ready(name):
         argv, env = windows_command(shlex.split(cmd))
         r = subprocess.run(as_agent(argv, keep=pass_env()), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
                            env={**os.environ, **env})
-        result, output = f"exited {r.returncode}", r.stdout + r.stderr
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
-        r, result, output = None, "failed", str(e)
-    if r and r.returncode == 0:
-        return
-    for k in pass_env():  # a key the check prints never reaches the comment or the events
-        if os.environ.get(k):
-            output = output.replace(os.environ[k], "***")
-    tail = " | ".join(line.strip() for line in output.strip().splitlines()[-3:])
-    raise RuntimeError(f'agent "{name}" is not ready: `{cmd}` {result}: {tail[-200:]}')
+        if r.returncode == 0:
+            return
+        result = f"exited {r.returncode}" + (": not logged in" if SAYS_LOGGED_OUT.search(r.stdout + r.stderr) else "")
+    except subprocess.TimeoutExpired:
+        result = "did not finish in 60 seconds"
+    except (OSError, ValueError, RuntimeError) as e:  # not the text of e: it may quote the command
+        result = "could not run" + (f" ({e.strerror})" if isinstance(e, OSError) and e.strerror else "")
+    raise RuntimeError(f'agent "{name}" is not ready: `[check] {name}` {result}; run that command yourself to see why')
 
 
 def fallback_agents():
@@ -2397,10 +2427,13 @@ def herdr_json(*args):
 
 def remember_where_asked(t, keep=False):
     """When a task is registered or started inside a display (/task, /chief in an agent's pane), note that place for its
-    tab. keep: a start does not replace the place the task was registered in."""
-    if keep and read_asked(t):  # a broken file is no workspace to keep
+    tab. keep: a start does not replace the place the task was registered in, only one that display_for found."""
+    noted = read_asked(t)
+    if keep and noted and not noted.get("found"):  # a broken file is no workspace to keep
         return
     asked = next(filter(None, (d.here() for d in DISPLAYS)), None)
+    if asked and noted.get("found"):
+        close_display(load_run(t["id"]))  # the last run's tab: only the record that goes now leads to its server
     if asked:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
         write_atomic(ASKED / f"{t['id']}.json", json.dumps(asked))
 
@@ -2457,6 +2490,11 @@ class Display:
     def here(self):
         """The asked/<id>.json record of the place this process runs in, or None when that is not in this display."""
         raise NotImplementedError
+
+    def anywhere(self):
+        """A record like here()'s for a card asked for in no display (on a phone, by a trigger, on GitHub, or approved
+        on the board), or None: the next display is asked, and at last herdr, which finds a place itself."""
+        return None
 
     def available(self, t, asked):
         """Whether t's tab can be opened now. asked: the task's record (read_asked), {} when there is none."""
@@ -2609,6 +2647,23 @@ class RexDisplay(Display):
         session, _ = self.session(asked)  # whoami has no name of the session
         return {**asked, "label": session.get("label") or ""} if session else None
 
+    def anywhere(self):
+        """The session Rex.app has open, or else Rex's first. No Rex, or none running, is no failure: nobody asked for
+        a tab there, so nothing is said."""
+        program = shutil.which("rex", path=os.environ.get("REX_BIN_DIR") or str(REX_BIN)) if self.on() else None
+        me, _ = self.rex(program, "", "whoami", "--json") if program else (None, "")
+        with contextlib.suppress(TypeError, KeyError, AttributeError, ValueError):  # no answer, no session, another shape
+            server = me["endpoint"]
+            sessions = self.rex(program, server, "ls", "--json")[0]["sessions"]
+            clients, _ = self.rex(program, server, "client", "ls", "--json")
+            shown = {s for c in (clients or {}).get("clients") or [] if c.get("connection_state") == "connected"
+                     and (c.get("info") or {}).get("kind") == "app" for s in c.get("session_ids") or []}
+            session = min(sessions, key=lambda s: s["session_id"] not in shown)
+            found = {"display": self.name, "workspace": session["session_id"], "label": session.get("label") or "",
+                     "bin": program, "server": server}
+            return found if all(isinstance(v, str) for v in found.values()) else None  # as read_asked wants it
+        return None
+
     def known(self, asked):
         """Whether asked is a whole record of here(): the file may be of another display, or edited."""
         return asked.get("display") == self.name and all(isinstance(asked.get(k), str) for k in ("bin", "server"))
@@ -2699,9 +2754,15 @@ def display_named(name):
 
 
 def display_for(t):
-    """The display to open the task's run in: the one it was asked for in, or herdr when that was noted nowhere.
-    None when it cannot be used now: the run then goes in the background."""
+    """The display to open the task's run in: the one it was asked for in, or, when that was noted nowhere, the first
+    with a place for it (Display.anywhere), then herdr. None when it cannot be used now: the run then goes in the
+    background. A place found here is noted as `found`, for close_display, and looked for again at the next start."""
     asked = read_asked(t)
+    if not asked or asked.get("found"):
+        asked = next(filter(None, (d.anywhere() for d in DISPLAYS)), {})
+        if asked:
+            write_atomic(ASKED / f"{t['id']}.json", json.dumps({**asked, "found": True}))
+            return display_named(asked["display"])
     display = display_named(asked.get("display"))
     return display if display and display.available(t, asked) else None
 
@@ -3009,12 +3070,13 @@ def shell_command(cmd):
 def check_balance(t, wt, say):
     """Run the [balance] command of each paid API the Goal's Budget names, in the worktree, before the agent.
     Returns why the run cannot start (a check that failed, timed out, or is not there), or "".
-    Exit 0 means enough; anything else, not enough, and its last line of output says why."""
+    Exit 0 means enough; anything else, not enough. What it printed says why, in the log only (without_secrets): it
+    talks to the API with the key, and an error may quote it."""
     for name in (t.get("paid_api") or "").split():
         cmd = balance_command(name)
         if not cmd:  # launch checks it too: the config may have changed since
             return f"the Goal's Budget names the paid API {name}, but [balance] has no {name} command to check it"
-        say(f"== balance: {name}: {cmd}")
+        say(f"== balance: {name}: {without_secrets(cmd)}")
         # with [sandbox] on, as the agent's user, like [setup]: it reads the repository's own files (.env)
         proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -3033,12 +3095,11 @@ def check_balance(t, wt, say):
             with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
                 proc.communicate(timeout=AGENT_STOP_SECONDS)
             return f"the [balance] {name} check did not finish in {BALANCE_SECONDS} seconds; the agent was not started"
-        lines = [line.rstrip() for line in output.splitlines() if line.strip()]
-        for line in lines:
-            say(line)
+        for line in output.splitlines():
+            if line.strip():
+                say(without_secrets(line.rstrip()))
         if proc.returncode != 0:
-            said = clip(lines[-1], 300) if lines else "no output"
-            return (f"not enough balance on {name} ([balance] {name} exited {proc.returncode}: {said}); "
+            return (f"not enough balance on {name} ([balance] {name} exited {proc.returncode}, see `task log {t['id']}`); "
                     "add credit, then move the card to Ready again")
         say(f"== balance: {name}: enough")
     return ""
@@ -3060,7 +3121,7 @@ def run_setup(t, wt, say):
     if not cmd:
         return ""
     set_stage(t, "setup")
-    say(f"== setup: {cmd}")
+    say(f"== setup: {without_secrets(cmd)}")
     before = set(git_shared(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n"))
     changed_before = set(git_shared(wt, "diff", "--name-only", "HEAD").stdout.split("\n"))
     proc = None
@@ -3071,7 +3132,7 @@ def run_setup(t, wt, say):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                 **AGENT_GROUP)
         for line in proc.stdout:
-            say(line.rstrip("\n"))
+            say(without_secrets(line.rstrip("\n")))
         code = proc.wait()
     except (KeyboardInterrupt, Interrupted) as e:  # `task stop` signals only this process: stop the whole group here
         if isinstance(e, KeyboardInterrupt):  # as in agent_process, before the wait for it to end
@@ -5815,11 +5876,11 @@ def trial_setup(t, wt, say):
     cmd = setup_command(t["repo"])
     if not cmd:
         return
-    say(f"== setup: {cmd}")
+    say(f"== setup: {without_secrets(cmd)}")
     proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     for line in proc.stdout:
-        say(line.rstrip("\n"))
+        say(without_secrets(line.rstrip("\n")))
     if proc.wait() != 0:
         fail(f"setup failed (exit {proc.returncode}), see {home(LOGS / (t['id'] + '-review-trial.log'))}")
 
@@ -6883,6 +6944,7 @@ TERMINAL_ESCAPE = r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]"
 
 def git_said(r, limit=300):
     """What a failed git command said, for a reason: one clean line per message, at most about `limit` characters.
+    The reason goes to GitHub, and a hook that looks for secrets prints what it found: without_secrets.
     Sideband output (`remote: `, a hook's message) comes padded with spaces or ANSI clear-line codes and
     redrawn with \\r, more so on macOS; only the last drawing of each line is kept. Cut to size by whole lines,
     the `remote:` ones first, then a ref's `! [rejected]`: they say why, where `To <url>` and `error: failed to
@@ -6891,7 +6953,7 @@ def git_said(r, limit=300):
     for line in (r.stderr or r.stdout or "").split("\n"):  # not splitlines(): that splits at \r too
         drawn = [d.strip() for d in re.sub(TERMINAL_ESCAPE, "", line).split("\r")]
         if last := next((d for d in reversed(drawn) if d not in ("", "remote:")), ""):
-            lines.append(last[:limit])
+            lines.append(without_secrets(last)[:limit])
     text = "\n".join(lines)
     if len(text) <= limit:
         return text
@@ -9212,8 +9274,7 @@ def newest_status_events():
 
 DECIDE_CELLS = 150  # one card's row: at most two lines of an 80-column terminal, whatever its reason says
 # a [check] that says its agent is logged out (check_ready): its words after the exit code, not the command's own name
-LOGGED_OUT = re.compile(r'agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?'
-                        r'(?:not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated)', re.I)
+LOGGED_OUT = re.compile(r'agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?(?:' + SAYS_LOGGED_OUT.pattern + ")", re.I)
 NO_BALANCE = re.compile(r"^not enough balance on ([^ ]+) ")  # check_balance
 
 

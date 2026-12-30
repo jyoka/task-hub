@@ -6,7 +6,7 @@
 //! Every row is made here at the width of the screen (frames and the cursor's bar need it), so a line is a row. Each
 //! row remembers the section and the line of text it came from: the reader's place survives a reload and a resize.
 
-use super::markdown::markdown_lines;
+use super::markdown::{in_table, markdown_lines};
 use super::report::{self, FileChange, Kind, PrDiff, Report, Verdict};
 use super::tui::{clip, clip_spans, color, cols, comments_note, local_at, wrap_line, Comments, Spot};
 use super::{epoch, fetch_pr_diff, Task};
@@ -489,8 +489,9 @@ impl Page {
     fn text(&mut self, markdown: &str) {
         let mut lines = vec![];
         markdown_lines(markdown, self.room(), &mut lines);
-        for l in &lines {
+        for (i, l) in lines.iter().enumerate() {
             self.put(l, &[], &[]);
+            self.line -= goes_on(&lines, i) as usize;
         }
     }
 
@@ -512,14 +513,14 @@ impl Page {
         self.line += 1;
         let mut lines = vec![];
         markdown_lines(markdown, inner, &mut lines);
-        for l in &lines {
+        for (i, l) in lines.iter().enumerate() {
             for wrapped in wrap_line(l, inner) {
                 let mut spans = vec![Span::styled("│ ", edge)];
                 spans.extend(clip_spans(plain(wrapped), inner, true));
                 spans.push(Span::styled(" │", edge));
                 self.row(spans);
             }
-            self.line += 1;
+            self.line += !goes_on(&lines, i) as usize;
         }
         self.row(vec![Span::styled(format!("╰{}╯", "─".repeat(inner + 2)), edge)]);
         self.line += 1;
@@ -534,6 +535,7 @@ impl Page {
         if lines.get(1).is_some_and(|l| l.width() == 0) {
             lines.remove(1); // report::parse puts it between an item and its sub-items
         }
+        let on: Vec<bool> = (0..lines.len()).map(|i| goes_on(&lines, i)).collect();
         for (i, l) in lines.into_iter().enumerate() {
             let l = if done { Line::from(plain(l).into_iter().map(Stylize::dim).collect::<Vec<_>>()) } else { l };
             let mark = match (i, done) {
@@ -542,6 +544,7 @@ impl Page {
                 _ => vec![Span::raw("  ")],
             };
             self.put(&l, &mark, &[Span::raw("  ")]);
+            self.line -= on[i] as usize;
         }
         self.stop(start, self.rows.len() - start, What::Item(item.to_string()));
     }
@@ -586,6 +589,11 @@ impl Page {
             self.line += 1;
         }
     }
+}
+
+/// Whether the table that line `i` is of goes on in the next line: to keep the place, they count as one line.
+fn goes_on(lines: &[Line], i: usize) -> bool {
+    in_table(&lines[i]) && lines.get(i + 1).is_some_and(in_table)
 }
 
 /// A line's spans, each with the line's own style under its own.
