@@ -11639,7 +11639,7 @@ def quoted(text):
 def change_budget(text):
     """(limits, why it does not read) of the contract's `budget:` line, for all its cards together: tokens and time.
     Not money, nor credits: an agent's record of those does not cover every agent (docs/usage.md)."""
-    limits = {}
+    limits, text = {}, re.sub(r"\s*[(（][^()（）]*[)）]\s*$", "", text)  # a note after it: `2h (proposed)`
     for item in filter(None, (i.strip().strip("`") for i in re.split(rf"{LIST_COMMA}|\band\b|\+", text))):
         m = re.fullmatch(BUDGET_ITEM, item)
         if not m or m["cost"] or m["credits"]:
@@ -11848,6 +11848,12 @@ class Change:
         m = self.last("find", "start")
         return m[1][0] if m and m[1] and m[1][0] != self.version else ""
 
+    def budget_problems(self):
+        """`start` asks for a limit: several agents work on a change, one after another, with nobody watching. Said once
+        only, by draft_problems, when there is a line that does not read."""
+        return [] if self.limits or self.budget_error else [
+            "## Decide has no `budget:`: how much all of it together may use, like `10M tokens, 2h`"]
+
     def affects_problems(self):
         """The lines of ## Affects that do not say one thing: guessing one, or passing over it, would miss a team."""
         return [*(f"## Affects has {repo} twice" for repo in dict.fromkeys(self.row_twice)),
@@ -12007,7 +12013,7 @@ def change_new(a):
         "## Overlap", "", f"until: {until}", "",
         "## Affects", "", affects or "<!-- `task change find` writes one line per repo -->", "",
         "## Decide", "", f"owner: @{signed_in()}", "tie-break: <!-- @login: another person, who decides when nobody "
-        "answers -->", f"repo: {repo}", "budget: <!-- for all of it together, like 10M tokens, 2h -->"])
+        "answers -->", f"repo: {repo}", f"budget: {change_proposal(cfg, repo)}"])
     change_label(CHANGE_LABEL, "task-hub: the contract of a change across repos (never a card)", "5319E7")
     f = DATA / f"change-new-{os.getpid()}.md"
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -12023,8 +12029,20 @@ def change_new(a):
     out("change:", f"  id: {change.id}", f"  url: {url}", f"  version: {change.version}", "  state: draft",
         "  draft: " + (q(f"no agent's draft ({one_line(why, 160)}); fill in Old and New yourself") if why else
                        "an agent read the repo and wrote Change, Old and New; check them"), f"  log: {home(log)}",
-        *change_todo(change.draft_problems()),
+        f"  budget: {q(change.decide.get('budget', ''))}", *change_todo(change.draft_problems()),
         "help[1]:", f"  Correct the Issue on GitHub (Old, New, until, tie-break, budget), then `task change find {change.id}`")
+
+
+def change_proposal(cfg, repo):
+    """The budget `task change new` writes for the owner to change: 1h and 3M tokens for each card there may be. Tokens
+    only when every agent records them."""
+    cards = 2 + min(CHANGE_MAX, sum(r.lower() != repo.lower() for r in cfg["repos"]))
+    try:
+        tokens = not unmetered(change_agents(), {"tokens": 1})
+    except RuntimeError:
+        tokens = False
+    return (f"{cards * 3}M tokens, " if tokens else "") + \
+        f"{cards}h (proposed for {cards} cards; change it to what you want to spend)"
 
 
 def change_todo(problems):
@@ -12630,6 +12648,7 @@ def change_cards(change):
 def change_ready(change, cfg, cards):
     """Everything `task change start` still needs from the owner or the config. cards: those there are (change_cards)."""
     problems = change.draft_problems() or change.impact_problems(cfg)
+    problems += change.budget_problems()
     partners = change.affected()
     if change.closed:
         problems.append(f"the contract's Issue #{change.id} is closed")
@@ -12792,7 +12811,7 @@ def change_show(a):
     change, cfg = read_change(a["id"]), change_config()
     board_ = {t["id"]: t for t in tasks()} if change.cards else {}
     state, ended = change_state(change, board_)
-    problems = [] if state == "complete" else change.draft_problems() or change.impact_problems(cfg) + [
+    problems = [] if state == "complete" else change.draft_problems() or change.impact_problems(cfg) + change.budget_problems() + [
         f"{r['repo']}: yes, but it has no card: `task change start {change.id}` makes it" for r in change.affected()
         if change.cards and f"B {r['repo']}" not in change.cards]
     rows = []

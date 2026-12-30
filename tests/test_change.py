@@ -62,6 +62,7 @@ until: 2999-02-26
 ## Decide
 owner: @tanaka
 tie-break: @yamada
+budget: 99h
 """
 
 READS_OLD = "def cents(order):\n    return round(order[\"amount\"] * 100)\n"
@@ -255,14 +256,14 @@ class ContractTest(ChangeCase):
                            ("no `until: YYYY-MM-DD`", CONTRACT.replace("until: 2999-02-26", "")),
                            ("until 2020-01-01 is not in the future", CONTRACT.replace("2999-02-26", "2020-01-01")),
                            ("two people must decide", CONTRACT.replace("@yamada", "@Tanaka")),
-                           ("is money", CONTRACT + "budget: $5\n"),
-                           ("does not read", CONTRACT + "budget: lots\n"),
+                           ("is money", CONTRACT.replace("99h", "$5")),
+                           ("does not read", CONTRACT.replace("99h", "lots")),
                            ("## Old is there twice", CONTRACT + "## Old\nx\n")):
             self.write_contract(n, body)
             out = self.task("change", "show", n)
             self.assertIn(said, out)
             self.assertIn("state: draft", out)
-        self.write_contract(n, CONTRACT + "budget: 10M tokens, 2h\n")
+        self.write_contract(n, CONTRACT.replace("99h", "10M tokens, 2h"))
         self.assertIn("state: impact search", self.task("change", "show", n))
 
     def test_an_issue_without_the_label_is_no_contract(self):
@@ -434,6 +435,24 @@ class FindTest(ChangeCase):
         n = self.contract(UNSEARCHED.replace(OLD, ""))
         self.assertIn("nothing was searched", self.task("change", "find", n, code=1))
         self.assertNotIn("find mate/pay", self.keys())
+
+    def test_a_change_starts_only_with_a_limit_on_what_it_uses(self):
+        """`new` proposes one, for the owner to see and to change; without one that reads, `start` makes no card."""
+        out = self.task("change", "new", "--repo", "jyoka/app", "--goal", "Whole cents")
+        line = re.search(r"(?m)^budget: .*$", self.body("1"))[0]
+        self.assertRegex(line, r"^budget: \d+h \(proposed for 4 cards; change it to what you want to spend\)$")
+        self.assertIn(line.partition(" (")[0].partition(": ")[2], out)
+        self.write_contract("1", CONTRACT.replace("budget: 99h", line))
+        self.assertNotIn("to_fix", self.show("1"))
+        self.write_contract("1", CONTRACT.replace("99h", "10M tokens, 2h (proposed; change it)"))
+        self.assertIn("leaves no record of tokens", self.task("change", "start", "1", code=1))
+        for text in ("", "budget:", "budget: <!-- for all of it together -->", "budget: (proposed)", "budget: enough"):
+            self.write_contract("1", CONTRACT.replace("budget: 99h", text))
+            self.assertRegex(self.task("change", "start", "1", code=1), "to_fix.1.:\n.*budget")
+        self.assertEqual(self.gh()["items"], {})
+        self.write_contract("1", CONTRACT.replace("budget: 99h", ""))
+        self.assertIn("## Decide has no `budget:`", self.show("1"))
+        self.assertNotIn("nothing was searched", self.task("change", "find", "1"))
 
     def test_the_words_searched_for(self):
         hub = self.hub_module()
@@ -1490,7 +1509,7 @@ class BudgetTest(ChangeCase):
 
     def test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up(self):
         """Pass condition 8: summed over the cards, told at 80% and at 100% once each; raising it goes on."""
-        n, cards = self.start(CONTRACT + "budget: 2h\n")
+        n, cards = self.start(CONTRACT.replace("99h", "2h"))
         self.assertEqual(self.wait(cards["A"]), "In review")
         self.wait_ended(cards["A"])
         self.used(cards["A"], 6000)
@@ -1515,7 +1534,7 @@ class BudgetTest(ChangeCase):
     def test_8_a_run_going_on_launches_no_further_agent(self):
         self.config(reviewer="passes")
         self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
-        n, cards = self.start(CONTRACT + "budget: 1h\n")
+        n, cards = self.start(CONTRACT.replace("99h", "1h"))
         self.wait_for(lambda: "A" in self.keys())
         self.used(cards["C"], 4000)
         (self.root / "go").write_text("")
@@ -1529,13 +1548,13 @@ class BudgetTest(ChangeCase):
         self.assertEqual(self.metrics(1)[-1]["blocked_by"], "change budget")
 
     def test_tokens_need_an_agent_that_records_them(self):
-        n = self.contract(CONTRACT + "budget: 10M tokens, 2h\n")
+        n = self.contract(CONTRACT.replace("99h", "10M tokens, 2h"))
         self.assertIn("budget: scripted leaves no record of tokens; write time instead", self.task("change", "start", n, code=1))
         self.assertEqual(self.gh()["items"], {})
         self.script({**self.scripted, "A": {"wait": "never"}})
         self.used("99", 60, 5000)  # it did record them once
         self.start(number=n)
-        self.write_contract(n, CONTRACT + "budget: $20\n")
+        self.write_contract(n, CONTRACT.replace("99h", "$20"))
         self.assertIn("is money, which not every agent records", self.show(n) + self.task("change", "start", n, code=1))
 
     def test_what_a_run_that_died_used_still_counts(self):
