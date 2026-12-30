@@ -214,7 +214,15 @@ org/app.status.In review = Review    ; この共有先だけの対応
 
 ```sh
 task change new --repo shop/orders --goal "金額をセントにする"   # AI がコードを読んで下書きを作る。コードは変えない
+task change find 120                                          # どのリポジトリが影響を受けるかを調べ、Affects に書く
 task change show 120                                          # 何が足りないか、今どこか
+```
+
+調べる相手は設定に書きます。
+
+```ini
+[change]
+repos = shop/orders, shop/payments, shop/reports, shop/admin
 ```
 
 本文は次の形です。GitHub の画面で直します。
@@ -242,7 +250,25 @@ budget: 10M tokens
 - `owner` と `tie-break` は別の人にします。`tie-break` は、相手の返事がないときに決める人です
 - `budget` は、この変更のカード全部を合わせた上限です。`10M tokens`、`2h`、または両方を書きます。お金では書けません。
   使ったお金を記録しないエージェントがあるためです
+- `search: amount, total` を Decide に足すと、`find` はその言葉で探します。なければ、Old にあって New にない項目名で探します
 - 版は Change、Old、New、Overlap から決まります。担当者や Affects を直しても変わりません
+
+### 影響する相手を調べる(find)
+
+`find` は、`[change] repos` のリポジトリを 1 つずつ、まずプログラムが検索し、次に読むだけの AI が判断します。結果は
+Affects の 1 行になります。
+
+| 結果 | 意味 | 次にすること |
+|---|---|---|
+| `yes` | 影響がある。書いた場所(ファイルと行)が本当にあることを、task-hub が確かめた | 4 つ目の列に、相手の担当者を `@名前` で書く |
+| `no` | 検索した言葉と件数が付く。AI も影響がないと答えた | 気になれば自分で見る |
+| `unchecked` | 分からない。読む権限がない、AI が失敗した、など | 自分で調べて、`yes` か `no` に直す |
+
+読めなかったものや失敗したものは、必ず `unchecked` です。`no` にはなりません。人が直した行は、もう一度 `find` しても
+変わりません。調べ直させたいときは、その行を `unchecked` に戻します。
+
+`no` でも、確実ではありません。バイナリファイルの中は検索しません。名前を組み立てて使うコードは、AI が見落とすことが
+あります。
 
 ## 役割と分担
 

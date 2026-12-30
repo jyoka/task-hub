@@ -11794,7 +11794,198 @@ def change_show(a):
         *change_todo(problems))
 
 
-CHANGE_ACTIONS = {"new": change_new, "show": change_show}
+CHANGE_WORDS, CHANGE_HITS = 8, 200  # how many words `task change find` searches for; how many hits its agent is shown
+# words of an example that is not JSON which say nothing about it
+CHANGE_COMMON = {"the", "and", "for", "get", "post", "put", "http", "https", "true", "false", "null", "none", "string", "number"}
+
+
+def change_words(change):
+    """The words `task change find` searches for: `search:` under Decide, else what is in the Old example and no longer
+    in the New one (field names, and names among the values), else every field name of Old."""
+    said = [w.strip("`* ") for w in re.split(LIST_COMMA, change.decide.get("search", ""))]
+    if any(said):
+        return [w for w in dict.fromkeys(said) if w]
+
+    def names(text):
+        """(the field names, the values that read like a name) of an example."""
+        try:
+            data, keys, values = json.loads(text), [], []
+        except ValueError:
+            return [w for w in re.findall(r"[^\W\d][\w-]{2,}", text) if w.lower() not in CHANGE_COMMON], []
+        todo = [data]
+        while todo:
+            x = todo.pop(0)
+            if isinstance(x, dict):
+                keys += x
+                todo += x.values()
+            elif isinstance(x, list):
+                todo += x
+            elif isinstance(x, str) and re.fullmatch(r"[^\W\d][\w-]{2,}", x):
+                values.append(x)
+        return keys, values
+    (keys, values), new = names(change.example("Old")), sum(names(change.example("New")), [])
+    gone = [w for w in keys + values if w not in new]
+    return list(dict.fromkeys(gone or keys))[:CHANGE_WORDS]
+
+
+def word_spellings(word):
+    """word as other code spells it: order_total is also order-total and orderTotal (the search ignores case)."""
+    parts = [p for p in re.split(r"[_-]+|(?<=[a-z0-9])(?=[A-Z])", word) if p]
+    return list(dict.fromkeys([word, "_".join(parts), "-".join(parts), "".join(parts)])) if len(parts) > 1 else [word]
+
+
+def change_grep(repo_dir, ref, words):
+    """Every line of ref that has one of words, as (path, line, text): the program's own search, before any agent."""
+    r = git_shared(repo_dir, "grep", "-z", "-n", "-I", "-i", "-F", "--full-name", "--no-color",
+                   *(a for w in words for s in word_spellings(w) for a in ("-e", s)), ref, "--")
+    if r.returncode not in (0, 1):  # 1: nothing found
+        raise RuntimeError(f"git grep failed: {git_said(r)}")
+    found = []
+    for line in r.stdout.split("\n"):
+        path, _, rest = line.partition("\0")
+        number, _, text = rest.partition("\0")
+        if number.isdigit():
+            found.append((path.removeprefix(f"{ref}:"), int(number), text))
+    return found
+
+
+def place_there(repo_dir, ref, line):
+    """`path:line` of an agent's Places line when ref really has that line, with the text it quotes; else ""."""
+    m = re.search(r"([^\s`|:]+):(\d+)(?:\D*?`([^`]+)`)?", line.lstrip("-*+ `"))
+    if not m:
+        return ""
+    path = os.path.normpath(m[1])
+    r = git_shared(repo_dir, "show", f"{ref}:{path}")
+    lines = r.stdout.splitlines() if r.returncode == 0 else []
+    ok = 1 <= int(m[2]) <= len(lines) and (m[3] or "").strip() in lines[int(m[2]) - 1]
+    return f"{path}:{m[2]}" if ok and re.fullmatch(CHANGE_PLACE, f"{path}:{m[2]}") else ""
+
+
+def change_search(change, repo, words, agent, say):
+    """Whether the change affects repo, as (verdict, what the row says, the commit read): the program searches, then an
+    agent reads. What could not be read, or was not answered, is `unchecked`, never `no`."""
+    unchecked = lambda why: ("unchecked", one_line(why), "")
+    try:
+        repo_dir = ensure_clone(repo)
+        ref = base_ref({}, repo_dir)
+        commit = git_shared(repo_dir, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").stdout.strip()
+        if not commit:
+            return unchecked("it has no commit to read")
+        hits = change_grep(repo_dir, commit, words)
+        rules, _, part = instruction_parts(WORKER_CHANGE)
+        shown = [f"{path}:{n}: {clip(text, 200)}" for path, n, text in hits[:CHANGE_HITS]]
+        prompt = "\n".join([
+            rules, "", part, "", "# The change", "", f"Task {change.id}: does this repository depend on the old form?",
+            f"Repository: {repo}", "", "Change:", "", quoted(without_comments(change.sections.get("Change", ""))), "",
+            "Old form:", "", quoted(change.example("Old")), "", "New form:", "", quoted(change.example("New")), "",
+            "# The search", "", f"Words: {', '.join(words)}", f"Hits: {len(hits)}"
+            + (f" (the first {CHANGE_HITS} are below; search again for the rest)" if len(hits) > CHANGE_HITS else ""), "",
+            quoted("\n".join(shown)) if shown else "None. Look for another way it could read this data.", ""])
+        text, why = goldfish(agent, f"impact {repo}", prompt, repo_dir, commit, {"id": change.id}, say, [], CHANGE_FILE)
+    except (RuntimeError, OSError, ValueError) as e:
+        return unchecked(f"could not be read: {e}")
+    if not text:
+        return unchecked(why)
+    text = text.replace("\r\n", "\n")
+    verdict = (re.findall(r"\w+", section(text, "Verdict")) or [""])[0].lower()
+    places = list(dict.fromkeys(filter(None, (place_there(repo_dir, commit, line) for line in
+                                              section(text, "Places").splitlines()))))
+    if verdict == "yes" and places:
+        return "yes", ", ".join(places[:3]) + (f" (+{len(places) - 3} more)" if len(places) > 3 else ""), commit
+    if verdict == "yes":
+        return unchecked("the agent said yes, but no place it named is in the code")
+    if verdict == "no" and places:
+        return unchecked(f"the agent said no, but named {places[0]}")
+    if verdict == "no" and git_shared(repo_dir, "cat-file", "-e", f"{commit}:.gitmodules").returncode == 0:
+        return unchecked("its submodules were not searched")
+    if verdict == "no":
+        return "no", one_line(f"searched for {', '.join(words)}: " + (f"{len(hits)} hits, none of them this data" if hits
+                                                                     else "no hits")), commit
+    return unchecked(section(text, "Reason") or "the agent gave no verdict")
+
+
+def change_with_rows(body, rows):
+    """The contract's body with these rows as its ## Affects; the rest of it stays as it is."""
+    lines = body.rstrip("\n").split("\n")
+    text = [" | ".join([f"- {r['repo']}", r["verdict"], r["evidence"], r["contact"]]).rstrip(" |") for r in rows]
+    code = {n for first, last in fences(lines) if last is not None for n in range(first, last + 1)}
+    heads = [n for n, line in enumerate(lines) if n not in code and re.match(r" {0,3}##[ \t]", line)]
+    at = next((n for n in heads if re.match(r"(?i) {0,3}##[ \t]+affects[ \t#]*$", lines[n])), None)
+    if at is None:
+        return "\n".join([*lines, "", "## Affects", *text]) + "\n"
+    end = next((n for n in heads if n > at), len(lines))
+    return "\n".join([*lines[:at + 1], *text, *([""] if end < len(lines) else []), *lines[end:]]) + "\n"
+
+
+def change_found(change):
+    """The rows the last `task change find` wrote: a row that differs now is the owner's."""
+    last = next((c for kind, _, c in reversed(change.marks) if kind == "find"), None)
+    return {r["repo"].lower(): r for r in change_rows(last["body"])} if last else {}
+
+
+def change_find(a):
+    cfg = change_config()
+    with file_lock(RUNS / f"change-{str(a['id']).lstrip('#')}.lock") as mine:
+        if not mine:
+            fail(f"another `task change` is working on #{str(a['id']).lstrip('#')}")
+        change = read_change(a["id"])
+        if problems := change.draft_problems():
+            out("change:", f"  id: {change.id}", "  state: draft", *change_todo(problems))
+            fail("the contract is not written yet: nothing was searched", "correct the Issue, then run this again")
+        others = [r for r in cfg["repos"] if r.lower() != change.repo.lower()]
+        if not others:
+            fail("[change] repos names no other repo to search", f"list them in {home(CONFIG)} (docs/usage.md)")
+        words, found = change_words(change), change_found(change)
+        if not words:
+            fail("the Old example has no word to search for", "add `search: word, word` under ## Decide")
+        agent = change_reader()
+        check_sandbox()
+        check_ready(agent)
+        say, log = change_log(change.id, "find")
+
+        def theirs(row, last):
+            """Whether the owner wrote the row: another run of this one never takes back what a person decided."""
+            return bool(row and row["verdict"] in ("yes", "no")
+                        and (not last or (row["verdict"], row["evidence"]) != (last["verdict"], last["evidence"])))
+        todo = [r for r in others if not theirs(change.rows.get(r.lower()), found.get(r.lower()))]
+        say(f"== searching {plural(len(todo), 'repo', 'repos')} for {', '.join(words)}")
+        results = {}
+        for n in range(0, len(todo), parallel()):
+            some = todo[n:n + parallel()]
+            for repo, r in zip(some, at_once([lambda repo=repo: change_search(change, repo, words, agent, say)
+                                              for repo in some])):
+                results[repo.lower()] = r if len(r or ()) == 3 else ("unchecked", one_line((r or (0, "no answer"))[1]), "")
+        latest = read_change(change.id)  # minutes have passed: the owner may have written in it meanwhile
+        if latest.version != change.version:
+            fail(f"#{change.id} was changed while it was searched (@{change.version} is @{latest.version} now); "
+                 "nothing was written", f"run `task change find {change.id}` again")
+        rows, kept = [], []
+        for repo in others:
+            row, r = latest.rows.get(repo.lower()), results.get(repo.lower())
+            if not r or theirs(row, found.get(repo.lower())):
+                kept.append(repo)
+                rows.append(row or {"repo": repo, "verdict": "unchecked", "evidence": "its row was removed", "contact": ""})
+            else:
+                rows.append({"repo": repo, "verdict": r[0], "evidence": r[1], "contact": (row or {}).get("contact", "")})
+        rows += [r for k, r in latest.rows.items() if k not in {x.lower() for x in others}]  # a repo [change] does not list
+        change_write(change, change_with_rows(latest.body, rows))
+        lines = [" | ".join([f"- {r['repo']}", r["verdict"], r["evidence"]]) for r in rows if r["repo"] not in kept]
+        if lines:
+            change_comment(change, "find", [change.version], "\n".join([
+                f"Searched for {', '.join(f'`{one_line(w)}`' for w in words)}, then {agent} read each repo. "
+                "`unchecked` is not `no`: its owner has to find out.", "", *lines, "",
+                *(f"{repo}: read at {results[repo.lower()][2][:12]}" for repo in todo if results[repo.lower()][2])]))
+    latest = read_change(change.id)
+    problems = latest.impact_problems(cfg)
+    out("change:", f"  id: {change.id}", f"  version: {change.version}", f"  searched_for: {q(', '.join(words))}",
+        *table("affects", rows, ["repo", "verdict", "evidence", "contact"]),
+        *([f"  kept: {', '.join(kept)} (written by a person)"] if kept else []), f"  log: {home(log)}",
+        *change_todo(problems), "help[1]:", f"  " + (
+            f"Correct ## Affects of the Issue, then `task change start {change.id}`" if problems else
+            f"Check ## Affects and who to ask (@login), then `task change start {change.id}`"))
+
+
+CHANGE_ACTIONS = {"new": change_new, "find": change_find, "show": change_show}
 
 
 def cmd_change(a):
@@ -11847,8 +12038,9 @@ COMMANDS = {
               "with its Goal and task-hub's reports, and a card on the team's Project ([share] in the config); "
               "its PR then closes both"),
     "change": (cmd_change, ["action", "id?"], {"repo": True, "goal": True, "goal-file": True, "unused": True, "reason": True},
-               'task change new --repo owner/name (--goal "..." | --goal-file path) | show <id>  # a change of data that '
-               "other repos read: one Issue is its contract"),
+               'task change new --repo owner/name (--goal "..." | --goal-file path) | find <id> | '
+               "show <id>  # a change of data that other repos read: one Issue is its contract; find: which repos of "
+               "[change] it affects"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
               "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "
