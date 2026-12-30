@@ -1165,7 +1165,7 @@ with open(path + ".lock", "w") as lock:
     db["calls"].append({"argv": argv, "cwd": os.getcwd()})
     save()
     here = os.environ.get("REX_BLOCK") if not server else None  # like Rex, -S leaves the pane's own block out
-    server = server or os.environ.get("REX_SERVER")
+    server = server or os.environ.get("REX_SERVER") or db["server"]  # its default server
     fail = os.environ.get("TASK_TEST_REX_FAIL", "")
     if fail == "hang" and a[:2] == ["window", "new"]:
         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -4895,13 +4895,146 @@ wait
                 for k in ("TASK_TEST_REX_DOWN", "TASK_TEST_REX_FAIL", "TASK_REX_SECONDS"):
                     self.env.pop(k, None)
 
-    def test_a_task_not_asked_for_in_rex_opens_no_rex_tab(self):
+    def install_rex(self):
+        """The fake Rex where Rex.app puts its CLI: a watch started by launchd finds it with nothing in its environment."""
         self.use_rex()
-        tid = self.new()  # from a phone, a trigger, gh issue create
+        place = self.root / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
+        place = place / "Rex Server.app/Contents/MacOS"
+        place.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.root / "Rex Server.app/rex", place / "rex")
+
+    def open_in_the_app(self, *sessions, **app):
+        self.connect_rex_app(**app)
+        self.change_rex(lambda db: db["clients"][0].update(session_ids=list(sessions)))
+
+    def run_unasked(self, mode="stuck", status="Blocked"):
+        """A card made on a phone, by a trigger or on GitHub, or approved on the board: the watch starts it."""
+        tid = self.new(mode)
         self.move(tid, "Ready")
         self.task()
-        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(self.wait(tid), status)
         self.wait_ended(tid)
+        return tid
+
+    def test_a_task_asked_for_nowhere_opens_in_the_session_the_rex_app_shows(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])  # still running, but Rex is where you look
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.run_unasked()
+        self.assertEqual(self.rex_windows(), ["zsh", f"#{tid} Add hello"])
+        self.assertEqual(self.rex_windows("session:0"), ["zsh"])
+        self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace")], ["rex", self.REX_SESSION])
+        self.task("done", tid)
+        self.assertEqual(self.rex_windows(), ["zsh"])
+        self.assertEqual(self.rex_warnings(), [])
+
+    def test_a_task_asked_for_nowhere_opens_in_rexs_first_session_without_the_app(self):
+        self.install_rex()
+        for app in (None, {"connection_state": "disconnected"}, {"info": {"kind": "cli"}}, {"info": None}):
+            with self.subTest(app=app):
+                if app:
+                    self.open_in_the_app(self.REX_SESSION)
+                    self.change_rex(lambda db: db["clients"][0].update(app))
+                tid = self.run_unasked()
+                self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+                self.task("done", tid)
+
+    def test_a_task_asked_for_nowhere_looks_for_its_session_again_at_each_start(self):
+        self.install_rex()
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.run_unasked()
+        self.open_in_the_app("session:0")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertEqual(self.rex_windows(), ["zsh"])  # the last run's tab
+        self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+        # then Rex is gone, and herdr is there: as for a card that never was in Rex
+        self.env["TASK_TEST_REX_DOWN"] = "1"
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertEqual(self.run_state(tid)["display"], "herdr")
+        self.assertEqual(self.rex_warnings(), [])
+
+    def test_a_start_by_hand_goes_before_the_place_that_was_found(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        for where in ("rex", "herdr"):
+            with self.subTest(where):
+                self.open_in_the_app("session:0")
+                tid = self.run_unasked()
+                self.assertEqual(self.rex_windows("session:0"), ["zsh", f"#{tid} Add hello"])
+                pane = self.in_rex() if where == "rex" else unittest.mock.patch.dict(
+                    self.env, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w2"})
+                with pane:
+                    self.task("start", tid)
+                self.assertEqual(self.wait(tid), "Blocked")
+                self.wait_ended(tid)
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace")],
+                                 ["rex", self.REX_SESSION] if where == "rex" else ["herdr", "w2"])
+                self.assertEqual(self.rex_windows("session:0"), ["zsh"])  # the last run's tab is closed
+                self.task("done", tid)
+                self.assertEqual(self.rex_windows(), ["zsh"])
+
+    def test_an_odd_answer_of_rex_is_no_place_for_a_task_asked_for_nowhere(self):
+        task = self.hub_module()
+        rex = task.RexDisplay()
+        good = {"whoami": {"endpoint": "unix:///s"}, "ls": {"sessions": [{"session_id": "session:1", "label": "work"}]},
+                "client": {"clients": []}}
+
+        def anywhere(**odd):
+            with unittest.mock.patch.object(rex, "rex", lambda _bin, _server, what, *a: ({**good, **odd}[what], "")), \
+                    unittest.mock.patch("shutil.which", lambda *a, **k: "/rex"), \
+                    unittest.mock.patch.dict(os.environ):
+                os.environ.pop("TASK_REX")
+                return rex.anywhere()
+
+        place = {"display": "rex", "workspace": "session:1", "label": "work", "bin": "/rex", "server": "unix:///s"}
+        for clients in (None, {}, {"clients": None}, {"clients": [{"connection_state": "connected"}]}):
+            self.assertEqual(anywhere(client=clients), place)
+        for odd in ({"whoami": None}, {"whoami": {}}, {"whoami": {"endpoint": 7}}, {"ls": None}, {"ls": []},
+                    {"ls": {"sessions": None}}, {"ls": {"sessions": [{"label": "x"}]}}, {"client": {"clients": [7]}},
+                    {"ls": {"sessions": [{"session_id": 7, "label": "x"}]}},
+                    {"ls": {"sessions": [{"session_id": "s", "label": 7}]}}):
+            with self.subTest(odd=odd):
+                self.assertIsNone(anywhere(**odd))
+
+    def test_a_task_asked_for_nowhere_runs_as_before_without_a_rex_to_open_it_in(self):
+        def not_installed():
+            shutil.rmtree(self.root / "Library")
+
+        def down():
+            self.env["TASK_TEST_REX_DOWN"] = "1"
+
+        def no_session():
+            self.change_rex(lambda db: db.update(sessions=[]))
+
+        def off():
+            self.env["TASK_REX"] = "0"
+
+        for without in (not_installed, down, no_session, off):
+            with self.subTest(without.__name__):
+                shutil.rmtree(self.root / "Rex Server.app", ignore_errors=True)
+                self.install_rex()
+                without()
+                self.stderr.clear()
+                tid = self.run_unasked("ok", "In review")
+                self.assertEqual([self.run_state(tid)[k] for k in ("display", "workspace", "tab")], ["", "", ""])
+                self.assertIsNone(self.asked(tid))
+                self.assertEqual(self.rex_warnings(), [])  # nobody asked for a tab there
+                if without in (not_installed, off):
+                    self.assertEqual(self.rex_db()["calls"], [])
+                self.env.pop("TASK_TEST_REX_DOWN", None)
+
+    def test_a_task_asked_for_in_herdr_stays_there_with_rex_running(self):
+        self.install_rex()
+        self.use_herdr(workspaces=[("w2", "別のプロジェクト")])
+        self.open_in_the_app(self.REX_SESSION)
+        tid = self.new_in_herdr("w2", "stuck")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertEqual(self.run_state(tid)["display"], "herdr")
         self.assertEqual(self.rex_db()["calls"], [])
 
     def test_a_task_started_in_rex_opens_there_unless_it_was_asked_for_elsewhere(self):

@@ -221,6 +221,9 @@ READINESS = STATE / "readiness.json"  # the last readiness verdict read of each 
 # for whatever watches (see docs/operations.md)
 EVENTS = STATE / "events.jsonl"
 ASKED = STATE / "asked"  # the herdr workspace or Rex session each task was asked for in, so its tab opens there
+# where Rex.app puts its CLI on a Mac: launchd's watch has no REX_BIN_DIR, which only Rex's panes have
+REX_BIN = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
+           / "Rex Server.app/Contents/MacOS")
 LIB = BIN.parent.parent  # the clone `task` runs from (~/.local/lib/task-hub, docs/setup.md)
 # the newest v* tag seen on origin, when origin was asked, and which one was notified; also when the default reviewer
 # was noted (review_default_notice)
@@ -2397,10 +2400,13 @@ def herdr_json(*args):
 
 def remember_where_asked(t, keep=False):
     """When a task is registered or started inside a display (/task, /chief in an agent's pane), note that place for its
-    tab. keep: a start does not replace the place the task was registered in."""
-    if keep and read_asked(t):  # a broken file is no workspace to keep
+    tab. keep: a start does not replace the place the task was registered in, only one that display_for found."""
+    noted = read_asked(t)
+    if keep and noted and not noted.get("found"):  # a broken file is no workspace to keep
         return
     asked = next(filter(None, (d.here() for d in DISPLAYS)), None)
+    if asked and noted.get("found"):
+        close_display(load_run(t["id"]))  # the last run's tab: only the record that goes now leads to its server
     if asked:  # written whole or not at all: a cut-off write must not leave an empty file behind (#47)
         write_atomic(ASKED / f"{t['id']}.json", json.dumps(asked))
 
@@ -2457,6 +2463,11 @@ class Display:
     def here(self):
         """The asked/<id>.json record of the place this process runs in, or None when that is not in this display."""
         raise NotImplementedError
+
+    def anywhere(self):
+        """A record like here()'s for a card asked for in no display (on a phone, by a trigger, on GitHub, or approved
+        on the board), or None: the next display is asked, and at last herdr, which finds a place itself."""
+        return None
 
     def available(self, t, asked):
         """Whether t's tab can be opened now. asked: the task's record (read_asked), {} when there is none."""
@@ -2609,6 +2620,23 @@ class RexDisplay(Display):
         session, _ = self.session(asked)  # whoami has no name of the session
         return {**asked, "label": session.get("label") or ""} if session else None
 
+    def anywhere(self):
+        """The session Rex.app has open, or else Rex's first. No Rex, or none running, is no failure: nobody asked for
+        a tab there, so nothing is said."""
+        program = shutil.which("rex", path=os.environ.get("REX_BIN_DIR") or str(REX_BIN)) if self.on() else None
+        me, _ = self.rex(program, "", "whoami", "--json") if program else (None, "")
+        with contextlib.suppress(TypeError, KeyError, AttributeError, ValueError):  # no answer, no session, another shape
+            server = me["endpoint"]
+            sessions = self.rex(program, server, "ls", "--json")[0]["sessions"]
+            clients, _ = self.rex(program, server, "client", "ls", "--json")
+            shown = {s for c in (clients or {}).get("clients") or [] if c.get("connection_state") == "connected"
+                     and (c.get("info") or {}).get("kind") == "app" for s in c.get("session_ids") or []}
+            session = min(sessions, key=lambda s: s["session_id"] not in shown)
+            found = {"display": self.name, "workspace": session["session_id"], "label": session.get("label") or "",
+                     "bin": program, "server": server}
+            return found if all(isinstance(v, str) for v in found.values()) else None  # as read_asked wants it
+        return None
+
     def known(self, asked):
         """Whether asked is a whole record of here(): the file may be of another display, or edited."""
         return asked.get("display") == self.name and all(isinstance(asked.get(k), str) for k in ("bin", "server"))
@@ -2699,9 +2727,15 @@ def display_named(name):
 
 
 def display_for(t):
-    """The display to open the task's run in: the one it was asked for in, or herdr when that was noted nowhere.
-    None when it cannot be used now: the run then goes in the background."""
+    """The display to open the task's run in: the one it was asked for in, or, when that was noted nowhere, the first
+    with a place for it (Display.anywhere), then herdr. None when it cannot be used now: the run then goes in the
+    background. A place found here is noted as `found`, for close_display, and looked for again at the next start."""
     asked = read_asked(t)
+    if not asked or asked.get("found"):
+        asked = next(filter(None, (d.anywhere() for d in DISPLAYS)), {})
+        if asked:
+            write_atomic(ASKED / f"{t['id']}.json", json.dumps({**asked, "found": True}))
+            return display_named(asked["display"])
     display = display_named(asked.get("display"))
     return display if display and display.available(t, asked) else None
 
