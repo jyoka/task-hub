@@ -6389,7 +6389,15 @@ def run_task(t, say):
             say(f"== task {t['id']} is now {BLOCKED}. This pane stays open; `task done {t['id']}` closes it.")
             return
         t["head"] = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
-        set_stage(t, "agent")
+        try:
+            only_checks = change_let_through(t, wt)
+        except RuntimeError as e:  # its agent runs, and its commit waits for a person once more
+            only_checks = say(f"== could not read whether a person let its commit through: {e}")
+        if only_checks:
+            shared_write(wt / REPORT_FILE, only_checks)
+            write_atomic(finish_file(t), json.dumps({"code": 0, "review": "", "blocked": "", "verdict": ""}))
+            stage = "finishing"
+        set_stage(t, stage or "agent")
     if stage in ("", "agent"):
         try:
             code = run_worker(t, prompt_file(t).read_text(), "agent", "agent", say, record, why if stage else "")
@@ -11562,16 +11570,16 @@ REMIND_DAYS, ESCALATE_DAYS = 3, 5  # [change] remind_days and escalate_days by d
 
 def change_config():
     """[change] as {repos, check, tests, language, remind, escalate}: the repos searched for who a change affects, each one's
-    check command and test files (by lower-case owner/name), and after how many weekdays without an answer to a PR it is
+    check command, test files and more files that decide how the tests run (by lower-case owner/name), and after how many weekdays without an answer to a PR it is
     asked about once and then handed to the tie-break person. language: what a partner reads (PARTNER_TEXT). A name or a value that does not read stops."""
-    c = {"repos": [], "check": {}, "tests": {}, "remind": REMIND_DAYS, "escalate": ESCALATE_DAYS,
+    c = {"repos": [], "check": {}, "tests": {}, "guard": {}, "remind": REMIND_DAYS, "escalate": ESCALATE_DAYS,
          "language": "en"}
 
     def bad(why):
         fail(f"[change] {why}", f"fix it in {home(CONFIG)} (see docs/usage.md)")
     for key, value in config()["change"].items():  # configparser gives the names in lower case
         value = value.strip()
-        if m := re.fullmatch(rf"({CHANGE_REPO})\.(check|tests)", key):
+        if m := re.fullmatch(rf"({CHANGE_REPO})\.(check|tests|guard)", key):
             c[m[2]][m[1]] = value
         elif key == "repos":
             c["repos"] = list(dict.fromkeys(filter(None, re.split(r"[,\s]+", value))))
@@ -11586,7 +11594,7 @@ def change_config():
                 bad(f"language must be {' or '.join(PARTNER_TEXT)}; got {value!r}")
             c["language"] = value
         else:
-            bad(f"takes repos, <owner>/<repo>.check, <owner>/<repo>.tests, language, remind_days and "
+            bad(f"takes repos, <owner>/<repo>.check, .tests and .guard, language, remind_days and "
                 "escalate_days; got {key!r}")
     if c["escalate"] < c["remind"]:
         bad(f"escalate_days ({c['escalate']}) must not be smaller than remind_days ({c['remind']})")
@@ -11763,6 +11771,11 @@ class Change:
     def waived(self):
         """The repos the tie-break person wrote `not needed: owner/name` about: lower case."""
         return set(self.decided("not needed", "tie-break")[0])
+
+    @property
+    def allowed(self):
+        """The commits a person let through to the checks for this version (`task change allow`)."""
+        return {words[1] for kind, words, _ in self.marks if kind == "allow" and words[2:] == [self.version]}
 
     @property
     def cleaned(self):
@@ -12858,6 +12871,8 @@ PATCHES = STATE / "patches"  # finished fixes that could not be pushed, for the 
 PARTNER_TEXT = {
     "en": {
         "first": "Look at this first",
+        "deciding": "It changes files that decide how your tests run: {files}. A person of the team that sends this let them "
+                    "through; please look at them too",
         "tests_changed": "It changes existing test files: {files}",
         "large": "It changes {lines} lines, more than {most}",
         "ask": "What we ask", "from": "{repo} changes the form of data that this repository reads:", "for": "For: {who}", "old": "The old form:", "new": "The new form:",
@@ -12893,6 +12908,7 @@ PARTNER_TEXT = {
     },
     "ja": {
         "first": "先に見てほしいこと",
+        "deciding": "テストの動かし方を決めるファイルを変えています: {files}。送る側の人が見て通しましたが、そちらでも見てください",
         "tests_changed": "既存のテストのファイルを変えています: {files}",
         "large": "変更が {lines} 行あり、{most} 行を超えています",
         "ask": "お願いしたいこと", "from": "このリポジトリが読んでいるデータの形を、{repo} が変えます。", "for": "宛先: {who}", "old": "古い形:", "new": "新しい形:",
@@ -12974,9 +12990,34 @@ def example_missing(old, new, lines):
     return missing, all(there(w) for w in every)
 
 
-def test_globs(cfg, repo):
-    """The [change] <repo>.tests as git pathspecs."""
-    return [f":(top,glob){g}" for g in re.split(r"[,\s]+", cfg["tests"].get(repo.lower(), "")) if g]
+def pathspecs(cfg, repo, key):
+    """The [change] <repo>.tests or .guard as git pathspecs."""
+    return [f":(top,glob){g}" for g in re.split(r"[,\s]+", cfg[key].get(repo.lower(), "")) if g]
+
+
+# files that decide how the tests run, whatever a repo's command is (docs/usage.md has the same list): a fix that changes
+# one could make its own check pass. Folders at any depth end with `/`; the rest are names, lower case
+CHANGE_GUARD = (".github/", ".circleci/", ".buildkite/", "ci/", ".gitlab-ci.yml", "jenkinsfile", "makefile", "gnumakefile",
+                "justfile", "package.json", "jest.config.*", "vitest.config.*", "playwright.config.*", ".mocharc.*",
+                "pyproject.toml", "setup.cfg", "tox.ini", "noxfile.py", "pytest.ini", "conftest.py", "rakefile", ".rspec",
+                "phpunit.xml*", "pom.xml", "build.gradle*", "cargo.toml")
+
+
+def decides_tests(path, command):
+    """Whether path is one of CHANGE_GUARD or a file the check command names. What such a file runs in turn is not seen:
+    [change] <repo>.guard is for that."""
+    import fnmatch
+    *folders, name = path.lower().split("/")
+    if any(g[:-1] in folders if g.endswith("/") else fnmatch.fnmatchcase(name, g) for g in CHANGE_GUARD):
+        return True
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    modules = [w.replace(".", "/") for before, w in zip(words, words[1:]) if before == "-m"]
+    named = {os.path.normpath(p) for w in words for p in re.split(r"[=:;&|,()<>]", w) if p.strip("./")} \
+        | {f"{m}{end}" for m in modules for end in (".py", "/__main__.py")}
+    return any(path == n or path.endswith("/" + n.lstrip("./")) for n in named)
 
 
 def run_check(t, repo_dir, name, commit, files, head, command, say, without=()):
@@ -13029,11 +13070,12 @@ def change_checks(t, wt, change, cfg, say):
     """The checks of the PR of A or a B, run by task-hub itself: (why there is no PR, output of the check that failed,
     facts), facts being what the PR says. Nothing in them comes from the agent's words."""
     repo, command = t["repo"], cfg["check"].get(t["repo"].lower(), "")
-    globs = test_globs(cfg, repo)
+    globs, guard = pathspecs(cfg, repo, "tests"), pathspecs(cfg, repo, "guard")
     if not command or not globs:
         return f"[change] {repo}.check and {repo}.tests are not both set any more: nothing was checked", "", None
     base, head = fork_point(t, wt), git_shared(wt, "rev-parse", "HEAD", check=True).stdout.strip()
-    key = [base, head, change.version, command, globs]
+    allowed = head in change.allowed
+    key = [base, head, change.version, command, globs, guard, allowed]
     if (t.get("change_checked") or [None])[0] == key:  # GitHub failed for a moment after them (outlast)
         return t["change_checked"][1]
 
@@ -13048,9 +13090,12 @@ def change_checks(t, wt, change, cfg, say):
             plus, minus, path = entry.split("\t", 2)
             sizes[path] = tuple(int(n) if n.isdigit() else 0 for n in (plus, minus))  # "-" for a binary file
     tests = changed(*globs)
+    ours = {p for _, p in tests}
+    deciding = list(dict.fromkeys([p for p in sizes if decides_tests(p, "") or p not in ours and decides_tests(p, command)]
+                                  + [p for _, p in (changed(*guard) if guard else [])]))
     # the only proof by a program that the old form still works: tests that had it before the change
     had = change_grep(clone_dir(repo), base, change_words(change)[:CHANGE_WORDS], globs)
-    facts = {"base": base, "head": head, "old_form": list(dict.fromkeys(path for path, _, _ in had)), "command": without_secrets(command), "sizes": sizes,
+    facts = {"base": base, "head": head, "old_form": list(dict.fromkeys(path for path, _, _ in had)), "deciding": deciding, "command": without_secrets(command), "sizes": sizes,
              "new_tests": [p for how, p in tests if how == "A"], "old_tests": [p for how, p in tests if how != "A"]}
 
     def result(why, output=""):
@@ -13067,14 +13112,21 @@ def change_checks(t, wt, change, cfg, say):
     if missing:  # first: it costs nothing
         return result(f"check 4 failed: the new tests do not use both examples of the contract (missing: "
                       f"{', '.join(missing)})")
+    let = f"`task change allow {change.id} --commit {head[:12]}`"
+    if deciding and not allowed:
+        return result(f"it changes files that decide how the tests run ({', '.join(map(one_line, deciding[:5]))}), so its own "
+                      f"tests prove nothing yet: a person has to look at commit {head[:12]}. {let} lets exactly that commit "
+                      "through to the checks")
     repo_dir = clone_dir(repo)
     runs = [("before", base, [], True, f"check 1 failed: {repo}'s own tests fail already on the code before the change"),
             ("new-tests-before", base, given, False,
              "check 2 failed: the new tests also pass on the code before the change, so they show nothing"),
             ("after", head, [], True, "check 3 failed: the tests fail with the change")]
-    if facts["old_tests"]:  # a fix that changes a test may have changed what it asks for: both forms must work, not one
+    facts["let"] = allowed and not is_partners(t) and bool(facts["old_tests"])  # another team's tests are not ours to give up
+    if facts["old_tests"] and not facts["let"]:  # a fix that changes a test may have changed what it asks for: both forms must work, not one
         runs.append(("old-tests-after", head, facts["old_tests"], True, "check 3 failed: the tests as they were before the "
-                     f"change, which it changed or removed ({', '.join(map(one_line, facts['old_tests'][:5]))}), fail with it"))
+                     f"change, which it changed or removed ({', '.join(map(one_line, facts['old_tests'][:5]))}), fail with it"
+                     + ("" if is_partners(t) else f". When the changed tests are right, {let} lets that commit through")))
     for name, commit, files, passes, why in runs:
         old = name == "old-tests-after"  # its new tests may need what it changed in the old ones: they ran already
         try:
@@ -13116,7 +13168,11 @@ def change_finish(t, wt, done, parsed, say):
     if not why:  # the tests took a while
         why = change_moved(t, change := read_change(change.id))
     said = "\n".join(["## Change checks", "", f"Run by task-hub with `{(facts or {}).get('command', '')}`.", "",
-                      why or "All passed; what the tests do not show is in the pull request."])
+                      why or "All passed; what the tests do not show is in the pull request.",
+                      *([f"A person let its changes of files that decide how the tests run through "
+                         f"({', '.join(map(one_line, facts['deciding'][:5]))})."] if not why and facts["deciding"] else []),
+                      *([f"A person let its changed tests through ({', '.join(map(one_line, facts['old_tests'][:5]))}): as they "
+                         "were, they were not run."] if not why and facts["let"] else [])])
     check_file(t).unlink(missing_ok=True)
     if why and output:  # what it printed may hold a key, so it stays here: the log, and the prompt of the next run
         said += f"\n\nWhat it printed is in {home(Path(t['log']))} on the machine that ran it, or in `task log {t['id']}` there."
@@ -13174,7 +13230,8 @@ def partner_body(t, change, facts, language):
                                                               if len(paths) > 10 else "")
     block = lambda s: "\n".join("    " + line for line in s.splitlines())
     added, removed = (sum(n[i] for n in sizes.values()) for i in (0, 1))
-    first = [text["tests_changed"].format(files=listed(facts["old_tests"], size))] * bool(facts["old_tests"]) + \
+    first = [text["deciding"].format(files=listed(facts["deciding"], size))] * bool(facts["deciding"]) + \
+            [text["tests_changed"].format(files=listed(facts["old_tests"], size))] * bool(facts["old_tests"]) + \
             [text["no_old"]] * (not facts["old_form"]) + \
             [text["large"].format(lines=added + removed, most=CHANGE_LINES)] * (added + removed > CHANGE_LINES)
     paths, contact = list(sizes), change_contact(change, t["part"])
@@ -13510,6 +13567,55 @@ def change_clean(a):
         f"  C: #{change.cards.get('C')}, {c['status'] if c else DONE}", *synced)
 
 
+def change_allow(a):
+    """A person looked at a commit that changes what its own checks rest on: exactly that one goes on to the checks, and
+    no agent runs before them, since it could make another commit."""
+    number, sha = str(a["id"]).lstrip("#"), (a.get("commit") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        fail("give the commit you looked at, as the card's last comment names it",
+             f"usage: task change allow {number} --commit <sha>", 2)
+    with file_lock(RUNS / f"change-{number}.lock") as mine:
+        if not mine:
+            fail(f"another `task change` is working on #{number}")
+        change, board_ = read_change(number), {t["id"]: t for t in tasks()}
+        if not change.started:
+            fail(f"#{change.id} is not started for version {change.version}", f"`task change start {change.id}` first")
+        found = []
+        for part, n in change.cards.items():
+            repo_dir = clone_dir(change_repo(change, part))
+            if n in board_ and (repo_dir / ".git").exists():
+                tip = git_shared(repo_dir, "rev-parse", "--verify", "-q",
+                                 f"refs/heads/{load_run(n).get('branch') or f'task/{n}'}").stdout.strip()
+                found += [(part, board_[n], tip)] * tip.startswith(sha)
+        if len(found) != 1:
+            fail(f"no card of this change has commit {sha} as its newest on this machine",
+                 f"`task change show {change.id}` lists the cards; a run after your look makes a new commit")
+        part, t, tip = found[0]
+        if t["running"] or t["status"] != BLOCKED:
+            fail(f"#{t['id']} ({part}) is {'still running' if t['running'] else t['status']}: only a Blocked card waits for this")
+        if not (again := tip in change.allowed):
+            change_comment(change, "allow", [t["id"], tip, change.version],
+                           f"A person looked at commit {tip[:12]} of #{t['id']} ({part}) and let it through to the checks.")
+        set_status(t, READY)
+    synced, _ = sync(started_here=True)
+    out("change:", f"  id: {change.id}", f"  allowed: {tip[:12]} of #{t['id']} ({part})" + (" (already)" if again else ""),
+        "  next: task-hub runs its checks; no agent runs before them", *synced)
+
+
+def change_let_through(t, wt):
+    """The report of a run that only checks: a person let the branch's commit through, and nothing was done with that
+    yet. "" for any other run, which then has its agent."""
+    if not t.get("contract"):
+        return ""
+    head, pushed = (git_shared(wt, "rev-parse", "--verify", "-q", ref).stdout.strip()
+                    for ref in ("HEAD", f"refs/remotes/origin/{t['branch']}"))
+    if head == pushed or head not in read_change(t["contract"].partition("@")[0]).allowed:
+        return ""
+    said = f"No agent ran: a person let commit {head[:12]} through, and task-hub ran its checks."
+    return "" if said in issue(t)["report"] else \
+        f"## Report\n\n{said}\n\n## Please review\n\n- What that commit changes: the report before this one says why\n"
+
+
 def change_stop(a):
     """Stop a change: nothing of it starts or is pushed any more, and its open PRs say so. What is merged stays."""
     why, number = one_line(a.get("reason") or ""), str(a["id"]).lstrip("#")
@@ -13541,7 +13647,7 @@ def change_stop(a):
 
 
 CHANGE_ACTIONS = {"new": change_new, "find": change_find, "start": change_start, "show": change_show,
-                  "clean": change_clean, "stop": change_stop}
+                  "clean": change_clean, "allow": change_allow, "stop": change_stop}
 
 
 def cmd_change(a):
@@ -13593,11 +13699,12 @@ COMMANDS = {
               "task share <id> --to owner/name [--project owner/number]  # copy a task to a team's GitHub: an Issue "
               "with its Goal and task-hub's reports, and a card on the team's Project ([share] in the config); "
               "its PR then closes both"),
-    "change": (cmd_change, ["action", "id?"], {"repo": True, "goal": True, "goal-file": True, "unused": True, "reason": True},
+    "change": (cmd_change, ["action", "id?"], {"repo": True, "goal": True, "goal-file": True, "unused": True, "reason": True, "commit": True},
                'task change new --repo owner/name (--goal "..." | --goal-file path) | find <id> | '
-               "start <id> | show <id> | clean <id> --unused \"why nobody uses the old form\" | stop <id> --reason \"...\"  # a "
+               "start <id> | show <id> | clean <id> --unused \"why nobody uses the old form\" | allow <id> --commit <sha> | stop <id> --reason \"...\"  # a "
                "change of data that other repos read: one Issue is its contract; find: which repos of [change] it "
-               "affects; start: a card per repo, in order; clean: lets the card that removes the old form start"),
+               "affects; start: a card per repo, in order; clean: lets the card that removes the old form start; "
+               "allow: a commit you looked at, which changes how the tests run, goes on to the checks"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
               "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "

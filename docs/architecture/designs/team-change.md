@@ -103,6 +103,14 @@ A と B の実行が終わり、commit したあと、push の前に動きます
 
 4 は文字の確認です。コメントに書いただけの例とは区別できません。テストが本当に両方を通るかは、プログラムには
 分かりません。PR には「文字だけを確かめ、動かしてはいない」と書きます。値が約束の例と違うときは、そのことも書きます。
+修正が、テストの動かし方を決めるファイル(`decides_tests`、`<repo>.guard`)を変えていたら、コマンドを動かす前に止めます。人が
+`task change allow` で通すと、約束に目印 `allow <カード> <コミット> <版>` が付き、次の実行はエージェントを動かさずに確認だけを
+します(`change_let_through`)。もう一度 AI が動くと、別のコミットになるためです。そのコミットの確認が落ちるか PR になったら、
+その次の実行からは、また AI が直します。
+
+A の既存のテストは、同じコマンドで通せます。項目を足すと、データの全体を比べるテストは必ず変わるためです。自分のリポジトリの
+テストなので、その人が決められます。B では通せません。相手のテストを変えてよいかは、こちらが決めることではないためです。
+
 古い形が今も動くことを動かして確かめているのは、古い形を使う既存のテストだけです。分岐元のテストを検索して、あればその
 ファイルを、なければ「ない」ことを PR のいちばん上に書きます。
 
@@ -114,9 +122,9 @@ B では draft の PR を作りません。
 
 ## データ
 
-- 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
+- 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`<repo>.guard`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
-  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
+  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`allow`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
   確認し直したことを知らせる `renewed` を書く。PR の本文には、確認した版の `checked` を書く。
   gh にサインインしている人が書いたものだけを数える(PR のコメントも同じ)。印のあるコメントは、だれのアカウントで書いたものでも、人の決定
   (`not needed:`)としては読まない。task-hub を動かす人が、決める人(`tie-break`)でもあることがあるため

@@ -712,6 +712,84 @@ class CheckTest(ChangeCase):
                       "by a test of yours", first)
         self.assertNotIn("None of your existing tests", self.pr_of(cards["B mate/report"])["body"])
 
+    def test_a_fix_that_changes_how_the_tests_run_waits_for_a_person(self):
+        """The command runs ci/run.sh, and the agent makes that one always pass. A person may let exactly that commit through."""
+        self.commit("mate/pay", {"ci/run.sh": f"#!/bin/sh\n{CHECK}\n"})
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", "mate/pay.check = sh ./ci/run.sh"))
+        fix = {"files": {**FIX["files"], "ci/run.sh": f"#!/bin/sh\n# faster\n{CHECK}\n"}}
+        self.script({**self.scripted, "B mate/pay": fix})
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertIsNone(self.pr_of(tid))
+        said = self.gh()["issues"][tid]["comments"][-1]["body"]
+        self.assertIn("it changes files that decide how the tests run (ci/run.sh)", said)
+        commit = re.search(rf"`task change allow {n} --commit (\w+)`", said)[1]
+        self.assertIn("no card of this change", self.task("change", "allow", n, "--commit", "0" * 12, code=1))
+        self.assertIn("give the commit", self.task("change", "allow", n, "--commit", "main", code=2))
+        out = self.task("change", "allow", n, "--commit", commit)
+        self.assertIn(f"#{tid} (B mate/pay)", out)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.keys().count("B mate/pay"), 1)  # no agent, which could make another commit
+        body = self.pr_of(tid)["body"]
+        self.assertIn("It changes files that decide how your tests run: `ci/run.sh`", body.partition("## ")[0])
+        self.move(tid, "Ready")  # the partner asked for something: now the agent works, and its commit waits again
+        self.script({**self.scripted, "B mate/pay": {"files": {**fix["files"], "ci/run.sh": "#!/bin/sh\nexit 0\n"}}})
+        self.task()
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertEqual(self.keys().count("B mate/pay"), 2)
+        self.assertNotIn("exit 0", subprocess.run(["git", "-C", str(self.root / "origins/mate/pay.git"), "show", f"task/{tid}:ci/run.sh"],
+                                                  capture_output=True, text=True).stdout)
+
+    def test_a_commit_let_through_is_still_checked(self):
+        """And when its checks fail, the next run is the agent's."""
+        bad = {"files": {**FIX["files"], "refund.py": READS_NEW, "package.json": "{}\n"}}
+        self.script({**self.scripted, "B mate/pay": bad})
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        commit = re.search(r"--commit (\w+)`", self.gh()["issues"][tid]["comments"][-1]["body"])[1]
+        self.task("change", "allow", n, "--commit", commit)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.assertIn("check 3 failed", self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.assertIsNone(self.pr_of(tid))
+        self.move(tid, "Ready")
+        self.task()
+        self.wait(tid)
+        self.wait_ended(tid)
+        self.assertEqual(self.keys().count("B mate/pay"), 2)
+
+    def test_the_owner_may_let_a_changed_test_of_their_own_through(self):
+        """An own test that compares the whole order has to change when a field is added."""
+        whole = ORDER_TEST.format(name="Old", body=f"        self.assertEqual(order(), {OLD})\n")
+        self.commit("jyoka/app", {"test/test_old.py": whole})
+        self.script({**self.scripted, "A": {"files": {**FIRST["files"], "test/test_old.py": GIVES_OLD_TEST}}})
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        commit = re.search(rf"task change allow {n} --commit (\w+)`", self.gh()["issues"][cards["A"]]["comments"][-1]["body"])[1]
+        self.task("change", "allow", n, "--commit", commit)
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.assertIn("A person let its changed tests through (test/test_old.py)", self.pr_of(cards["A"])["body"])
+
+    def test_the_files_that_decide_how_tests_run(self):
+        hub = self.hub_module()
+        named = lambda command, path: hub.decides_tests(path, command)
+        for path in ("package.json", "web/package.json", "Makefile", "pyproject.toml", "test/conftest.py", ".github/workflows/x.yml",
+                     "jest.config.ts", "sub/ci/deps.txt", "scripts/check.sh", "tools/check.py"):
+            self.assertTrue(named("cd scripts && ./check.sh --out=x; python3 -m tools.check", path), path)
+        for path in ("src/refund.ts", "README.md", "docs/ci.md", "src/check.sh.txt", "test/test_x.py"):
+            self.assertFalse(named("cd scripts && ./check.sh --out=x; python3 -m tools.check", path), path)
+        self.config(change=CONFIG + "mate/pay.guard = tools/**, *.lock\n")
+        self.assertEqual(hub.pathspecs({"guard": {"mate/pay": "tools/**, *.lock"}}, "Mate/Pay", "guard"),
+                         [":(top,glob)tools/**", ":(top,glob)*.lock"])
+
+    def test_a_guard_of_the_config_holds_a_fix_too(self):
+        self.config(change=CONFIG + "mate/pay.guard = refund.*\n")
+        self.blocked(FIX, "it changes files that decide how the tests run (refund.py)")
+
     def test_what_a_failed_check_printed_stays_on_this_machine(self):
         """It may hold a key of any shape (#260): the Issue says which check, its exit code and which file to read."""
         prints = 'print("the key is abcd1234 SHOP_API_KEY=" + "\\x1b[1m" + "wxyz5678" * 2)\n' + READS_NEW
