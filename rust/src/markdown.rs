@@ -6,10 +6,11 @@
 //!   markdown_lines() - Blocks -> ratatui Lines, in the terminal's own 16 colors. tui.rs wraps them.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
+use std::cell::RefCell;
 use std::ops::Range;
-use super::tui::{clip_spans, cols};
+use super::tui::{clip_spans, cols, wrap_line};
 
 // ---------- the parsed form ----------
 
@@ -391,11 +392,71 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
         }
     }
     b.flush();
+    for (_, block) in &mut b.blocks {
+        match block {
+            Block::Heading(_, i) | Block::Paragraph(i) | Block::Quote(i) | Block::Item { body: i, .. } => link_urls(i),
+            Block::Table { head, rows } => head.iter_mut().chain(rows.iter_mut().flatten()).for_each(link_urls),
+            Block::Code { .. } | Block::Rule => {}
+        }
+    }
     let in_src = |at: usize| at - hints.partition_point(|h| *h < at) * HINT.len_utf8();
     b.blocks.into_iter().map(|(at, block)| (in_src(at), block)).collect()
 }
 
+/// Makes links of the URLs written as they are, as GitHub does: not those in `code` or in a link. A URL ends before
+/// Japanese text, and before the punctuation of the sentence it is in.
+fn link_urls(i: &mut Inline) {
+    let mut from = 0;
+    while let Some(at) = ["https://", "http://"].iter().filter_map(|s| i.text[from..].find(s)).min() {
+        let start = from + at;
+        let rest = &i.text[start..];
+        let mut url = &rest[..rest.find(|c: char| !c.is_ascii_graphic() || "<>\"`|\\^{}[]".contains(c)).unwrap_or(rest.len())];
+        while url.ends_with(['.', ',', ':', ';', '!', '?', '\'', '*', '_', '~'])
+            || url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+            url = &url[..url.len() - 1];
+        }
+        let (range, url) = (start..start + url.len(), url.to_string());
+        from = range.end.max(start + 1);
+        let taken = i.marks.iter().any(|(r, m)| matches!(m, Mark::Code | Mark::Link) && r.start < range.end && range.start < r.end);
+        if !taken && url.split_once("://").is_some_and(|(_, host)| !host.is_empty()) {
+            i.marks.insert(0, (range.clone(), Mark::Link)); // the inner mark comes first
+            i.links.push((range, url));
+        }
+    }
+}
+
 // ---------- draw ----------
+
+thread_local! {
+    /// The URLs drawn so far. A link's text has its URL's number as the color of its underline: that stays with it when
+    /// it is wrapped, or put in a table or a frame. The reader finds it on the screen it drew, and takes it off there.
+    static URLS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+}
+
+/// The text's style with its URL. Only web pages: an Issue has other people's text, and a `file:` or an app's own URL
+/// would start something on this machine. On Windows, not what `cmd /C start` reads as more than a URL either.
+fn linked(style: Style, url: &str) -> Style {
+    let web = ["https://", "http://"].iter().any(|s| url.starts_with(s)) && !url.contains(|c: char| c.is_control() || c == ' ');
+    if !web || cfg!(windows) && url.contains(['&', '|', '<', '>', '^', '%', '"']) {
+        return style;
+    }
+    let n = URLS.with_borrow_mut(|urls| urls.iter().position(|u| u == url).unwrap_or_else(|| {
+        urls.push(url.to_string());
+        urls.len() - 1
+    }));
+    style.underline_color(Color::from_u32(n as u32))
+}
+
+/// The URL of a cell with this underline color.
+pub fn url_of(color: Color) -> Option<String> {
+    let Color::Rgb(r, g, b) = color else { return None };
+    URLS.with_borrow(|urls| urls.get(u32::from_be_bytes([0, r, g, b]) as usize).cloned())
+}
+
+/// A URL that is a link.
+pub fn link_span(url: &str) -> Span<'static> {
+    Span::styled(url.to_string(), linked(marked(Style::new(), Mark::Link), url))
+}
 
 /// The bar at the start of every row of a quote.
 pub const QUOTE: &str = "▎ ";
@@ -427,10 +488,12 @@ fn spans(i: &Inline, part: Range<usize>, base: Style) -> Vec<Span<'static>> {
     for cut in cuts.windows(2) {
         let style = i.marks.iter().rev().filter(|(r, _)| r.start <= cut[0] && cut[1] <= r.end)
             .fold(base, |style, (_, mark)| marked(style, *mark));
+        let link = i.links.iter().find(|(r, _)| r.start <= cut[0] && cut[1] <= r.end);
+        let style = link.map_or(style, |(_, url)| linked(style, url));
         out.push(Span::styled(i.text[cut[0]..cut[1]].to_string(), style));
         for (r, url) in i.links.iter().filter(|(r, _)| r.end == cut[1]) {
             if i.text[r.clone()] != *url {
-                out.push(format!(" {url}").dim());
+                out.push(Span::styled(format!(" {url}"), linked(Style::new().dim(), url)));
             }
         }
     }
@@ -476,42 +539,83 @@ pub fn heading_line(level: usize, title: &str, mark: &str) -> Line<'static> {
     heading(level, &title, 0..title.text.len(), mark)
 }
 
-/// A table with its columns lined up. When it is wider than `width`, the widest columns are cut ("…").
+/// Columns a table's column keeps when the table is too wide, and the rows its cells may take side by side.
+const NARROWEST: usize = 8;
+const TALLEST: usize = 6;
+
+/// Cells side by side, each wrapped within its width.
+fn row_lines(cells: &[Line<'static>], widths: &[usize], between: &Span<'static>, lines: &mut Vec<Line<'static>>) {
+    let cells: Vec<_> = cells.iter().zip(widths).map(|(c, w)| wrap_line(c, *w)).collect();
+    for y in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
+        let mut out = vec![];
+        for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
+            if i > 0 {
+                out.push(between.clone());
+            }
+            out.extend(clip_spans(cell.get(y).map_or(vec![], |l| l.spans.clone()), *w, i + 1 < cells.len()));
+        }
+        lines.push(Line::from(out));
+    }
+}
+
+/// A table with its columns lined up. When it is wider than `width`, its cells wrap, with a rule between the rows;
+/// when that makes them too tall to read across, each row becomes a list of its cells, every one after its column's name.
 fn table_lines(head: &[Inline], rows: &[Vec<Inline>], width: usize, lines: &mut Vec<Line<'static>>) {
-    let cells = |row: &[Inline], style: Style| -> Vec<Vec<Span<'static>>> {
-        row.iter().map(|c| spans(c, 0..c.text.len(), style)).collect()
-    };
-    let head = cells(head, Style::new().bold());
-    let rows: Vec<_> = rows.iter().map(|r| cells(r, Style::new())).collect();
-    let n = head.len();
-    let mut widths = vec![0; n];
-    for row in rows.iter().chain([&head]) {
-        for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(c.iter().map(Span::width).sum());
+    let cell = |c: &Inline, style: Style| Line::from(spans(c, 0..c.text.len(), style));
+    let names: Vec<_> = head.iter().map(|c| cell(c, Style::new().bold())).collect();
+    let cells: Vec<Vec<_>> = rows.iter().map(|r| r.iter().map(|c| cell(c, Style::new())).collect()).collect();
+    let n = names.len();
+    let mut whole = vec![0; n]; // the widths that need no wrapping
+    for row in cells.iter().chain([&names]) {
+        for (w, c) in whole.iter_mut().zip(row) {
+            *w = (*w).max(c.width());
         }
     }
     let room = width.saturating_sub(3 * n.saturating_sub(1));
-    while widths.iter().sum::<usize>() > room {
-        let widest = (0..n).max_by_key(|&i| widths[i]).unwrap_or(0);
-        if widths[widest] <= 3 {
-            break; // too many columns to fit: the rows wrap
+    let fits = whole.iter().sum::<usize>() <= room;
+    let mut widths = whole.clone();
+    if !fits {
+        // a column with four times the text gets twice the width: long cells stay short, and short ones readable
+        widths.iter_mut().for_each(|w| *w = (*w).min(NARROWEST));
+        while widths.iter().sum::<usize>() < room {
+            let Some(i) = (0..n).filter(|&i| widths[i] < whole[i])
+                .max_by_key(|&i| whole[i] * 10_000 / (widths[i] * widths[i])) else { break };
+            widths[i] += 1;
         }
-        widths[widest] -= 1;
+        let tallest = cells.iter().flat_map(|r| r.iter().zip(&widths)).map(|(c, w)| wrap_line(c, *w).len()).max().unwrap_or(0);
+        if n > 1 && (widths.iter().sum::<usize>() > room || n > 2 && tallest > TALLEST) {
+            return list_lines(head, rows, width, lines);
+        }
     }
-    let line = |row: Vec<Vec<Span<'static>>>| {
-        let mut row = row.into_iter();
-        let mut out = vec![];
-        for (i, w) in widths.iter().enumerate() {
-            if i > 0 {
-                out.push(" │ ".dim());
-            }
-            out.extend(clip_spans(row.next().unwrap_or_default(), *w, i + 1 < n));
+    let rule = Line::from(widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─")).dim();
+    let between = " │ ".dim();
+    row_lines(&names, &widths, &between, lines);
+    for (i, row) in cells.iter().enumerate() {
+        if i == 0 || !fits {
+            lines.push(rule.clone());
         }
-        Line::from(out)
-    };
-    lines.push(line(head));
-    lines.push(Line::from(widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─")).dim());
-    lines.extend(rows.into_iter().map(line));
+        row_lines(row, &widths, &between, lines);
+    }
+    if cells.is_empty() {
+        lines.push(rule);
+    }
+}
+
+/// A table's rows one under the other: each cell on rows of its own after its column's name, the first one in bold.
+fn list_lines(head: &[Inline], rows: &[Vec<Inline>], width: usize, lines: &mut Vec<Line<'static>>) {
+    let names: Vec<_> = head.iter().map(|c| Line::from(spans(c, 0..c.text.len(), Style::new().dim()))).collect();
+    let name = names.iter().map(Line::width).max().unwrap_or(0).min(width / 3).max(1);
+    let widths = [name, width.saturating_sub(name + 2).max(1)];
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::from("─".repeat(width)).dim());
+        }
+        for (n, (cell, name)) in row.iter().zip(&names).enumerate().filter(|(_, (c, _))| !c.is_blank()) {
+            let style = if n == 0 { Style::new().bold() } else { Style::new() };
+            let cell = Line::from(spans(cell, 0..cell.text.len(), style));
+            row_lines(&[name.clone(), cell], &widths, &Span::raw("  "), lines);
+        }
+    }
 }
 
 /// Where the reader ends a list item or a table though Markdown goes on with it: at a line without indent right under
@@ -759,7 +863,7 @@ mod tests {
         assert_eq!(s.at("done "), (Color::Reset, Modifier::DIM));
         assert_eq!(s.at("☐ open"), PLAIN);
         assert_eq!(s.at(&"─".repeat(60)), (Color::Reset, Modifier::DIM));
-        assert_eq!(s.at("[image: https://i.mg]"), PLAIN);
+        assert_eq!((s.at("[image: "), s.at("https://i.mg")), (PLAIN, (Color::Blue, Modifier::UNDERLINED)));
     }
 
     #[test]
@@ -781,6 +885,74 @@ mod tests {
         assert_eq!(text("- a\n  more\n\n  para\n- b\n\n- c"), ["  • a", "    more", "    para", "  • b", "", "  • c"]);
         assert_eq!(text("> a\n> b\n>\n> c\n\n> d"), ["▎ a", "▎ b", "▎ ", "▎ c", "", "▎ d"]);
         assert_eq!(text("```\n\tx\n\n  y\n```"), ["┌─ ", "│     x", "│ ", "│   y", "└─"]);
+    }
+
+    #[test]
+    fn a_url_written_as_it_is_is_a_link_up_to_the_text_around_it() {
+        let urls = |md: &str| -> Vec<String> {
+            let of = |i: &Inline| i.links.iter().map(|(r, url)| {
+                assert_eq!(i.text[r.clone()], *url);
+                url.clone()
+            }).collect::<Vec<_>>();
+            parse(md).iter().flat_map(|(_, b)| match b {
+                Block::Heading(_, i) | Block::Paragraph(i) | Block::Quote(i) | Block::Item { body: i, .. } => of(i),
+                Block::Table { head, rows } => head.iter().chain(rows.iter().flatten()).flat_map(of).collect(),
+                _ => vec![],
+            }).collect()
+        };
+        for (md, want) in [
+            ("- 料金: https://a.b/c?d=e&f=g#h", vec!["https://a.b/c?d=e&f=g#h"]),
+            ("https://a.bを見る。（https://c.d/e）、http://f.g.", vec!["https://a.b", "https://c.d/e", "http://f.g"]),
+            ("(see https://a.b/c_(d)) and **https://e.f**, <https://g.h>", vec!["https://g.h", "https://a.b/c_(d)", "https://e.f"]),
+            ("| A |\n|---|\n| https://a.b |", vec!["https://a.b"]),
+            ("`https://a.b` and https:// and https", vec![]),
+            ("```\nhttps://a.b\n```", vec![]),
+        ] {
+            assert_eq!(urls(md), want, "{md}");
+        }
+        assert_eq!(Screen::new("見る: https://a.b です").at("https://a.b"), (Color::Blue, Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn only_web_pages_can_be_opened() {
+        for (url, opens) in [("https://a.b", true), ("http://a.b", true), ("file:///Applications/X.app", false),
+                             ("x-app://run", false), ("docs/a.md", false), ("javascript:x", false)] {
+            let color = linked(Style::new(), url).underline_color;
+            assert_eq!(color.and_then(url_of), opens.then(|| url.to_string()), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_wide_table_wraps_its_cells_and_cuts_nothing() {
+        // 40 columns: "Key" keeps its width, the long column gets the rest
+        assert_eq!(text(&format!("| Key | Text |\n|---|---|\n| a | short |\n| b | {}END |", "word ".repeat(12))), [
+            "Key │ Text",
+            "────┼───────────────────────────────────",
+            "a   │ short",
+            "────┼───────────────────────────────────",
+            "b   │ word word word word word word word",
+            "    │ word word word word word END",
+        ]);
+    }
+
+    #[test]
+    fn a_table_too_tall_to_read_across_becomes_a_list_with_the_columns_names() {
+        let (why, what) = ("理由の文です。".repeat(12), "`code` の説明。".repeat(12));
+        let shown = text(&format!("| 観点 | 決定 | 理由 |\n|---|---|---|\n| 路線 | {what} | {why} |\n| 基盤 | なし |  |"));
+        assert_eq!(shown[0], "観点  路線");
+        assert!(shown[1].starts_with("決定  code の説明。") && shown[2].starts_with("      "), "{shown:#?}");
+        assert_eq!(shown[shown.len() - 3..], ["─".repeat(40), "観点  基盤".into(), "決定  なし".into()]);
+        let all: String = shown.concat().replace(' ', "");
+        assert!(all.contains(&why) && !all.contains('…') && shown.iter().all(|l| cols(l) <= 40), "{shown:#?}");
+        assert!(Screen::new(&format!("| A | B | C |\n|---|---|---|\n| first | {what} | {why} |")).at("first").1.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_table_can_be_drawn_at_any_width() {
+        let md = format!("| 観点 | B | C |\n|---|---|---|\n| 路線 | {} | `x` |\n\n| 一 |\n|---|\n| {} |", "長い文".repeat(30), "語".repeat(30));
+        for width in 0..60 {
+            markdown_lines(&md, width, &mut vec![]);
+        }
     }
 
     #[test]

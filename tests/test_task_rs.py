@@ -1224,12 +1224,12 @@ class IssueCommentsTest(CommentsCase):
         self.assertIn("┌─ sh", rows)  # the code block in a frame
         self.assertIn("│ make build", rows)
         self.assertIn("└─", rows)
-        # the table's columns line up, and its too long cell is cut to fit
+        # the table's columns line up, and its too long cell wraps within its column
         table = [r for r in rows if " │ " in r]
-        self.assertEqual(len(table), 3, shown)
+        self.assertGreater(len(table), 3, shown)
         self.assertEqual(len({r.index(" │ ") for r in table}), 1, table)
-        self.assertTrue(table[-1].endswith("…"), table)
-        self.assertNotIn("TABLE-END", shown)
+        self.assertIn("TABLE-END", table[-1])
+        self.assertFalse(any("…" in r for r in table), table)
         self.assertTrue(any("┼" in r for r in rows))
         # nothing goes past column 100, though the terminal has 140: long lines wrap there, and rules are 100 wide
         self.assertEqual(max(len(r) for r in rows), 100, shown)
@@ -1595,6 +1595,13 @@ class ActionsTest(DecisionViewCase):
         # on the Issue, the comments and their sections
         self.press("i")
         self.wait_screen("▸ Please review")
+        url = "https://github.com/someone/tasks/issues/5"
+        self.click(url)
+        self.wait_screen(f"opened {url}", self.status)
+        end = time.time() + 10
+        while url not in (self.tmp / "opened").read_text().split() and time.time() < end:
+            self.read(0.1)
+        self.assertEqual((self.tmp / "opened").read_text().split(), [self.PR, url])
         self.click("▸ Please review")
         self.wait_screen("• first item")
         self.click("▸ Comment · alice")

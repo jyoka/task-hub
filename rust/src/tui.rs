@@ -9,7 +9,7 @@
 use super::actions::{self, next_to_decide, Action, Answer, Ask};
 use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
-use super::markdown::{heading_line, markdown_lines, QUOTE};
+use super::markdown::{heading_line, link_span, markdown_lines, url_of, QUOTE};
 use super::text_box::TextBox;
 use super::{alive, ago, board_config, children, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
             saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
@@ -335,14 +335,33 @@ fn locate(rows: &[usize], top: usize) -> (usize, usize) {
     (line, skip)
 }
 
-/// The same place in lines wrapped at another width: the line that was at the top, as far into it.
-fn same_place(old: &[usize], new: &[usize], top: usize) -> usize {
+/// The same place in lines wrapped at another width: the line that was at the top, as far into it. `now` says where
+/// an old line is in the new ones.
+fn same_place(old: &[usize], new: &[usize], top: usize, now: impl Fn(usize) -> usize) -> usize {
     let (line, skip) = locate(old, top);
-    let within = match (old.get(line), new.get(line)) {
+    let at = now(line);
+    let within = match (old.get(line), new.get(at)) {
         (Some(&o), Some(&n)) => (skip * n / o.max(1)).min(n.saturating_sub(1)),
         _ => 0,
     };
-    new.iter().take(line).sum::<usize>() + within
+    new.iter().take(at).sum::<usize>() + within
+}
+
+/// Where line `at` of the old lines is in the lines made again for another width: a table takes more or fewer of them
+/// then. Counted from the nearest line above that has the same text in both.
+fn same_line(old: &[Line], new: &[Line], at: usize) -> usize {
+    if old.len() == new.len() {
+        return at;
+    }
+    let texts = |lines: &[Line]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let (old, new) = (texts(old), texts(new));
+    for i in (0..old.len().min(at + 1)).rev().filter(|&i| !old[i].trim_matches([' ', '─', '┼']).is_empty()) {
+        let nth = old[..i].iter().filter(|l| **l == old[i]).count();
+        if let Some((found, _)) = new.iter().enumerate().filter(|(_, l)| **l == old[i]).nth(nth) {
+            return (found + at - i).min(new.len().saturating_sub(1));
+        }
+    }
+    at
 }
 
 /// Draws the lines that fit in area from screen row `top` and, unwrapped, from column `left`, line `mark` reversed.
@@ -365,6 +384,51 @@ fn draw_rows(f: &mut Frame, area: Rect, lines: &[Line<'static>], rows: &[usize],
     let p = Paragraph::new(Text::from(shown.split_off(skip.min(shown.len()))));
     let at = |n: usize| n.min(u16::MAX as usize) as u16;
     f.render_widget(if wrap { p } else { p.scroll((0, at(left))) }, area);
+}
+
+/// A key and what it does ("⏎ o open/close"), the key in color.
+fn key_item(item: &str) -> Line<'static> {
+    let is_key = |w: &str| w.chars().count() == 1 || w == "jk" || !w.is_ascii()
+        || ["Ctrl-", "PgUp", "Home", "End", "Esc"].iter().any(|k| w.starts_with(k));
+    let words: Vec<&str> = item.split(' ').collect();
+    let (keys, does) = words.split_at(words.iter().take_while(|w| is_key(w)).count());
+    let mut spans = vec![keys.join(" ").cyan().bold()];
+    if !does.is_empty() {
+        spans.push(format!(" {}", does.join(" ")).dim());
+    }
+    Line::from(spans)
+}
+
+/// The bottom rows, at most 3 so that the text above keeps its place: the keys, never broken inside one, then the
+/// status, cut to the room they leave. A long error and its help are not cut: the keys make room for them.
+fn foot_lines(keys: &str, status: &str, alert: bool, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(1).max(1);
+    let add = |rows: &mut Vec<Line<'static>>, item: Line<'static>| match rows.last_mut() {
+        Some(row) if row.width() + 2 + item.width() <= room => {
+            row.spans.push(Span::raw("  "));
+            row.spans.extend(item.spans);
+        }
+        _ => rows.extend(wrap_line(&item, room)),
+    };
+    let mut rows = vec![];
+    for item in keys.split("  ") {
+        add(&mut rows, key_item(item));
+    }
+    if alert {
+        let status = Line::from(status.to_string().yellow());
+        rows.truncate(3 - wrap_line(&status, room).len().min(3));
+        add(&mut rows, status);
+    } else {
+        rows.truncate(3);
+        let left = room.saturating_sub(rows.last().map_or(0, Line::width) + 2);
+        if rows.len() < 3 || left >= 10 {
+            let status = clip(status, if rows.len() < 3 { room } else { left });
+            add(&mut rows, Line::from(status.dim()));
+        }
+    }
+    rows.truncate(3);
+    rows.iter_mut().for_each(|row| row.spans.insert(0, Span::raw(" ")));
+    rows
 }
 
 fn git(wt: &str, args: &[&str]) -> String {
@@ -572,6 +636,7 @@ pub(super) enum Spot {
     Head(String),  // a heading of the Issue, by its key: opened or closed
     Stop(Rc<str>), // an item or a folded section of the decision view, by its key: ticked, or opened or closed
     Pr,            // the PR's URL in the decision view: opened in the browser
+    Link(String),  // a link in the text, by its URL: opened in the browser
 }
 
 /// The Issue: its Goal from the local copy of the board, then its comments, oldest first, as last read from GitHub.
@@ -583,7 +648,7 @@ fn issue_lines(t: &Task, age: f64, comments: Option<&Comments>, offset: i64, wid
                opened: &HashMap<String, bool>) -> (Vec<Line<'static>>, Vec<Head>, Vec<(String, bool)>) {
     let mut lines = vec![
         Line::from(format!("#{} {}", t.id, t.title)).bold(),
-        Line::from(format!("{} (local copy from {} ago)", t.url, ago(age))).dim(),
+        Line::from(vec![link_span(&t.url), format!(" (local copy from {} ago)", ago(age)).dim()]),
         Line::default(),
     ];
     let (mut heads, mut folds) = (vec![], vec![]);
@@ -1007,6 +1072,7 @@ impl Reader {
                 if self.decide.on_fold() { self.toggle() } else { self.tick() }
             },
             Spot::Pr => return self.decide.pr(),
+            Spot::Link(url) => return Some(url),
         }
         None
     }
@@ -1103,8 +1169,10 @@ impl Reader {
         // a new size keeps the reader at the end when it was there, else on the line it showed at the top
         let resized = (body.width, body.height) != self.size;
         let at_end = resized && self.bottom > 0 && self.pos[self.view as usize].top >= self.bottom;
+        let mut before = None; // the lines made for the width before
         if self.view.has_comments() && self.issue_width != body.width {
             self.issue_width = body.width;
+            before = Some(std::mem::take(&mut self.lines));
             self.fill(self.age);
         }
         let (width, height, wrap) = (body.width, body.height as usize, self.view.wraps());
@@ -1114,8 +1182,10 @@ impl Reader {
             if p.width != 0 && p.width != width && self.view != View::Decide { // it keeps its place itself: fill()
                 // its rows at the width it was last shown at: kept, or counted again after a switch
                 p.top = match &self.rows {
-                    Some((w, old, _)) if *w == p.width => same_place(old, &rows, p.top),
-                    _ => same_place(&screen_rows(&self.lines, p.width, wrap), &rows, p.top),
+                    Some((w, old, _)) if *w == p.width => same_place(old, &rows, p.top, |line| {
+                        before.as_ref().map_or(line, |before| same_line(before, &self.lines, line))
+                    }),
+                    _ => same_place(&screen_rows(&self.lines, p.width, wrap), &rows, p.top, |line| line),
                 };
             }
             let widest = if wrap { 0 } else { self.lines.iter().map(Line::width).max().unwrap_or(0) };
@@ -1189,10 +1259,26 @@ impl Reader {
                 .bold().cyan()]), left);
             self.decide.look(p.top, height);
             f.render_widget(Paragraph::new(self.decide.rows(&self.lines, p.top, height)), body);
+            self.find_links(f, body);
             return;
         }
         f.render_widget(Line::from(vec![name, title.bold()]), left);
         draw_rows(f, body, &self.lines, rows, wrap, p.top, p.left, mark);
+        self.find_links(f, body);
+    }
+
+    /// Notes where the links are on the screen just drawn, before what else a click there acts on.
+    fn find_links(&mut self, f: &mut Frame, body: Rect) {
+        let buf = f.buffer_mut();
+        let mut links = vec![];
+        for at in body.intersection(buf.area).positions() {
+            let cell = &mut buf[at];
+            if let Some(url) = url_of(cell.underline_color) {
+                links.push((Rect::new(at.x, at.y, cols(cell.symbol()).max(1) as u16, 1), Spot::Link(url)));
+            }
+            cell.underline_color = Color::Reset; // it was only the link's number
+        }
+        self.spots.splice(0..0, links);
     }
 }
 
@@ -1793,11 +1879,9 @@ impl App {
                          b browser  Esc back  q quit")
             }
         };
-        // the keys, then the status; up to 3 lines, so that a long error and its help are not cut off
-        let width = (keys.chars().count() + status.chars().count() + 4).max(1);
-        let foot_rows = width.div_ceil((f.area().width as usize).saturating_sub(10).max(1)).clamp(1, 3) as u16;
-        let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(foot_rows)])
-            .areas(f.area());
+        let foot_rows = foot_lines(&keys, &status, self.alert, f.area().width as usize);
+        let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(1),
+                                                   Constraint::Length(foot_rows.len() as u16)]).areas(f.area());
         // under the text: what the last action came to, the comment box, then the decision view's actions. In a short
         // terminal the text and what happened give up their rows first, and while the person writes, all but the box
         let width = body.width.min(TEXT_MAX);
@@ -1856,9 +1940,7 @@ impl App {
             draw_ask(f, body, ask);
         }
 
-        let status = if self.alert { format!("  {status}").yellow() } else { format!("  {status}").dim() };
-        let foot_line = Line::from(vec![format!(" {keys} ").reversed(), status]);
-        f.render_widget(Paragraph::new(foot_line).wrap(Wrap { trim: false }), foot);
+        f.render_widget(Paragraph::new(foot_rows), foot);
 
         if let Some((t, title, _)) = &self.confirm {
             let area = f.area();
@@ -1885,7 +1967,13 @@ impl App {
         for (key, action) in [('a', approve), ('s', Action::SendBack), ('m', Action::Note)] {
             let label = format!(" {key} {} ", action.label());
             let usable = r.refusal(action).is_none() && self.running.is_none();
-            spans.extend([if usable { label.bold().reversed() } else { label.dim() }, Span::raw("  ")]);
+            // one filled button, the one that moves the card on; the others look like the keys in the bottom row
+            spans.extend(match key {
+                _ if !usable => vec![label.dim()],
+                'a' => vec![label.green().bold().reversed()],
+                _ => vec![format!(" {key}").cyan().bold(), format!(" {} ", action.label()).bold()],
+            });
+            spans.push(Span::raw("  "));
         }
         spans.push(match (&self.running, r.refusal(approve)) {
             (Some(run), _) => run.line(),
@@ -2811,9 +2899,49 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_has_its_keys_in_color_and_never_breaks_inside_one() {
+        let keys = "↑↓ jk scroll  PgUp/PgDn/Space page  Home/End  n p item/section  ⏎ o open/close  a all sections  Esc back";
+        let rows = foot_lines(keys, "a status", false, 40);
+        let shown: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        assert_eq!(shown, [" ↑↓ jk scroll  PgUp/PgDn/Space page", " Home/End  n p item/section", " ⏎ o open/close  a all sections"]);
+        assert!(foot_lines(keys, "a long status", false, 50).last().unwrap().to_string().ends_with("  a long status"));
+        assert!(rows.iter().flat_map(|r| &r.spans).all(|s| !s.style.add_modifier.contains(Modifier::REVERSED)));
+        let colored: Vec<&str> = rows.iter().flat_map(|r| &r.spans).filter(|s| s.style.fg == Some(Color::Cyan))
+            .map(|s| s.content.as_ref()).collect();
+        assert_eq!(colored, ["↑↓ jk", "PgUp/PgDn/Space", "Home/End", "n p", "⏎ o", "a"]);
+        // an error is whole, and the keys give up their rows for it
+        let error = "error: something long went wrong here and this is its help END";
+        let rows = foot_lines(keys, error, true, 40);
+        let shown = rows.iter().map(|r| r.to_string()).collect::<String>();
+        assert!(rows.len() == 3 && shown.contains("↑↓ jk scroll") && shown.ends_with("END"), "{shown}");
+        for width in 0..30 {
+            assert!(foot_lines(keys, error, true, width).len() <= 3);
+        }
+    }
+
+    #[test]
+    fn a_new_width_keeps_the_line_at_the_top_though_a_table_above_it_takes_more_lines() {
+        let body = format!("| A | B | C |\n|---|---|---|\n| x | {0} | {0} |\n\nsame\n\nTHE-LINE\n\nsame\n{1}", "語".repeat(60), "\nrow\n".repeat(60));
+        let mut r = Reader::new(Task { body, ..card(5, "Ready") }, View::Issue, 0);
+        r.comments = Some(comments(&[]));
+        r.fill(0.0);
+        let top = |r: &mut Reader, w: u16| {
+            let mut term = Terminal::new(TestBackend::new(w, 12)).unwrap();
+            let buf = term.draw(|f| r.draw(f, Rect::new(0, 0, w, 1), Rect::new(0, 1, w, 11))).unwrap().buffer.clone();
+            screen(&buf)[1].clone()
+        };
+        top(&mut r, 100);
+        let at = r.lines.iter().position(|l| l.to_string() == "THE-LINE").unwrap();
+        r.scroll(at as isize);
+        for w in [100, 40, 70, 100] {
+            assert_eq!(top(&mut r, w), "THE-LINE", "{w}");
+        }
+    }
+
+    #[test]
     fn while_writing_the_footer_starts_with_how_to_send_the_text_and_names_only_what_the_card_allows() {
-        const BOTH: &str = " Ctrl-S sends the card back, Ctrl-N leaves a note (or Esc, then s or m)  ";
-        const NOTE: &str = " Ctrl-N leaves the text as a note (or Esc, then m)  ";
+        const BOTH: &str = " Ctrl-S sends the card back, Ctrl-N leaves a note (or Esc, then s or m)";
+        const NOTE: &str = " Ctrl-N leaves the text as a note (or Esc, then m)";
         // the rows under the box while a text is written, the first of them with the way to send it
         let foot = |app: &mut App, width: u16| {
             app.key(KeyCode::Char('e'), false);
@@ -3091,6 +3219,40 @@ mod tests {
 
     fn press(app: &mut App, at: Position, kind: MouseEventKind, modifiers: KeyModifiers) {
         app.mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers });
+    }
+
+    #[test]
+    fn a_click_on_a_link_gives_its_url_on_every_row_it_takes_and_in_a_table() {
+        let long = format!("https://a.b/{}", "long/".repeat(30));
+        let body = format!("- 料金: {long}\n- [日本語の文](https://c.d/e)です\n\n| A | B |\n|---|---|\n| x | {} https://t.u/v |\n\n\
+                            - [bad](file:///x.app)", "語".repeat(60));
+        for (view, status) in [(View::Issue, "Ready"), (View::Decide, "Backlog")] {
+            let mut app = app(vec![Task { body: body.clone(), ..card(5, status) }]);
+            let mut r = Reader::new(app.board[0].clone(), view, 0);
+            r.comments = Some(comments(&[]));
+            r.fill(0.0);
+            app.reader = Some(r);
+            let mut term = Terminal::new(TestBackend::new(60, 50)).unwrap();
+            let buf = term.draw(|f| app.draw(f)).unwrap().buffer.clone();
+            assert!(buf.content.iter().all(|c| c.underline_color == Color::Reset)); // nothing of it reaches the terminal
+            let rows = screen(&buf);
+            let r = app.reader.as_mut().unwrap();
+            let mut at = |text: &str, right| r.click(place(&rows, text, right));
+            assert_eq!(at("https://a.b/", 0).as_deref(), Some(long.as_str()));
+            let first = rows.iter().position(|r| r.contains("https://a.b/")).unwrap();
+            let next = &rows[first + 1..];
+            assert!(next[0].contains("long/"), "{rows:#?}");
+            let mut below = place(next, "long/", 0);
+            below.y += first as u16 + 1;
+            assert_eq!(app.reader.as_mut().unwrap().click(below).as_deref(), Some(long.as_str()));
+            let r = app.reader.as_mut().unwrap();
+            let mut at = |text: &str, right| r.click(place(&rows, text, right));
+            for (text, right, url) in [("日本語の文", 0, Some("https://c.d/e")), ("日本語の文", 9, Some("https://c.d/e")),
+                                       ("です", 0, None), ("https://c.d/e", 0, Some("https://c.d/e")),
+                                       ("https://t.u/v", 3, Some("https://t.u/v")), ("bad", 0, None), ("料金", 0, None)] {
+                assert_eq!(at(text, right).as_deref(), url, "{text} {right}: {rows:#?}");
+            }
+        }
     }
 
     #[test]
