@@ -12175,6 +12175,39 @@ sys.exit(code)
         self.assertEqual(self.gh()["merged_order"], [self.pr(tid)["url"]])
         self.assertEqual(self.status(tid), "Done")
 
+    def pushes_fail(self, times, said="fatal: unable to access 'https://github.com/jyoka/app/': The requested URL returned error: 502"):
+        """The next `times` git pushes get no answer from GitHub."""
+        real, left = shutil.which("git", path=os.environ["PATH"]), self.root / "pushes-to-fail"
+        left.write_text("x" * times)
+        fake = self.root / "fakebin/git"
+        fake.write_text(f"""#!{sys.executable}
+import os, sys
+left = open({str(left)!r}).read() if "push" in sys.argv else ""
+if left:
+    open({str(left)!r}, "w").write(left[1:])
+    sys.exit({said!r})
+os.execv({real!r}, [{real!r}, *sys.argv[1:]])
+""")
+        fake.chmod(0o755)
+
+    def test_one_push_of_the_queue_that_github_did_not_answer_is_made_again(self):
+        self.queue_on()
+        first, second = self.in_review("ok", "second")
+        self.push_to_main("other.txt", "someone else's feature\n")
+        self.task("merge", first)
+        self.pushes_fail(1)
+        self.assertIn("error: 502", self.task())
+        self.assertEqual(self.status(first), "In review")
+        self.assertIn(f"merged main into task/{first} and pushed", self.task())
+        self.wait_for(lambda: self.task() and self.status(first) == "Done")
+        self.task("merge", second)  # the same for the merge commit of a conflict fix
+        self.pushes_fail(1)
+        self.task()
+        self.fix_ended(second)
+        self.assertEqual(self.status(second), "In review")
+        self.wait_for(lambda: self.task() and self.status(second) == "Done")
+        self.assertNotIn("Blocked", self.queue_events(first) + self.queue_events(second))
+
     def test_a_conflict_fix_whose_push_failed_is_pushed_and_merged_when_queued_again(self):
         self.queue_on()
         first, second = self.in_review("first", "second")

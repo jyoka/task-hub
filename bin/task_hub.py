@@ -7327,7 +7327,7 @@ def merge_update(t, e, pr, settings):
         if git_out(wt, "rev-parse", "HEAD") == git_out(wt, "rev-parse", f"origin/{head}"):
             queue_set(e, step="ci", since=now())  # up to date already: its checks are the ones to wait for
             return merge_ci(t, e, pr, settings)
-        failed = push_failed(wt, head)
+        failed = push_failed(wt, head)  # GitHub away: the same step at the next check pushes this very commit
         if failed:  # the merge commit stays in the worktree, never reset away: queued again, it is pushed then
             return merge_block(t, e, failed)
         queue_set(e, step="ci", since=now())
@@ -7350,10 +7350,14 @@ def merge_update(t, e, pr, settings):
 
 
 def push_failed(wt, head):
-    """Push the worktree's HEAD to the PR's branch: "" when it got there, else why not (the commit stays local)."""
+    """Push the worktree's HEAD to the PR's branch: "" when it got there, else why not (the commit stays local).
+    Raises GitHubAway when GitHub only gave no answer for now: the same push may well work in a minute."""
     r = git_shared(wt, "push", "-q", "origin", f"HEAD:{head}")
     if r.returncode == 0:
         return ""
+    e = github_error(r.stderr or r.stdout or "", git=True)
+    if isinstance(e, GitHubAway):
+        raise GitHubAway(f"pushing {head} failed: {git_said(r)}")
     return f"pushing {head} failed, the merge commit is kept in {home(wt)}: {git_said(r)}"
 
 
@@ -8564,7 +8568,10 @@ def fix_conflicts(t, wt, base, say, theirs):
             return f"conflict markers are left in {', '.join(dict.fromkeys(left))}", report, conflicted, False
     git_shared(wt, "commit", "-q", "--no-edit", check=True)  # MERGE_HEAD: a commit with both parents
     note_merge(t, wt)
-    failed = push_failed(wt, t["branch"])
+    try:
+        failed = outlast(lambda _again: push_failed(wt, t["branch"]), say)
+    except GitHubAway as e:
+        failed = f"{e}; the merge commit is kept in {home(wt)}"
     if failed:
         return failed, report, conflicted, True
     say(f"== pushed the merge of {base} into {t['branch']}")

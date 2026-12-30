@@ -892,7 +892,9 @@ wait for merge、Blocked のカードだけ)です。
   レポートに `## Blocked` がない、`MERGE_HEAD` が残っている、`git add -A` のあとに未解決のファイルも
   `<<<<<<<`、`>>>>>>>` の行もない、を確かめてから `git commit --no-edit`(親が 2 つ)と push をします。どれかが
   だめなら `git merge --abort`、`reset --hard` と、増えたファイルだけの `clean -fd` で元に戻し、カードを Blocked にします。push だけが
-  失敗したときは、作ったマージコミットを戻さずに worktree に残して Blocked にします(`push_failed`。`merge_update` も同じ)
+  断られたときは、作ったマージコミットを戻さずに worktree に残して Blocked にします(`push_failed`。`merge_update` も同じ)。
+  GitHub がしばらく答えないだけなら(`GitHubAway`)Blocked にしません。`merge_update` は次の確認で同じコミットを push し、
+  `task _fix` は `outlast` で間を空けてやり直します。
   理由に入れる git の出力は `git_said` で整えます。`\r` で描き直された行は最後の描画だけ、ANSI の消去コードと
   sideband の空白は消し、300 文字ほどに収まるよう行ごとに `remote:`(フックのことば)、`! [rejected]` の順に残します。
   長すぎる行は 300 文字で切るので、少なくとも 1 行は必ず残ります。`run(..., check=True)` が失敗したときの
@@ -1839,6 +1841,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_done_by_github_is_told_once_when_two_task_hubs_see_it_at_once`)
 71. 利用の上限のあとの再開が GitHub の一時的な失敗に当たっても、カードは人に回らず、次の確認で再開する
     (`test_a_resume_after_a_usage_limit_that_github_does_not_answer_is_made_at_the_next_check`)
+72. キューの push が GitHub の一時的な失敗に当たっても、カードは Blocked にならず、同じマージコミットをもう一度 push する
+    (`test_one_push_of_the_queue_that_github_did_not_answer_is_made_again`)
 
 ## 10. テストの仕組み
 
