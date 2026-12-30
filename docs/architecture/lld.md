@@ -244,7 +244,13 @@ flowchart LR
   (出力が流れたり描き直されたりすると、最初の行が画面から消えるため)。8 秒たっても消えなければ Enter を送ってもう 8 秒待ち、
   それでも残っていれば自分で消して開始の失敗にします。先に消した方が決まるので、あきらめたあとに実行が遅れて始まることはありません。
   ランチャーがすでに消えていたら(直前に始まった)、失敗にしません
-- `task _run` は自分の pid を記録します。同期は `alive` でプロセスを確かめ、消えていてカードが In progress なら、
+- `task _run` は、始めに自分の pid を記録します(`claim_run`)。`launch_lock` を待って取り、記録を読み直し、pid が空のときだけ
+  書いて進みます。空でなければ、別の実行がもう始まっています。記録がなければ、片付けられています。どちらでも
+  `== task <番号>: another run of it has started; this one ends` のように 1 行出して、何にも触らずに終わります
+  - `_run` が pid を書く前にマシンが 2 分より長く眠ると、起きた同期が、実行が消えたと見て再開するためです(2 つ目の実行)
+  - `task _fix` も同じです。ただし pid は `launch_fix` が先に書いているので、自分か親(Windows の venv は親が起動役)の pid なら進みます。
+    段階が `conflict-fix` でなければ進みません
+- 同期は `alive` でプロセスを確かめ、消えていてカードが In progress なら、
   `resumable` が通れば 1 回だけ `relaunch` で再開し、通らなければ Blocked にします(4.1)。`relaunch` は残ったエージェントの
   グループを先に止め(`stop_left_agent`)、`launch` と同じ起動の部分(`start_run`)で `task _run <id>` を始めます。
   コマンドの形は同じなので、`alive` と task-rs はそのまま実行と見なします
@@ -1187,7 +1193,7 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 - 1 つのファイルを書くのは 1 者だけにします。`runs/<id>.json` は `launch` が作り、そのあとは `task _run` だけが
   書きます(同期は書かない。`slow` を 1 回だけにする判定も `events.jsonl` を見る)。ただし `relaunch` は、`launch_fix` と
   同じく、`launch_lock` を持って実行が生きていないことを確かめてから書きます(`resumes`、`resume_stage`、`resumed_at`、
-  空の `pid`)。そのあとは、起動した `task _run` だけが書きます。マージキューも同じで、実行が
+  空の `pid`)。そのあとは、起動した `task _run` のうち、`launch_lock` を持って pid を書けた 1 つだけが書きます(`claim_run`)。マージキューも同じで、実行が
   生きていないときに `merge_worktree` か `launch_fix` が書き、そのあとは `task _fix` だけが書きます。`alive` は
   `_run <id>` と `_fix <id> <base>` のどちらも、そのタスクの実行と見なします
 - `merge-queue.json` だけは `task merge` と同期の 2 者が書くので、読んで変えて書く間 `merge-queue.lock` を持ちます。
@@ -1483,6 +1489,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
 | clone の設定(`.git/config`)を別の git が書いている | `git_config` が 10 秒までやり直す。過ぎたら、開始なら Blocked(理由は git の `could not lock config file ...`)、実行の終わりと片付けなら進む。ロックのファイルは消さない |
 | カードを動かしてから、出来事を書く前に止まった。動かした返事が届かなかった | 次の同期が `moves/<id>.json` から出来事を書き、通知も出す(`moved: task <番号> to ...` の 1 行)。動いていなければ捨てる |
+| `_run` が pid を書く前にマシンが眠り、起きたら 2 つ目の実行が始まっていた | 先に pid を書いたほうだけが進む(`claim_run`)。もう一方は 1 行出して終わる |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
 | Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
 | Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
@@ -1721,6 +1728,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_run_killed_right_after_it_moved_its_card_still_gets_its_event`、
     `test_a_move_whose_answer_was_lost_gets_its_event_and_one_that_failed_gets_none`、
     `test_the_next_move_of_a_card_writes_the_event_the_last_one_lost`)
+57. 始まった直後のスリープで同じタスクの `_run` が 2 つになっても、進むのは 1 つだけで、エージェントも 1 つだけ
+    (`test_a_run_that_slept_through_its_own_restart_leaves_the_task_to_the_new_one`)
 
 ## 10. テストの仕組み
 

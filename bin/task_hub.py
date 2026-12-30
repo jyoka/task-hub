@@ -2334,10 +2334,30 @@ def write_atomic(path, text):
         temp.unlink(missing_ok=True)
 
 
-def launch_lock(tid):
+def launch_lock(tid, wait=False):
     """Held by the one process starting this task's run: `task start` and the watch can both see the card Ready.
     Yields False while another process holds it. The system lets go of it when its holder exits or is killed."""
-    return file_lock(RUNS / f"{tid}.lock")
+    return file_lock(RUNS / f"{tid}.lock", wait)
+
+
+def claim_run(tid, fix=False):
+    """Make this process the one run of the task (fix: its conflict fix), under the lock of whoever starts runs: its
+    record, with this pid in it. None when the record is not this run's to take: the machine slept before the pid was
+    written, and a check of the board, which saw no process, started another run (or cleaned the task up)."""
+    while True:
+        with launch_lock(tid, wait=True) as mine:
+            if not mine:  # Windows stops waiting after about 10 seconds
+                continue
+            t = {"id": tid, **load_run(tid)}
+            # launch_fix writes the pid of the process it started: this one, or the launcher of a venv's python
+            free = ("", str(os.getpid()), str(os.getppid())) if fix else ("",)
+            if t.get("log") and t.get("pid", "") in free and (t.get("stage") == "conflict-fix") == fix:
+                t["pid"] = str(os.getpid())
+                save_run(t)
+                return t
+        why = "another run of it has started" if t.get("log") else "its run was cleaned up"
+        print(f"== task {tid}: {why}; this one ends", flush=True)
+        return None
 
 
 @contextlib.contextmanager
@@ -5948,11 +5968,11 @@ INTERRUPTS = [s for s in (getattr(signal, "SIGHUP", None), signal.SIGTERM) if s]
 
 
 def cmd_run(a):
-    t = {"id": a["id"], **load_run(a["id"])}
     # started from a shell without job control (`task watch &` in a script), it would ignore SIGINT: `task stop` sends it
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    t["pid"] = str(os.getpid())
-    save_run(t)
+    t = claim_run(a["id"])
+    if not t:
+        return
     log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
 
     def say(line):
@@ -8094,11 +8114,11 @@ def build_fix_prompt(t, base, conflicted):
 def cmd_fix(a):
     """One conflict fix (launch_fix): merge the base into the PR's own branch, let the agent resolve the conflicts,
     make the merge commit (two parents) and push it. One that cannot be finished is undone, and the card is Blocked."""
-    t = {"id": a["id"], **load_run(a["id"])}
     # started from a shell without job control (`task watch &` in a script), it would ignore SIGINT: `task stop` sends it
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    t["pid"] = str(os.getpid())
-    save_run(t)
+    t = claim_run(a["id"], fix=True)
+    if not t:
+        return
     log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
 
     def say(line):

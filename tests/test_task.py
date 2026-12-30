@@ -30,6 +30,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import types
@@ -2286,18 +2287,22 @@ os.execv(real, [real, *sys.argv[1:]])
 
     def killed_after(self, *words):
         """A task's `_run` ends as if by kill -9 right after its gh call with these words has worked."""
+        self.at_the_start_of_a_run(f"""
+class Popen(subprocess.Popen):
+    def communicate(self, *a, **k):
+        got = super().communicate(*a, **k)
+        if set({words!r}) <= set(map(str, self.args)) and self.returncode == 0:
+            os.kill(os.getpid(), 9)
+        return got
+subprocess.Popen = Popen
+""")
+
+    def at_the_start_of_a_run(self, code):
+        """Every task's `_run` runs this Python code first."""
         site = self.root / "site"
         site.mkdir()
-        (site / "sitecustomize.py").write_text(f"""import os, subprocess, sys
-if "_run" in sys.orig_argv:
-    class Popen(subprocess.Popen):
-        def communicate(self, *a, **k):
-            got = super().communicate(*a, **k)
-            if set({words!r}) <= set(map(str, self.args)) and self.returncode == 0:
-                os.kill(os.getpid(), 9)
-            return got
-    subprocess.Popen = Popen
-""")
+        (site / "sitecustomize.py").write_text("import os, subprocess, sys, time\nif '_run' in sys.orig_argv:\n"
+                                               + textwrap.indent(code, "    "))
         self.env["PYTHONPATH"] = str(site)
 
     def hung_pids(self):
@@ -5606,6 +5611,33 @@ wait
 
     def notifications_of(self, tid, event):
         return [n for n in self.notifications() if f"#{tid} {event}:" in " ".join(n)]
+
+    def test_a_run_that_slept_through_its_own_restart_leaves_the_task_to_the_new_one(self):
+        # the machine slept right after `task start`, before `_run` wrote its pid: the next check resumed the task,
+        # and then two agents worked in one worktree
+        asleep, wake = self.root / "asleep", self.root / "wake"
+        self.at_the_start_of_a_run(f"""
+if not os.path.exists({str(asleep)!r}):
+    open({str(asleep)!r}, "w").write(str(os.getpid()))
+    while not os.path.exists({str(wake)!r}):
+        time.sleep(0.05)
+""")
+        tid = self.new("slow")
+        self.task("start", tid)
+        self.wait_for(lambda: asleep.exists() and asleep.read_text())
+        r = self.run_state(tid)
+        self.assertEqual((r["stage"], r["pid"]), ("preparing", ""))
+        self.run_file(tid).write_text(json.dumps({**r, "started": "2026-01-01T00:00:00Z"}))  # over two minutes ago
+        self.assertIn(f"resumed: task {tid}", self.task())
+        self.wait_for(lambda: self.agent_calls())
+        pid = self.run_state(tid)["pid"]
+        wake.touch()
+        self.wait_for(lambda: f"== task {tid}: another run of it has started; this one ends" in self.task("log", tid))
+        self.assertEqual(self.run_state(tid)["pid"], pid)
+        self.assertNotEqual(asleep.read_text(), pid)
+        self.assertEqual(len(self.agent_calls()), 1)
+        os.kill(int(pid), signal.SIGINT)
+        self.assertEqual(self.wait(tid), "Blocked")
 
     def moves_left(self):
         return sorted(f.name for f in (self.root / ".local/state/task-hub/moves").glob("*.json"))
