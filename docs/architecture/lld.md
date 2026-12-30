@@ -1113,15 +1113,17 @@ sequenceDiagram
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
   A と B は `change_checks`(テストを 3 回か 4 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
   コミットに動いていれば止めます。B の draft の PR はありません
+- `decides_tests`: 修正が変えたファイルが、テストの動かし方を決めるものか(`CHANGE_GUARD`、確認のコマンドに出てくる名前)。
+  そうなら `change_checks` はコマンドを動かさずに止めます。`task change allow` の印があるコミットは通します。
+  `change_let_through` は、そのコミットの次の実行からエージェントを外し、`finishing` から始めます
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
-  知らせ(`change_meter`)です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
+  知らせ(`change_meter`)です。相手の返事をカードに書く `change_said` は `change_answers` の中です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
 - `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
   `enqueue` と、変更の PR を見つけた `merge_step` は `sure` で呼びます。カードの本文を信じず、ラベルと約束の `start` の目印で、
-  A か C と分かるものだけを通します。読めなければマージしません
-  カードの本文だけでなく、実行の記録の `contract` と `part` も見ます
+  A か C と分かるものだけを通します。読めなければマージしません。実行の記録の `contract` と `part` も見ます
 
 ## 5. 手元のファイル
 

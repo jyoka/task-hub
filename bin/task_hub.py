@@ -12083,14 +12083,14 @@ def change_new(a):
 
 
 def change_proposal(cfg, repo):
-    """The budget `task change new` writes for the owner to change: 1h and 3M tokens for each card there may be. Tokens
-    only when every agent records them."""
+    """The budget `task change new` writes for the owner to change: 1h and 10M tokens for each card there may be (the
+    median run of docs/design.md used 21 minutes and 5.6M). Tokens only when every agent records them."""
     cards = 2 + min(CHANGE_MAX, sum(r.lower() != repo.lower() for r in cfg["repos"]))
     try:
         tokens = not unmetered(change_agents(), {"tokens": 1})
     except RuntimeError:
         tokens = False
-    return (f"{cards * 3}M tokens, " if tokens else "") + \
+    return (f"{cards * 10}M tokens, " if tokens else "") + \
         f"{cards}h (proposed for {cards} cards; change it to what you want to spend)"
 
 
