@@ -353,7 +353,7 @@ A broken line, and one of a kind it does not know, is skipped.
 
 | Line | What it is |
 |---|---|
-| `{"type":"hello","version":1,"task_rs":"0.4.3"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
+| `{"type":"hello","version":1,"task_rs":"0.4.4"}` | The first line. `version` is the format's: it goes up when a change would break a reader. New fields and new kinds of lines do not raise it, so skip those you do not know |
 | `{"type":"frame","cols":100,"rows":40,"lines":[...],"cursor":{"x":4,"y":35}}` | A whole screen, only when it changed. `cursor` is where the next character goes, only while the comment box has the keys. What the screen is of comes along, only the fields that apply: `card` (the number of the card the keys act on), `open` (`true` when that card is open), `busy` (`"writing"` in the comment box, `"question"` before an action) and `running` (the action under way, `"task merge 5"`) |
 | `{"type":"cards","cards":[...]}` | The answer: the open cards in the board's order, each with `id`, `title`, `status`, `repo`, `agent`, `waits_for` and `review`. With `error` when the board could not be read |
 | `{"type":"detail","id":"5","goal":"...","report":"...","loading":false}` | The answer: the open card's Goal and its latest report as they were written (`null` without one). `loading` is `true` while GitHub is asked. With `error` when that failed, and without `id` when no card is open |
@@ -462,7 +462,7 @@ installs it: it follows only `v1.2.3` tags, so other task-hub users do not get t
 
 ```sh
 uname -m    # must print arm64
-gh release download task-rs-v0.4.3 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
+gh release download task-rs-v0.4.4 -R jyoka/task-hub -p 'task-rs-aarch64-apple-darwin' \
   -O ~/.local/bin/task-rs.new --clobber &&
   chmod +x ~/.local/bin/task-rs.new &&
   mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs
