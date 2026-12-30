@@ -12965,9 +12965,10 @@ def change_deliver(t, wt, partner, base, say):
                 f"{home(path)}: hand it over, or get write access and move the card to Ready")
     say(f"== PR: {t['pr']}")
     try:  # the partner was told not to merge it, and must learn that this is over
-        halts = [c["body"] for c in pr_comments(t) if re.match(CHANGE_MARK + r"(changed|stopped) ", c["body"])]
+        comments = pr_comments(t)
+        halts = pr_marks(comments, CHANGE_MARK + "changed ") + pr_marks(comments, CHANGE_MARK + "stopped ")
         if halts:
-            pr_say(t, ["renewed", partner["version"], str(len(halts))], partner["renewed"])
+            pr_say(t, ["renewed", partner["version"], str(len(halts))], partner["renewed"], comments)
     except GitHubAway:
         raise
     except RuntimeError as e:  # the PR's text says its version anyway
@@ -13037,10 +13038,17 @@ def pr_comments(t):
             gh_json("api", f"repos/{repo}/issues/{number}/comments?per_page=100") or []]
 
 
+def pr_marks(comments, start):
+    """The comments that begin with start, a mark, and that the signed-in account wrote: anyone can write a mark on a PR."""
+    marked = [c for c in comments if c["body"].startswith(start)]
+    me = signed_in().lower() if marked else ""
+    return [c for c in marked if ((c.get("user") or {}).get("login") or "").lower() == me]
+
+
 def pr_say(t, words, text, comments=None):
     """Comment on the card's PR, once: the mark on its first line is how a restarted task-hub knows it did."""
     mark = f"{CHANGE_MARK}{' '.join(words)} -->"
-    if any(c["body"].startswith(mark) for c in (pr_comments(t) if comments is None else comments)):
+    if pr_marks(pr_comments(t) if comments is None else comments, mark):
         return False
     f = DATA / f"change-pr-{t['id']}.md"
     f.write_text(f"{mark}\n\n{text}\n")

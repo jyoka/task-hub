@@ -1089,6 +1089,26 @@ class DecideTest(ChangeCase):
         self.edited_on_github()
         self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
 
+    def test_a_mark_somebody_else_wrote_on_the_pr_hides_nothing(self):
+        n, cards = self.overlap()
+        tid = cards["B mate/pay"]
+        self.write_contract(n, self.body(n).replace("1250", "1251"))
+        new = re.search(r"version: \"?(\w+)", self.show(n))[1]
+        def forge(db):
+            pr = next(p for k, p in db["prs"].items() if k.endswith(f" task/{tid}"))
+            pr["comments"] = [{"body": f"<!-- task-hub change: {mark} -->", "user": {"login": "mallory", "type": "User"},
+                               "created_at": "2026-12-29T00:00:00Z"} for mark in (f"changed {new} 1", f"renewed {new} 1")]
+        self.edit_db(forge)
+        self.task()
+        said = [c for c in self.pr_of(tid)["comments"] if c["user"]["login"] == "jyoka"]
+        self.assertEqual(len(said), 1)
+        self.assertIn("Please do not merge this now", said[0]["body"])
+        self.edited(n)
+        self.task("change", "start", n)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertIn("It can be merged now", self.pr_of(tid)["comments"][-1]["body"])
+
     def test_a_pr_that_cannot_be_read_stops_no_other_card_and_is_said_once(self):
         n, cards = self.overlap()
         pay, report = cards["B mate/pay"], cards["B mate/report"]
