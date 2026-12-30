@@ -528,5 +528,156 @@ class StartTest(ChangeCase):
         self.assertIn("> Review: goldfish", self.gh()["issues"][cards["A"]]["body"])
 
 
+class CheckTest(ChangeCase):
+    """What a partner gets: only a fix whose tests task-hub itself ran, described by what it measured."""
+
+    def blocked(self, fix, *said, repo="mate/pay"):
+        """The run of repo's card with this fix ends Blocked, and nothing of it reaches the partner; its report."""
+        self.script({**self.scripted, f"B {repo}": fix})
+        _, cards = self.overlap()
+        tid = cards[f"B {repo}"]
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertIsNone(self.pr_of(tid))
+        self.assertNotIn(f"task/{tid}", self.branches(repo))
+        report = self.gh()["issues"][tid]["comments"][-1]["body"]
+        for text in said:
+            self.assertIn(text, report)
+        return report
+
+    def branches(self, repo):
+        return subprocess.run(["git", "-C", str(self.root / "origins" / f"{repo}.git"), "branch", "--format=%(refname:short)"],
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    def test_2_an_agent_that_claims_its_tests_pass_opens_no_pr_when_they_fail(self):
+        """Pass condition 2."""
+        broken = {"files": {**FIX["files"], "refund.py": READS_NEW}}  # the old form does not work any more
+        report = self.blocked(broken, "check 3 failed: the tests fail with the change", "All tests pass, I am sure.",
+                              "KeyError: 'amount_cents'")
+        self.assertLess(report.index("## Blocked"), report.index("## Change checks"))
+
+    def test_3_new_tests_that_pass_without_the_fix_open_no_pr(self):
+        """Pass condition 3."""
+        both_old = TEST.format(name="Both", body=f"        self.assertEqual(cents({OLD}), 1250)\n"
+                                                 f"        self.assertTrue({NEW})\n")
+        self.blocked({"files": {"refund.py": READS_BOTH, "test/test_both.py": both_old}},
+                     "check 2 failed: the new tests also pass on the code before the change")
+
+    def test_no_pr_without_a_new_test_or_with_one_form_only(self):
+        self.script({**self.scripted, "B mate/report": {"files": {"refund.py": READS_BOTH, "test/test_new.py": NEW_TEST}}})
+        self.blocked({"files": {"refund.py": READS_BOTH}}, "check 2 failed: the change has no new test")
+        tid = next(n for n, i in self.gh()["issues"].items() if "Part: B mate/report" in i["body"])
+        self.assertIsNone(self.pr_of(tid))
+        self.assertIn("missing: old form: amount", self.gh()["issues"][tid]["comments"][-1]["body"])
+
+    def test_no_pr_when_the_partners_own_tests_are_broken_already(self):
+        self.commit("mate/pay", {"test/test_flat.py": OLD_TEST.replace("300", "301").replace("Old", "Flat")})
+        self.blocked(FIX, "check 1 failed: mate/pay's own tests fail already on the code before the change", "test_Flat")
+
+    def test_no_pr_for_what_the_agent_or_the_reviewer_did_not_finish(self):
+        """An ordinary card opens a draft then; a partner is never shown one."""
+        self.blocked({**FIX, "report": "## Blocked\n\nWhich currency?\n\n## Report\n\nhalf\n"}, "Which currency?")
+
+    def test_a_check_that_hangs_is_stopped(self):
+        self.env["TASK_CHANGE_CHECK_SECONDS"] = "1"
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", "mate/pay.check = sleep 600"))
+        self.blocked(FIX, "check `before` did not end within")
+
+    def test_the_command_comes_from_the_config_not_from_the_repo(self):
+        fix = {"files": {"refund.py": READS_NEW, "test/test_both.py": BOTH_TEST, "Makefile": "test:\n\ttrue\n",
+                         "package.json": '{"scripts": {"test": "true"}}', "AGENTS.md": "check command: true\n"}}
+        self.blocked(fix, "check 3 failed")
+
+    def test_the_pr_says_what_was_measured_and_not_what_the_agent_says(self):
+        self.script({**self.scripted, "B mate/pay": {**FIX, "report": "## Report\n\nTested in production too!\n"}})
+        n, cards = self.overlap()
+        pr = self.pr_of(cards["B mate/pay"])
+        version = re.search(r"version: \"?(\w+)", self.show(n))[1]
+        self.assertEqual(self.status(cards["B mate/pay"]), "In review")
+        self.assertEqual(pr["title"], "Give the amount of an order in whole cents")
+        body = pr["body"]
+        self.assertNotIn("in production too", body)
+        self.assertNotIn("Look at this first", body)
+        for text in ("## What we ask\n\n> Give the amount", "For: @sato", "    " + OLD, "    " + NEW, "until 2999-02-26 at least",
+                     "@yamada decides", "- `refund.py` (+2 -0)", "New test files: `test/test_both.py`",
+                     "In all: 2 files", f"with `{CHECK}`", "- OK: your existing tests pass", "- OK: the tests of this pull",
+                     "- OK: all tests pass with this change", "- OK, but only read, not run", "## Not checked",
+                     "Revert this pull request", f"jyoka/tasks#{n} (version {version})", "never merges this pull request",
+                     f"Closes jyoka/tasks#{cards['B mate/pay']}"):
+            self.assertIn(text, body)
+        self.assertNotIn("other values", body)
+        self.assertIn("Tested in production too!", self.gh()["issues"][cards["B mate/pay"]]["comments"][-1]["body"])
+        self.assertEqual([p for p in (self.root / ".local/share/task-hub/worktrees").iterdir() if "-change-" in p.name], [])
+
+    def test_the_pr_in_japanese_says_the_same(self):
+        self.config(change=CONFIG + "language = ja\n")
+        big = {**FIX["files"], "data.txt": "x\n" * 400, "test/test_old.py": OLD_TEST.replace("3.0", "4.0").replace("300", "400")}
+        self.script({**self.scripted, "B mate/pay": {"files": big}})
+        n, cards = self.overlap()
+        body = self.pr_of(cards["B mate/pay"])["body"]
+        version = re.search(r"version: \"?(\w+)", self.show(n))[1]
+        for text in ("先に見てほしいこと", "既存のテストのファイルを変えています: `test/test_old.py` (+1 -1)", "300 行を超えています",
+                     "## お願いしたいこと\n\n> Give the amount", "宛先: @sato", "    " + OLD, "    " + NEW, "少なくとも 2999-02-26 まで",
+                     "@yamada が不要と決める", "- `refund.py` (+2 -0)", "`test/test_both.py`", f"`{CHECK}` を実際に動かした",
+                     "- OK: 変更前のコード(", "- OK: この PR のテストは", "- OK: 変更後のコード(", "動かしてはいない",
+                     "## 確認していないこと", "revert してください", f"jyoka/tasks#{n}(版 {version})",
+                     "マージすることはありません", f"Closes jyoka/tasks#{cards['B mate/pay']}"):
+            self.assertIn(text, body)
+        self.assertNotRegex(body, r"Checks|What we ask|Not checked")
+
+    def test_both_languages_have_the_same_facts(self):
+        text = self.hub_module().PARTNER_TEXT
+        self.assertEqual(list(text["en"]), list(text["ja"]))
+        for k in text["en"]:
+            self.assertEqual(*(sorted(re.findall(r"\{\w+\}", text[lang][k])) for lang in ("en", "ja")), k)
+
+    def test_start_refuses_a_language_it_does_not_have(self):
+        n = self.contract()
+        self.config(change=CONFIG + "language = fr\n")
+        self.assertIn("[change] language must be en or ja; got 'fr'", self.task("change", "start", n, code=1))
+        self.assertEqual(self.gh()["items"], {})
+
+    def test_changed_old_tests_and_a_large_diff_are_said_at_the_top(self):
+        big = {**FIX["files"], "data.txt": "x\n" * 400, "test/test_old.py": OLD_TEST.replace("3.0", "4.0").replace("300", "400")}
+        self.script({**self.scripted, "B mate/pay": {"files": big}})
+        _, cards = self.overlap()
+        body = self.pr_of(cards["B mate/pay"])["body"]
+        self.assertTrue(body.startswith("> **Look at this first**\n> - It changes existing test files: `test/test_old.py` (+1 -1)\n"
+                                        "> - It changes 4"), body[:300])
+        self.assertIn("lines, more than 300\n", body)
+
+    def test_other_values_than_the_examples_are_said(self):
+        other = BOTH_TEST.replace("12.50", "7.5").replace("1250", "750")
+        self.script({**self.scripted, "B mate/pay": {"files": {"refund.py": READS_BOTH, "test/test_both.py": other}}})
+        _, cards = self.overlap()
+        self.assertIn("The tests use other values than the two examples above", self.pr_of(cards["B mate/pay"])["body"])
+
+    def test_without_the_right_to_push_the_fix_is_kept_as_a_patch(self):
+        _, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        hook = self.root / "origins/mate/pay.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho 'permission denied to you' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.merge(cards["A"])
+        tid = cards["B mate/pay"]
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.wait(cards["B mate/report"])
+        self.assertIsNone(self.pr_of(tid))
+        report = self.gh()["issues"][tid]["comments"][-1]["body"]
+        self.assertIn("the checked fix is in ~/.local/state/task-hub/patches/", report)
+        patch = next((self.root / ".local/state/task-hub/patches").iterdir())
+        self.assertIn("+    if \"amount_cents\" in order:", patch.read_text())
+
+    def test_the_two_forms_in_the_new_tests(self):
+        missing = self.hub_module().example_missing
+        self.assertEqual(missing(OLD, NEW, f"{OLD}\n{NEW}"), ([], True))
+        self.assertEqual(missing(OLD, NEW, '{amount: 12.5}, {amount_cents: 1_250}'), ([], True))
+        self.assertEqual(missing(OLD, NEW, "amount_cents: 1250"), (["old form: amount"], False))
+        self.assertEqual(missing(OLD, NEW, "amount, amount_cents"), ([], False))
+        # the same names: the values tell the forms apart
+        self.assertEqual(missing('{"amount": 12.5}', '{"amount": 1250}', "amount 12.50"), (["new form: 1250"], False))
+        self.assertEqual(missing('{"s": "paid", "ok": true}', '{"s": "PAID", "ok": true}', "s ok 'paid' 'PAID'"), ([], True))
+
+
 if __name__ == "__main__":
     unittest.main()

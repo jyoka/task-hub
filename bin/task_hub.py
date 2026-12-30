@@ -525,7 +525,7 @@ def section(body, name):
 
 
 REPORT_SECTIONS = ("Blocked", "Report", "Please review")  # what an agent's report has (worker/PROMPT.md)
-OWN_SECTIONS = ("Automated review", "Suggested instructions")  # what task-hub adds to its report comment
+OWN_SECTIONS = ("Automated review", "Suggested instructions", "Change checks")  # what task-hub adds to its report comment
 # a line that opens a fenced code block: after at most 3 spaces, or right after the mark of a list item
 LIST_MARK = r"[ \t]*(?:[-*+]|\d+[.)])[ \t]"
 FENCE_OPEN = r"( {0,3}|[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)+)(`{3,}(?=[^`]*$)|~{3,})"
@@ -3262,8 +3262,9 @@ def setup_command(repo):
     return (c.get("setup", repo, fallback="") if c.has_section("setup") else "").strip()
 
 
-def run_setup(t, wt, say):
-    """Run [setup] in the worktree before the agent. Returns why the run cannot go on, or "".
+def run_setup(t, wt, say, stage="setup"):
+    """Run [setup] in the worktree before the agent. Returns why the run cannot go on, or "". stage: where a run cut
+    short here is resumed.
 
     It must leave nothing git would commit: a virtualenv the repository does not ignore, or a lockfile it rewrote,
     would land in the PR.
@@ -3271,7 +3272,7 @@ def run_setup(t, wt, say):
     cmd = setup_command(t["repo"])
     if not cmd:
         return ""
-    set_stage(t, "setup")
+    set_stage(t, stage)
     say(f"== setup: {cmd}")
     before = set(git_shared(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n"))
     changed_before = set(git_shared(wt, "diff", "--name-only", "HEAD").stdout.split("\n"))
@@ -6365,8 +6366,9 @@ def run_task(t, say):
             shared_unlink(wt / NOTES_FILE)
         if status == BLOCKED:
             record["blocked_by"] = ("no report" if not report.strip() else "review" if review_blocked
+                                    else "change" if t.get("change_held")
                                     else "agent" if AgentReport(report).blocked else "no changes")
-        if status == BLOCKED and not review_blocked:  # the agent's own Blocked, not one task-hub gave
+        if status == BLOCKED and not review_blocked and not t.get("change_held"):  # the agent's own Blocked, not one task-hub gave
             try:
                 record["replan"] = run_replan(t, report, say, record["usage"])
             except RuntimeError as e:  # the run itself is already on GitHub
@@ -6434,7 +6436,14 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         git_shared(wt, "commit", "-q", "-m", f"task {t['id']}: {t['title']}", check=True)
     base = base_ref(t, wt)
     ahead = git_shared(wt, "rev-list", "--count", f"{base}..HEAD").stdout.strip() not in ("", "0")
-    if ahead and sandbox_mode() != "off":
+    t["change_held"], partner = "", None
+    if t.get("contract"):  # before anything reaches GitHub, whichever way it is pushed
+        done = ahead and report.strip() and not parsed.blocked and not blocked_override
+        t["change_held"], partner = change_finish(t, wt, done, parsed, say)
+        if t["change_held"] or is_partners(t) and not partner:  # a partner is never shown what is not finished
+            ahead = False
+        blocked_override = blocked_override or t["change_held"]
+    if ahead and sandbox_mode() != "off" and not partner:
         # the agent's user pushes with its own GitHub sign-in; what reached GitHub is then read from GitHub, never
         # from the git the agent could have set up (decision 28)
         push_branch(wt, t["branch"], say)
@@ -6455,7 +6464,13 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
             and re.search(r"(?m)^\d+\.\s", parsed.blocked_text):
         say("== the numbered options under `## Blocked` do not read as 2 or 3 choices: shown as text, no choice to answer")
     head = ""
-    if ahead:
+    if partner:
+        if why := change_deliver(t, wt, partner, base, say):
+            t["change_held"] = parsed.blocked = why
+            ahead = False
+        else:
+            head = partner["head"]
+    elif ahead:
         if sandbox_mode() == "off":
             push_branch(wt, t["branch"], say)
         head = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
@@ -6493,13 +6508,13 @@ def push_branch(wt, branch, say):
         say(f"== pushed, but could not set origin/{branch} as the branch's upstream: {git_said(r)}")
 
 
-def upsert_pr(t, body, draft, base):
+def upsert_pr(t, body, draft, base, title=""):
     pr = find_pr(t)
     body_file = DATA / f"pr-body-{t['id']}.md"
     body_file.write_text(body)
     if pr is None or pr["state"] != "OPEN":
         out_ = gh("pr", "create", "--repo", t["repo"], "--head", t["branch"], "--base", base,
-                  "--title", t["title"], "--body-file", body_file, *(["--draft"] if draft else []))
+                  "--title", title or t["title"], "--body-file", body_file, *(["--draft"] if draft else []))
         url = out_.strip().splitlines()[-1]
     else:
         url = pr["url"]
@@ -11460,10 +11475,11 @@ REMIND_DAYS, ESCALATE_DAYS = 3, 5  # [change] remind_days and escalate_days by d
 
 
 def change_config():
-    """[change] as {repos, check, tests, remind, escalate}: the repos searched for who a change affects, each one's
+    """[change] as {repos, check, tests, language, remind, escalate}: the repos searched for who a change affects, each one's
     check command and test files (by lower-case owner/name), and after how many weekdays without an answer to a PR it is
-    asked about once and then handed to the tie-break person. A name or a value that does not read stops."""
-    c = {"repos": [], "check": {}, "tests": {}, "remind": REMIND_DAYS, "escalate": ESCALATE_DAYS}
+    asked about once and then handed to the tie-break person. language: what a partner reads (PARTNER_TEXT). A name or a value that does not read stops."""
+    c = {"repos": [], "check": {}, "tests": {}, "remind": REMIND_DAYS, "escalate": ESCALATE_DAYS,
+         "language": "en"}
 
     def bad(why):
         fail(f"[change] {why}", f"fix it in {home(CONFIG)} (see docs/usage.md)")
@@ -11479,8 +11495,13 @@ def change_config():
             if not re.fullmatch(r"\d+", value) or int(value) < 1:
                 bad(f"{key} must be a whole number of weekdays, 1 or more; got {value!r}")
             c[key.removesuffix("_days")] = int(value)
+        elif key == "language":
+            if value not in PARTNER_TEXT:
+                bad(f"language must be {' or '.join(PARTNER_TEXT)}; got {value!r}")
+            c["language"] = value
         else:
-            bad(f"takes repos, <owner>/<repo>.check, <owner>/<repo>.tests, remind_days and escalate_days; got {key!r}")
+            bad(f"takes repos, <owner>/<repo>.check, <owner>/<repo>.tests, language, remind_days and "
+                "escalate_days; got {key!r}")
     if c["escalate"] < c["remind"]:
         bad(f"escalate_days ({c['escalate']}) must not be smaller than remind_days ({c['remind']})")
     return c
@@ -12452,6 +12473,324 @@ def change_show(a):
         *([f"used: {budget_text('seconds', used['seconds'])}{limit('seconds')}, "
            f"{budget_text('tokens', used['tokens'])}{limit('tokens')} (on this machine)"] if rows else []),
         *change_todo(problems))
+
+
+CHECK_SECONDS = int(os.environ.get("TASK_CHANGE_CHECK_SECONDS") or 1800)  # one run of a partner's tests
+CHECK_OUTPUT = 4000  # characters of a failed check's output on the card
+CHANGE_LINES = 300  # a partner's PR with more changed lines says so at its top
+PATCHES = STATE / "patches"  # finished fixes that could not be pushed, for the owner to hand over
+# What a partner reads, in [change] language: they never see task-hub, only their pull request. Everything else, the
+# contract and the cards included, is the owner's and stays English. Both languages say the same facts.
+PARTNER_TEXT = {
+    "en": {
+        "first": "Look at this first",
+        "tests_changed": "It changes existing test files: {files}",
+        "large": "It changes {lines} lines, more than {most}",
+        "ask": "What we ask", "for": "For: {who}", "old": "The old form:", "new": "The new form:",
+        "nothing": "If you do nothing",
+        "nothing_text": "Everything works as it does now, until {until} at least. The old form is not removed before this "
+                        "pull request is merged, or {tie} decides that it is not needed. No answer is never taken for a yes.",
+        "changed": "What changed", "more": "and {n} more files", "total": "In all: {files} files, +{added} -{removed} lines",
+        "new_tests": "New test files: {files}", "none": "none",
+        "checks": "Checks",
+        "checks_text": "A program ran these with `{command}`. They are not what the AI says.",
+        "ok1": "OK: your existing tests pass on the code before this change ({base})",
+        "ok2": "OK: the tests of this pull request fail on the code before this change",
+        "ok3": "OK: all tests pass with this change ({head})",
+        "ok4": "OK, but only read, not run: the lines added to the tests have the field names of the old and the new form. "
+               "That the tests really go through both was not checked",
+        "values": "The tests use other values than the two examples above",
+        "unchecked": "Not checked",
+        "unchecked_text": "How it behaves in production, and whatever your tests do not cover.",
+        "undo": "To undo it", "undo_text": "Revert this pull request.",
+        "contract": "Contract",
+        "contract_text": "{ref} (version {version}). When the contract changes, this pull request stops and is checked again.",
+        "decide": "You decide: task-hub never merges this pull request. An AI ({agent}) wrote the code.",
+        "changed_pr": "Please do not merge this now. The contract {ref} changed from version {old} to {new}, and this pull "
+                      "request is for the old one. It will be updated and checked again.",
+        "stopped_pr": "Please do not merge this now. The change {ref} was stopped: {reason}",
+        "reminder": "{who} This pull request has waited {days} working days for an answer. Merge it, ask for changes, or "
+                    "close it to say no. Nothing is merged or removed without an answer.",
+        "someone": "Hello.", "tie_nobody": "the person the contract names",
+    },
+    "ja": {
+        "first": "先に見てほしいこと",
+        "tests_changed": "既存のテストのファイルを変えています: {files}",
+        "large": "変更が {lines} 行あり、{most} 行を超えています",
+        "ask": "お願いしたいこと", "for": "宛先: {who}", "old": "古い形:", "new": "新しい形:",
+        "nothing": "何もしないとどうなるか",
+        "nothing_text": "少なくとも {until} までは、今のまま動きます。この PR がマージされるか、{tie} が不要と決めるまで、"
+                        "古い形は消しません。返事がないことを、同意とは扱いません。",
+        "changed": "変えたところ", "more": "ほか {n} ファイル", "total": "合計: {files} ファイル、+{added} -{removed} 行",
+        "new_tests": "新しいテストのファイル: {files}", "none": "なし",
+        "checks": "確認の結果",
+        "checks_text": "プログラムが `{command}` を実際に動かした結果です。AI の自己申告ではありません。",
+        "ok1": "OK: 変更前のコード({base})で、既存のテストが全部通る",
+        "ok2": "OK: この PR のテストは、変更前のコードでは落ちる",
+        "ok3": "OK: 変更後のコード({head})で、テストが全部通る",
+        "ok4": "OK(文字の確認だけで、動かしてはいない): テストに足した行に、古い形と新しい形の項目名がある。"
+               "テストが本当に両方を通るかは確かめていない",
+        "values": "テストの値は、上の 2 つの例とは違います",
+        "unchecked": "確認していないこと",
+        "unchecked_text": "本番での動きと、そちらのテストが見ていないこと。",
+        "undo": "元に戻すには", "undo_text": "この PR を revert してください。",
+        "contract": "約束",
+        "contract_text": "{ref}(版 {version})。約束が変わると、この PR は止まり、確認をやり直します。",
+        "decide": "決めるのはそちらです。task-hub がこの PR をマージすることはありません。コードは AI({agent})が書きました。",
+        "changed_pr": "この PR は、まだマージしないでください。約束 {ref} が版 {old} から {new} に変わり、この PR は古い版の"
+                      "ものです。新しい版に直して、確認をやり直します。",
+        "stopped_pr": "この PR は、マージしないでください。変更 {ref} は止まりました: {reason}",
+        "reminder": "{who} この PR は、返事を {days} 営業日待っています。マージする、直しを頼む、または断るなら閉じてください。"
+                    "返事がないまま、マージしたり消したりすることはありません。",
+        "someone": "お世話になっております。", "tie_nobody": "約束に書かれた決める人",
+    },
+}
+
+
+def is_partners(t):
+    """Whether the card is a change's part in another team's repo: they alone decide on its PR."""
+    return bool(t.get("contract")) and (t.get("part") or "B").startswith("B")
+
+
+def example_words(text):
+    """(field names, values) of an example, as text: what a test that uses it has. true, false and null are spelled
+    differently in every language, so they are left out."""
+    try:
+        todo = [json.loads(text)]
+    except ValueError:
+        return re.findall(r"[^\W\d]\w*", text), re.findall(r"\d+(?:\.\d+)?", text)
+    names, values = [], []
+    while todo:
+        x = todo.pop(0)
+        if isinstance(x, dict):
+            names += x
+            todo += x.values()
+        elif isinstance(x, list):
+            todo += x
+        elif x is not None and not isinstance(x, bool):
+            values.append(str(x))
+    return names, values
+
+
+def example_missing(old, new, lines):
+    """(what of the old and the new form the added test lines lack, whether every name and value of both is there).
+    What tells the forms apart must be there: the field names only one of them has, else the values, else all names."""
+    numbers = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", lines.replace("_", ""))}
+
+    def there(word):
+        if re.fullmatch(r"-?\d+(\.\d+)?", word):
+            return abs(float(word)) in numbers
+        return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lines) is not None
+    missing = []
+    for which, (names, values), (other_names, other_values) in (("old", example_words(old), example_words(new)),
+                                                                ("new", example_words(new), example_words(old))):
+        telling = [n for n in names if n not in other_names]
+        if not telling and set(names) == set(other_names):
+            telling = [v for v in values if v not in other_values]
+        missing += [f"{which} form: {w}" for w in dict.fromkeys(telling or names) if not there(w)]
+    every = [w for text in (old, new) for some in example_words(text) for w in some]
+    return missing, all(there(w) for w in every)
+
+
+def test_globs(cfg, repo):
+    """The [change] <repo>.tests as git pathspecs."""
+    return [f":(top,glob){g}" for g in re.split(r"[,\s]+", cfg["tests"].get(repo.lower(), "")) if g]
+
+
+def run_check(t, repo_dir, name, commit, files, head, command, say):
+    """(exit code or None after CHECK_SECONDS, output) of command in a new worktree of commit, with [env] and [setup]
+    as a run has, and files taken from head. Raises RuntimeError when the worktree cannot be made ready."""
+    wt = DATA / "worktrees" / f"{t['id']}-change-{name}"
+
+    def remove():
+        git_shared(repo_dir, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        git_shared(repo_dir, "worktree", "prune")
+    with GOLDFISH_WORKTREES:
+        remove()  # left by a run that was killed here
+        git_shared(repo_dir, "worktree", "add", "-q", "--detach", wt, commit, check=True)
+    proc = None
+    try:
+        copy_env_files(t, wt)
+        if stop := run_setup(t, wt, say, "finishing"):
+            raise RuntimeError(stop)
+        for n in range(0, len(files), 200):
+            git_shared(wt, "checkout", "-q", head, "--", *(f":(top,literal){f}" for f in files[n:n + 200]), check=True)
+        say(f"== change check, {name}: {command}")
+        t["agent_running"] = True  # never saved: a Ctrl-C or SIGHUP now raises Interrupted, so the tests are stopped
+        proc = subprocess.Popen(as_agent(shell_command(command), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                **AGENT_GROUP)
+        try:
+            output, _ = proc.communicate(timeout=CHECK_SECONDS)
+        except subprocess.TimeoutExpired:
+            stop_agent(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
+                output, _ = proc.communicate(timeout=AGENT_STOP_SECONDS)
+                return None, output
+            return None, ""
+        say(output.rstrip("\n"))
+        return proc.returncode, output
+    finally:
+        t["agent_running"] = False
+        if proc and proc.poll() is None:
+            stop_agent(proc)
+        with GOLDFISH_WORKTREES:
+            remove()
+
+
+def change_checks(t, wt, change, cfg, say):
+    """The checks of a partner's PR, run by task-hub itself: (why there is no PR, output of the check that failed,
+    facts), facts being what the PR says. Nothing in them comes from the agent's words."""
+    repo, command = t["repo"], cfg["check"].get(t["repo"].lower(), "")
+    globs = test_globs(cfg, repo)
+    if not command or not globs:
+        return f"[change] {repo}.check and {repo}.tests are not both set any more: nothing was checked", "", None
+    base, head = fork_point(t, wt), git_shared(wt, "rev-parse", "HEAD", check=True).stdout.strip()
+    key = [base, head, change.version, command, globs]
+    if (t.get("change_checked") or [None])[0] == key:  # GitHub failed for a moment after them (outlast)
+        return t["change_checked"][1]
+
+    def changed(*paths):
+        """[(A, M or D, path)]: a rename is a deletion and an addition, so that a renamed old test is seen as gone."""
+        parts = git_shared(wt, "diff", "--no-renames", "--name-status", "-z", base, head, "--", *paths,
+                           check=True).stdout.split("\0")
+        return list(zip(parts[::2], parts[1::2]))
+    sizes = {}
+    for entry in git_shared(wt, "diff", "--no-renames", "--numstat", "-z", base, head, check=True).stdout.split("\0"):
+        if entry.count("\t") >= 2:
+            plus, minus, path = entry.split("\t", 2)
+            sizes[path] = tuple(int(n) if n.isdigit() else 0 for n in (plus, minus))  # "-" for a binary file
+    tests = changed(*globs)
+    facts = {"base": base, "head": head, "command": command, "sizes": sizes,
+             "new_tests": [p for how, p in tests if how == "A"], "old_tests": [p for how, p in tests if how != "A"]}
+
+    def result(why, output=""):
+        t["change_checked"] = [key, (why, output, facts)]  # in memory only: a resumed run runs them again
+        return t["change_checked"][1]
+    given = [p for how, p in tests if how != "D"]
+    if not given:
+        return result(f"check 2 failed: the change has no new test (no file matches {repo}.tests: "
+                      f"{cfg['tests'][repo.lower()]})")
+    lines = "\n".join(line[1:] for line in git_shared(wt, "diff", "--no-renames", "--no-color", "--no-ext-diff", "-U0", base,
+                                                      head, "--", *globs, check=True).stdout.splitlines()
+                      if line.startswith("+") and not line.startswith("+++"))
+    missing, facts["exact"] = example_missing(change.example("Old"), change.example("New"), lines)
+    if missing:  # first: it costs nothing
+        return result(f"check 4 failed: the new tests do not use both examples of the contract (missing: "
+                      f"{', '.join(missing)})")
+    repo_dir = clone_dir(repo)
+    for name, commit, files, passes, why in (
+            ("before", base, [], True, f"check 1 failed: {repo}'s own tests fail already on the code before the change"),
+            ("new-tests-before", base, given, False,
+             "check 2 failed: the new tests also pass on the code before the change, so they show nothing"),
+            ("after", head, [], True, "check 3 failed: the tests fail with the change")):
+        try:
+            code, output = run_check(t, repo_dir, name, commit, files, head, command, say)
+        except RuntimeError as e:
+            return result(f"the checks could not run: {e}")
+        if code is None:
+            return result(f"check `{name}` did not end within {span(CHECK_SECONDS)}", output)
+        if (code == 0) != passes:
+            return result(why + (f" (exit {code})" if code else ""), output)
+    return result("")
+
+
+def without_secrets(text):
+    """A test's output as it may go to the Issue: without terminal codes and the values of [runner] pass_env."""
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text).replace("\r\n", "\n")
+    for name in pass_env():
+        if len(value := os.environ.get(name, "")) >= 6:
+            text = text.replace(value, f"[{name}]")
+    return text
+
+
+def change_moved(t, change):
+    """Why nothing of the card may go to GitHub now: its contract is not what it started for."""
+    old = t["contract"].partition("@")[2]
+    if change.closed or change.stopped:
+        return f"change #{change.id} was stopped: {change.stopped or 'its contract is closed'}; nothing was pushed"
+    if old != change.version:
+        return (f"contract #{change.id} changed while this ran (@{old} is @{change.version} now); nothing was pushed. "
+                f"`task change find {change.id}`, then `task change start {change.id}` goes on")
+    return ""
+
+
+def change_finish(t, wt, done, parsed, say):
+    """The end of a run of a change's card, before anything reaches GitHub: (why it is held back, what change_deliver
+    needs for a partner's PR or None). done: the agent and the reviewer say it is finished. What the checks printed
+    joins the report on the card (parsed)."""
+    change = read_change(t["contract"].partition("@")[0])
+    if why := change_moved(t, change):
+        return why, None
+    if not is_partners(t) or not done:
+        return "", None
+    cfg = change_config()
+    why, output, facts = change_checks(t, wt, change, cfg, say)
+    if not why:  # the tests took a while
+        why = change_moved(t, change := read_change(change.id))
+    said = "\n".join(["## Change checks", "", f"Run by task-hub with `{(facts or {}).get('command', '')}`.", "",
+                      why or "All passed; what the tests do not show is in the pull request."])
+    if why and output.strip():
+        tail = without_secrets(output).strip()[-CHECK_OUTPUT:]
+        said += "\n\n" + "\n".join("    " + line for line in tail.splitlines())
+    parsed.auto_review = "\n\n".join(filter(None, [parsed.auto_review, said]))
+    if why:
+        say(f"== change checks: {why}; no pull request")
+        return why + "; no pull request was opened or updated", None
+    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"])}
+
+
+def change_deliver(t, wt, partner, base, say):
+    """Push a checked fix and open or update its PR (t["pr"]). Without the right to, keep it as a patch and return why."""
+    try:
+        push_branch(wt, t["branch"], say)
+        t["pr"] = upsert_pr(t, partner["body"], False, base.split("/", 1)[-1], partner["title"])
+    except GitHubAway:
+        raise  # outlast tries again
+    except RuntimeError as e:
+        PATCHES.mkdir(parents=True, exist_ok=True)
+        path = PATCHES / f"{t['id']}-{partner['head'][:12]}.patch"
+        patch = git_shared(wt, "format-patch", "--stdout", "--binary", f"{partner['base']}..{partner['head']}", check=True)
+        write_atomic(path, patch.stdout)
+        return (f"{t['repo']} did not take the pull request ({clip(one_line(str(e)), 300)}); the checked fix is in "
+                f"{home(path)}: hand it over, or get write access and move the card to Ready")
+    say(f"== PR: {t['pr']}")
+    return ""
+
+
+def partner_body(t, change, facts, language):
+    """The text of a partner's PR: the contract, and what change_checks measured."""
+    text, sizes = PARTNER_TEXT[language], facts["sizes"]
+    code = lambda path: f"`{one_line(path).replace('`', '')}`"
+    size = lambda path: f"{code(path)} (+{sizes.get(path, (0, 0))[0]} -{sizes.get(path, (0, 0))[1]})"
+    listed = lambda paths, f: ", ".join(map(f, paths[:10])) + (f", {text['more'].format(n=len(paths) - 10)}"
+                                                              if len(paths) > 10 else "")
+    block = lambda s: "\n".join("    " + line for line in s.splitlines())
+    added, removed = (sum(n[i] for n in sizes.values()) for i in (0, 1))
+    first = [text["tests_changed"].format(files=listed(facts["old_tests"], size))] * bool(facts["old_tests"]) + \
+            [text["large"].format(lines=added + removed, most=CHANGE_LINES)] * (added + removed > CHANGE_LINES)
+    paths, contact = list(sizes), change_contact(change, t["part"])
+    tie = change.person("tie-break")
+    parts = [
+        *(["> **" + text["first"] + "**\n" + "\n".join(f"> - {line}" for line in first)] if first else []),
+        f"## {text['ask']}", quoted(without_comments(change.sections["Change"])),
+        *([text["for"].format(who=contact)] if contact else []),
+        text["old"], block(change.example("Old")), text["new"], block(change.example("New")),
+        f"## {text['nothing']}",
+        text["nothing_text"].format(until=change.until, tie=f"@{tie}" if tie else text["tie_nobody"]),
+        f"## {text['changed']}",
+        "\n".join([f"- {size(p)}" for p in paths[:30]] + [f"- {text['more'].format(n=len(paths) - 30)}"] * (len(paths) > 30)),
+        text["new_tests"].format(files=listed(facts["new_tests"], code) or text["none"]) + "\n"
+        + text["total"].format(files=len(paths), added=added, removed=removed),
+        f"## {text['checks']}", text["checks_text"].format(command=one_line(facts["command"]).replace("`", "'")),
+        "\n".join(["- " + text["ok1"].format(base=facts["base"][:8]), "- " + text["ok2"],
+                   "- " + text["ok3"].format(head=facts["head"][:8]), "- " + text["ok4"]]
+                  + ["- " + text["values"]] * (not facts["exact"])),
+        f"## {text['unchecked']}", text["unchecked_text"], f"## {text['undo']}", text["undo_text"],
+        f"## {text['contract']}", text["contract_text"].format(ref=change.ref(), version=change.version),
+        text["decide"].format(agent=t["agent"]), f"Closes {board()['issues']}#{t['id']}"]
+    return "\n\n".join(parts)
 
 
 CHANGE_ACTIONS = {"new": change_new, "find": change_find, "start": change_start, "show": change_show}
