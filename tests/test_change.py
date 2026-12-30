@@ -578,15 +578,29 @@ class CheckTest(ChangeCase):
     def test_2_an_agent_that_claims_its_tests_pass_opens_no_pr_when_they_fail(self):
         """Pass condition 2."""
         broken = {"files": {**FIX["files"], "refund.py": READS_NEW}}  # the old form does not work any more
-        report = self.blocked(broken, "check 3 failed: the tests fail with the change", "All tests pass, I am sure.",
-                              "KeyError: 'amount_cents'")
+        report = self.blocked(broken, "check 3 failed: the tests fail with the change (exit 1)", "All tests pass, I am sure.")
         self.assertLess(report.index("## Blocked"), report.index("## Change checks"))
 
-    def test_what_a_failed_check_printed_reaches_the_issue_without_the_key_in_it(self):
-        """#260 hides every key by its shape too: a value nobody listed in [runner] pass_env."""
-        prints = 'print("SHOP_API_KEY=" + "\\x1b[1m" + "abcd1234" * 2)\n' + READS_NEW
-        report = self.blocked({"files": {**FIX["files"], "refund.py": prints}}, "check 3 failed", "SHOP_API_KEY=***")
-        self.assertNotIn("abcd1234", report)
+    def test_what_a_failed_check_printed_stays_on_this_machine(self):
+        """It may hold a key of any shape (#260): the Issue says which check, its exit code and which file to read."""
+        prints = 'print("the key is abcd1234 SHOP_API_KEY=" + "\\x1b[1m" + "wxyz5678" * 2)\n' + READS_NEW
+        report = self.blocked({"files": {**FIX["files"], "refund.py": prints}}, "check 3 failed", "(exit 1)")
+        tid = next(n for n, i in self.gh()["issues"].items() if "Part: B mate/pay" in i["body"])
+        self.assertIn(f"What it printed is in ~/.local/state/task-hub/logs/{tid}.log on the machine that ran it", report)
+        log = (self.root / f".local/state/task-hub/logs/{tid}.log").read_text()
+        for text in ("abcd1234", "wxyz5678", "KeyError"):
+            self.assertNotIn(text, json.dumps(self.gh()))
+        self.assertIn("KeyError: 'amount_cents'", log)
+        self.assertNotIn("wxyz5678", log)  # what looks like a key is not in the log either
+        self.wait(next(n for n, i in self.gh()["issues"].items() if "Part: B mate/report" in i["body"]))
+        self.move(tid, "Ready")  # and the next agent reads it, as data
+        self.task()
+        self.wait_for(lambda: self.keys().count("B mate/pay") == 2)
+        prompt = [c["prompt"] for c in self.agent_calls() if c["key"] == "B mate/pay"][-1]
+        self.assertIn("> KeyError: 'amount_cents'", prompt)
+        self.assertNotIn("wxyz5678", prompt)
+        self.wait(tid)
+        self.wait_ended(tid)
 
     def test_3_new_tests_that_pass_without_the_fix_open_no_pr(self):
         """Pass condition 3."""
@@ -604,7 +618,7 @@ class CheckTest(ChangeCase):
 
     def test_no_pr_when_the_partners_own_tests_are_broken_already(self):
         self.commit("mate/pay", {"test/test_flat.py": OLD_TEST.replace("300", "301").replace("Old", "Flat")})
-        self.blocked(FIX, "check 1 failed: mate/pay's own tests fail already on the code before the change", "test_Flat")
+        self.blocked(FIX, "check 1 failed: mate/pay's own tests fail already on the code before the change")
 
     def test_no_pr_for_what_the_agent_or_the_reviewer_did_not_finish(self):
         """An ordinary card opens a draft then; a partner is never shown one."""

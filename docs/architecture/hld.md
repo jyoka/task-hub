@@ -440,7 +440,7 @@ flowchart LR
     affects -- "task change start<br/>(unchecked があれば断る)" --> a["A: 新しい形を足す"]
     a -- "PR がマージされた" --> b["B: 相手ごとに 1 枚"]
     b -- "4 つの確認が通った" --> pr["相手の PR"]
-    b -- "落ちた" --> you(["あなた: Blocked と出力"])
+    b -- "落ちた" --> you(["あなた: Blocked とログの場所"])
     pr -- "相手がマージ" --> clean["task change clean<br/>(もう使われていない理由)"]
     clean --> c["C: 古い形を消す"]
     pr -- "返事がない" --> tie(["決める人に 1 回だけ知らせる"])

@@ -1141,6 +1141,7 @@ sequenceDiagram
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
 | `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
+| `share/prompts/<id>-check.txt` | `change_finish`(確認が落ちたとき。通れば消す) | `build_prompt`(次の実行) | テキスト。鍵に見えるものを隠した、出力の終わりの 4,000 字 |
 | `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` の出力。文字に直さず、バイトのまま書く |
 | `state/logs/<約束の番号>-change.log` | `task change new`、`find` | 人 | テキスト。エージェントの出力 |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
@@ -1644,7 +1645,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task _fix` のエージェントの外(git、push)で `task stop` が届いた | エージェントの失敗と同じく、マージを取り消し、カードを Blocked にしてコメントする。取り消しとコメントの間に届いた SIGINT は無視する |
 | `task change find` で読めない、AI の失敗、書き換え | その行は `unchecked`。`start` は断る |
 | `task change start` が途中で止まった | もう一度動かすと、前のカードを見つけて続ける。カードは増えない |
-| B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。出力の終わりの 4,000 字を Issue に付ける |
+| B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。Issue には落ちた確認、終了コード、ログの場所だけを書く。出力はログと、次の実行のプロンプト(終わりの 4,000 字)にだけ入る |
 | 相手のリポジトリに書けない | 確認の済んだ変更を `patches/` に残し、Blocked にして場所を書く |
 | 約束を読めない | カードを始めず、`github_errors` に出す。実行の終わりなら `outlast` で待つ |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |
