@@ -13659,16 +13659,20 @@ def change_clean(a):
         again = change.cleaned
         if not again:
             change_comment(change, "clean", [change.version], f"The old form is unused, says the owner:\n\n{quoted(why)}")
+        unclosed = []
         for part, n in change.cards.items():  # C is Blocked by them, and they will never be merged
             if n in board_ and part.partition(" ")[2].lower() in change.waived:
-                change_card_done(board_[n])
+                try:
+                    change_card_done(board_[n])
+                except RuntimeError as e:
+                    unclosed.append(f"  #{n} ({part}) could not be closed ({one_line(str(e))}): `task done {n}`")
         c = board_.get(change.cards.get("C", ""))
         if c and c["status"] in ((BACKLOG,) if again else (BACKLOG, BLOCKED)) and not c["running"]:
             set_status(c, READY)
     synced, now_ = sync(started_here=True)
     c = next((t for t in now_ if t["id"] == change.cards.get("C")), None)
     out("change:", f"  id: {change.id}", f"  unused: {q(why)}" if not again else "  unused: said already (no-op)",
-        f"  C: #{change.cards.get('C')}, {c['status'] if c else DONE}", *synced)
+        f"  C: #{change.cards.get('C')}, {c['status'] if c else DONE}", *unclosed, *synced)
 
 
 def change_allow(a):

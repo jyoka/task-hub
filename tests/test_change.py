@@ -1456,6 +1456,20 @@ class DecideTest(ChangeCase):
         self.assertIsNone(self.pr_of(cards["C"]))
         self.assertIn("mate/desk: unchecked", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
 
+    def test_a_waived_card_that_cannot_be_closed_does_not_keep_the_others_open(self):
+        n, cards = self.overlap()
+        for repo in ("mate/pay", "mate/report"):
+            self.says(n, "yamada", f"not needed: {repo}")
+        first, other = cards["B mate/pay"], cards["B mate/report"]
+        gh, real = self.root / "gh", self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "issue close {first}" ] && {{ echo "HTTP 502" >&2; exit 1; }}\nexec "{real}" "$@"\n')
+        gh.chmod(0o755)
+        out = self.task("change", "clean", n, "--unused", "x")
+        self.assertIn(f"#{first} (B mate/pay) could not be closed", out)
+        self.assertEqual(self.status(other), "Done")
+        self.assertNotIn(self.status(cards["C"]), ("Backlog", "Blocked"))
+
     def test_not_needed_counts_only_for_the_version_it_was_written_for(self):
         n, cards = self.overlap("B mate/report")
         self.says(n, "yamada", "not needed: mate/pay")
