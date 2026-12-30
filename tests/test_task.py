@@ -400,7 +400,7 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
            "base": {"ref": pr.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": pr.get("merge_sha"),
            "user": {"login": pr.get("author") or "jyoka"},
-           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at"),
+           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "title": pr.get("title") or "", "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at"),
            "updated_at": str(len([*pr.get("comments", []), *pr.get("reviews", []), *pr.get("line_comments", [])]))}  # moves with each word
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
@@ -417,7 +417,7 @@ elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?he
     # newest first: the current PR, then the branch's older ones ("older_prs", newest first)
     prs = [p for p in [db["prs"].get(f"{repo} {head}"), *db.get("older_prs", {}).get(f"{repo} {head}", [])] if p]
     out = [{"merged_at": p.get("merged_at") or ("2026-09-23T00:00:00Z" if p.get("merged") else None),
-            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
+            "title": p.get("title") or "", "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
             "user": {"login": p.get("author") or "jyoka"}, "number": int(p["url"].rsplit("/", 1)[1]) if p.get("url") else 0,
             "base": {"ref": p.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": p.get("merge_sha")}
            for p in prs if state == "all" or p["state"] != "OPEN"][:int((re.search(r"per_page=(\d+)", a[1]) or [0, 1])[1])]

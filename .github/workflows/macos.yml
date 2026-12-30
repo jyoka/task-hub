@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 75  # the whole suite takes 35 to 55 minutes there, more when the machine is slow
     steps:
       - uses: actions/checkout@v4
         with:

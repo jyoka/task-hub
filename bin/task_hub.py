@@ -7484,7 +7484,6 @@ def close_merged(t, pull=None):
     set_status(t, DONE)
     delete_merged_branch(t, pull)
     cleanup(t)
-    change_ended([], [])
 
 
 CHANGE_ENDED = STATE / "change-ended.json"  # {card C that is Done: its contract is still to be closed, or told}
@@ -12807,11 +12806,16 @@ def change_reverted(repo, pull, yes="", known=()):
         if head:
             commit, when, *parents = head.split()
             commits[commit] = (int(when), parents, text)
-    # what reached the branch in one piece (a PR, or a commit that was pushed) is a step, 0 the newest; PR is before all
-    line, at = [], git_("rev-parse", ref).strip()
+    # what reached the branch in one piece (a PR, or a commit that was pushed) is a step, 0 the newest; PR is before all.
+    # A merge that git made for a `git pull` has the branch second, after the work of whoever pulled
+    after = {start, *git_("rev-list", "--ancestry-path", f"{start}..{ref}").split()}
+    pulled = re.compile(rf"Merge (?:remote-tracking )?branch '(?:[^']*/)?{re.escape(ref.rpartition('/')[2])}'")
+    line, up, at = [], {}, git_("rev-parse", ref).strip()
     while at in commits:
         line.append(at)
-        at = (commits[at][1] or [""])[0]
+        _, parents, text = commits[at]
+        parents = (parents[::-1] if pulled.match(text) else parents) or [""]
+        up[at] = at = next((p for p in parents if p in after), parents[0])
     PR, step = len(line), {}
     for n in reversed(range(PR)):
         todo = [line[n]]
@@ -12822,28 +12826,47 @@ def change_reverted(repo, pull, yes="", known=()):
                 todo += commits[c][1]
     find = lambda start_: PR if any(c.startswith(start_) for c in own) else \
         next((step[c] for c in step if c.startswith(start_)), None)
-    numbers = {}
+    numbered = re.compile(r"[ ]*\(#(\d+)\)[ \t]*$")
+    numbers, titles = {}, {}
     for c, (_, _, text) in commits.items():
-        if c in step and (m := re.match(r"Merge pull request #(\d+) ", text)
-                          or re.search(r"\(#(\d+)\)[ \t]*$", text.partition("\n")[0])):
+        subject, _, rest = text.partition("\n")
+        m = re.match(r"Merge pull request #(\d+) ", subject)
+        title = numbered.sub("", rest.strip().partition("\n")[0] if m else subject).strip()
+        titles.setdefault(title, []).append(step[c])
+        if m := m or numbered.search(subject):
             numbers.setdefault(m[1], set()).add(step[c])
+        commits[c] += (title,)
     if inside:
         numbers[str(pull.get("number") or "")] = {PR}
-    takes, taken, undone = {}, {}, set()  # {step: the older ones it says it reverts}, and the other way round
-    for c, (_, _, text) in commits.items():
-        n = step.get(c)
-        if n is None or c in undone:
-            continue
-        hits = set()
+        for title in [pull.get("title") or "", *git_("log", "--format=%s", f"{before}..{sha}").splitlines()]:
+            titles.setdefault(numbered.sub("", title).strip(), []).append(PR)
+
+    def reverted_by(c, n):
+        """The steps before n that commit c says it reverts; None among them for something that is not found."""
+        text, title, hits = commits[c][2], commits[c][3], set()
         for u in re.findall(r"(?i)(?<![\w-])reverts commit ([0-9a-f]{7,40})", text):
+            u = u.lower()
             hits.add(find(u))
-            undone |= {x for x in commits if x.startswith(u) and step.get(x) == n}  # within one PR
+            undone.update(x for x in commits if x.startswith(u) and step[x] == n)  # within one PR
+            if hits >= {None} and git_shared(repo_dir, "merge-base", "--is-ancestor", u, start).returncode == 0:
+                hits.discard(None)  # older than the PR
         for number in re.findall(rf"(?im)^reverts (?:{re.escape(repo)})?#(\d+)\b", text):
-            hits |= numbers.get(number, set())
+            hits |= numbers.get(number) or {None}
+        if hits <= {None} and (m := re.fullmatch(r'Revert "(.+)"', title)):  # GitHub can leave out all but the title
+            number = numbered.search(m[1])
+            hits |= {x for x in numbers.get(number[1] if number else "", ()) if x > n} or \
+                {x for x in titles.get(numbered.sub("", m[1]).strip(), ()) if x > n}
+        return {x for x in hits if x is None or x > n}
+
+    takes, taken, undone, unknown = {}, {}, set(), set()  # {step: the older ones it reverts}, and the other way round
+    for c in commits:
+        n = step[c]
+        hits = reverted_by(c, n) if c not in undone else set()
+        if hits == {None}:
+            unknown.add(n)
         for u in hits - {None}:
-            if u > n:
-                takes.setdefault(n, set()).add(u)
-                taken.setdefault(u, set()).add(n)
+            takes.setdefault(n, set()).add(u)
+            taken.setdefault(u, set()).add(n)
 
     @functools.lru_cache(maxsize=None)
     def stands(u, newest):
@@ -12857,7 +12880,7 @@ def change_reverted(repo, pull, yes="", known=()):
     if yes:
         when = datetime.datetime.fromisoformat(yes.replace("Z", "+00:00")).timestamp()
         seen = next((n for n in range(PR) if commits[line[n]][0] <= when), PR)
-    paths_of = lambda u: (before, sha) if u == PR else (f"{line[u]}^1", line[u])
+    paths_of = lambda u: (before, sha) if u == PR else (up[line[u]], line[u])
     named = lambda some: ("--", *(f":(top,literal){p}" for p in some))
     changed = functools.lru_cache(maxsize=None)(lambda u: tuple(
         p for p in git_("diff", "--name-only", "--no-renames", "-z", *paths_of(u)).split("\0") if p))
@@ -12876,16 +12899,20 @@ def change_reverted(repo, pull, yes="", known=()):
         return set(changed(u)) <= set(added) and set(changed(u)) <= set(names)
 
     told = {find(k) for k in known if k != "gone"} - {None}
-    units = [PR] if inside else []
-    if seen < PR:
-        # what they saw came after the revert, when one is known; else it may have been undone in a way nobody can see
-        first = max((n for n in {*told, *takers(PR)} if n >= seen), default=PR) if inside else PR
-        units += [n for n in range(seen, first) if n not in takes and n not in told]
+    # any step they saw may be how it was done again; one that took something back is seen through what it took back
+    units = [PR] * inside + [n for n in range(seen, PR) if n not in takes and n not in told]
     for u in units:
         if stands(u, seen) and not stands(u, 0) and (n := min(takers(u))) not in told:
             return (f"{line[n][:12]} says so" if u == PR else
                     f"{line[n][:12]} takes back {line[u][:12]}, which was there at the last `confirmed:`"), line[n][:12]
-    for u in units[:200]:
+    if late := [n for n in unknown if n < seen < PR and n not in told]:
+        return f"{line[min(late)][:12]} reverts something, and what it was is not clear", line[min(late)][:12]
+    if seen < PR:  # only those whose files changed since can be gone since
+        now_ = [p for p in git_("diff", "--name-only", "--no-renames", "-z", line[seen], ref).split("\0") if p]
+        moving = {step.get(c, PR) for n in range(0, len(now_), 200) for c in git_(
+            "log", "--full-history", "-m", "--format=%H", f"{start}..{line[seen]}", *named(now_[n:n + 200])).split()}
+        units = [u for u in units if u == PR or u in moving]
+    for u in units:
         if back(u, ref) and (seen == PR or not back(u, line[seen])) and not moved(u):
             n = step.get(git_("log", "-1", "--format=%H", ref, *named(changed(u)[:200])).strip(), 0)
             if n not in told:

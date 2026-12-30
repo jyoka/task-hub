@@ -2660,7 +2660,7 @@ class RemovalTest(ChangeCase):
 
     def ends(self, match):
         n, cards, c = self.cleaning()
-        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.env["TASK_CHANGE_REMOVAL_SECONDS"] = "600"
         self.look()
         self.by_github(c)
         self.fails_once(match.format(n=n))
@@ -2677,7 +2677,7 @@ class RemovalTest(ChangeCase):
 
     def test_the_same_when_task_hub_moved_the_card(self):
         n, cards, c = self.cleaning()
-        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.env["TASK_CHANGE_REMOVAL_SECONDS"] = "600"
         self.look()
         subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(c)["url"], "--merge"], env=self.env, check=True)
         # its first read of a partner in that check is change_removed's
@@ -2689,7 +2689,7 @@ class RemovalTest(ChangeCase):
 
     def test_the_contract_read_fails_when_task_hub_moves_the_card(self):
         n, cards, c = self.cleaning()
-        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.env["TASK_CHANGE_REMOVAL_SECONDS"] = "600"
         self.look()
         subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(c)["url"], "--merge"], env=self.env, check=True)
         self.fails_once(f"issue view {n} ")
@@ -2742,6 +2742,100 @@ class RemovalTest(ChangeCase):
         f.write_text(json.dumps(left))
         self.look(2)
         self.assertEqual((self.gh()["issues"][n]["state"], len(self.marks(n, "gone")), json.loads(f.read_text())), ("OPEN", 1, {}))
+
+    IN_AMOUNTS = {"amounts.py": READS_BOTH, "test/test_amounts.py": BOTH_TEST.replace("refund import", "amounts import")}
+
+    def colleague(self):
+        n, cards = self.start()
+        self.wait(cards["A"])
+        self.merge(cards["A"])
+        self.dev = self.seed()  # a colleague at mate/pay, whose clone is from before the fix
+        for part in ("B mate/pay", "B mate/report"):
+            self.wait(cards[part])
+            self.wait_ended(cards[part])
+            self.merge(cards[part])
+        return n, cards
+
+    def pull_and_push(self):
+        """`git commit; git pull; git push` of the colleague: git's own merge, whose first parent is the local work."""
+        root = Path(self.dev("rev-parse", "--show-toplevel"))
+        (root / "report.txt").write_text("a report\n")
+        self.dev("add", "-A")
+        self.dev("commit", "-qm", "a report")
+        self.dev("pull", "-q", "--no-rebase", "--no-edit", "origin", "main")
+        self.dev("push", "-q", "origin", "HEAD:main")
+
+    def test_a_colleague_pulls_after_the_second_try_was_reverted(self):
+        n, cards = self.colleague()
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.commit("mate/pay", self.SECOND_TRY, "Read both forms, second try")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.reverts("HEAD")
+        self.pull_and_push()
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_control_without_the_pull(self):
+        n, cards = self.colleague()
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.commit("mate/pay", self.SECOND_TRY, "Read both forms, second try")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.reverts("HEAD")
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_the_new_way_landed_before_the_first_was_reverted(self):
+        n, cards = self.colleague()
+        self.commit("mate/pay", self.IN_AMOUNTS, "Read both forms in amounts.py")
+        new = self.seed()("rev-parse", "HEAD")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges\n\namounts.py does it now')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.reverts(new)
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_githubs_revert_button_with_the_title_only(self):
+        n, cards = self.colleague()
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_BOTH}, "a note (#900)")
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_OLD, "test/test_both.py": None}, f'Revert "{self.pr_of(cards["B mate/pay"])["title"]} (#1)" (#901)')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_change_that_ends_normally(self):
+        n, cards, c = self.cleaning()
+        self.merge(c)
+        self.assertEqual(self.gh()["issues"][n]["state"], "CLOSED")
+        self.assertEqual(self.marks(n, "gone"), [])
+
+    def busy(self, commits):
+        n, cards = self.colleague()
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.commit("mate/pay", self.IN_AMOUNTS, "Read both forms, second try")
+        git = self.seed()
+        for i in range(commits):
+            git("commit", "-q", "--allow-empty", "-m", f"other work {i}")
+        git("push", "-q", "origin", "main")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.commit("mate/pay", {name: None for name in self.IN_AMOUNTS}, "back")
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_busy_repo_between_the_second_try_and_the_yes(self):
+        self.busy(205)
+
+    def test_control_a_quiet_repo(self):
+        self.busy(5)
+
+    def test_a_contract_that_stays_unreadable_is_said(self):
+        n, cards, c = self.cleaning()
+        self.look()
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(c)["url"], "--merge"], env=self.env, check=True)
+        gh, real = self.root / "gh", self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'#!/bin/sh\ncase "$*" in *"issue view {n} "*) echo "HTTP 502: Bad Gateway" >&2; exit 1;; esac\nexec "{real}" "$@"\n')
+        gh.chmod(0o755)
+        out = "".join(self.look() for _ in range(4))
+        self.assertEqual(self.status(c), "Done")
+        self.assertIn("is not closed yet", out)
 
 
 if __name__ == "__main__":
