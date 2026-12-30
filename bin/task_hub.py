@@ -19,6 +19,7 @@ import collections
 import configparser
 import contextlib
 import datetime
+import errno
 from functools import cache
 import json
 import os
@@ -268,7 +269,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # agent_pid, agent_started: the agent running now (its own process group, agent_process), so what is left of it can be
 # stopped. head: HEAD before the agent's launch. snap: `<tree> <HEAD>` while a reviewer or replanner runs, so a run
 # that dies before restore leaves the next launch something to restore. snap_left: the worktree as that helper left it,
-# in the same form, noted when the card became the human's (note_helper_edits). review_attempt: which review is running
+# in the same form, noted when the card became the human's (settle_dead_run). review_attempt: which review is running
 # (0 to [runner] review_retries), and during a retry that retry's number (review_loop).
 # interrupted: why the run or its agent last stopped (SIGHUP, SIGTERM, SIGINT, "the agent was killed (SIGKILL)",
 # "silent" when the Watchdog stopped the agent, "the run process is gone"). resumes: how often this run was resumed
@@ -3364,6 +3365,7 @@ def launch(t):
         raise RuntimeError('the card has no valid "Target repo" (owner/name)')
     t["branch"] = t.get("branch") or f"task/{t['id']}"
     t["agent"] = t.get("agent") or config()["runner"]["agent"]
+    stop_left(t)  # never two agents in one worktree
     t.update(dict.fromkeys(RUN_FRESH, ""))  # of the last run (tasks() reads them in), which is over
     if not config().has_option("agents", t["agent"]):  # a typo on one card must not stop the others
         raise RuntimeError(f'unknown agent "{t["agent"]}" on the card')
@@ -3747,19 +3749,41 @@ def stop_left_agent(t):
     (pids are handed out again); none at all, and what the agent left in its group is stopped, since no process
     gets a group's id while the group has anyone left in it (POSIX). RuntimeError when it does not stop."""
     pid = int(t.get("agent_pid") or 0)
+    if WINDOWS:  # no ps; the command line names the task, its prompt being one of the arguments
+        # and no gate (AGENT_GATE): a run that died while starting its agent did not note it, but was its parent
+        for p in {pid, *(windows_children(int(t["pid"])) if t.get("pid") and t.get("stage") else [])} - {0}:
+            if f"Task {t['id']}:" in windows_command_line(p):
+                run("taskkill", "/T", "/F", "/PID", str(p))
+        return
     if not pid:
         return
-    if WINDOWS:  # no ps; the command line names the task, its prompt being one of the arguments
-        if f"Task {t['id']}:" in windows_command_line(pid):
-            run("taskkill", "/T", "/F", "/PID", str(pid))
-        return
-    r = run("ps", "-p", str(pid), "-o", "etime=")
-    if r.returncode == 0 and r.stdout.strip():
-        started = time.time() - elapsed_seconds(r.stdout.strip())
-        if not t.get("agent_started") or abs(started - epoch(t["agent_started"])) > 5:
-            return  # another process got the pid: the agent's group is long gone
+    started, noted = process_started(pid), epoch(t["agent_started"]) if t.get("agent_started") else 0
+    if started and abs(started - noted) > 5:
+        return  # another process got the pid: the agent's group is long gone
+    if noted < process_started(1) - 5:
+        return  # it went when the machine did (process 1 has run since the start): a group of that id is another's
     if not stop_group(pid, (signal.SIGTERM, signal.SIGKILL)):
         raise RuntimeError(f"the agent left from the run (process group {pid}) does not stop")
+
+
+def stop_left(t):
+    """Before anything touches the worktree of a card whose run is over (the caller holds launch_lock and has checked
+    that it is not alive): stop what a run that died left working there. RuntimeError when it does not stop."""
+    left = load_run(t["id"])
+    if not left:
+        return
+    stop_left_agent(left)
+    stop_left_commands(left, lambda line: print(line, file=sys.stderr))
+    if left.get("agent_pid"):
+        save_run({**left, "agent_pid": "", "agent_started": ""})
+    t["agent_pid"] = t["agent_started"] = ""
+
+
+def windows_children(pid):
+    """The processes whose parent is, or was, the process pid (Windows). RuntimeError when they cannot be listed."""
+    r = run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process -Filter "
+            f"'ParentProcessId = {pid}' -ErrorAction Stop | ForEach-Object {{ $_.ProcessId }}", check=True)
+    return [int(p) for p in r.stdout.split()]
 
 
 def stop_group(pgid, signals):
@@ -3779,6 +3803,12 @@ def group_left(pgid):
     """Whether any process is left in the process group (zombies, which only wait for their parent, are not)."""
     r = run("ps", "-A", "-o", "pgid=,stat=")
     return any(len(f) == 2 and f[0] == str(pgid) and not f[1].startswith("Z") for f in map(str.split, r.stdout.splitlines()))
+
+
+def process_started(pid):
+    """When the process started, in epoch seconds (about a second off); 0 when there is none (POSIX)."""
+    r = run("ps", "-p", str(pid), "-o", "etime=")
+    return time.time() - elapsed_seconds(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else 0
 
 
 def elapsed_seconds(etime):
@@ -4051,17 +4081,19 @@ def undo_helper(t, wt):
     return said
 
 
-def note_helper_edits(t):
-    """The run died while a reviewer or replanner had the worktree, and the card is the human's now: note what that
-    helper left there (snap_left), so that the next launch undoes that and nothing done since (ensure_worktree)."""
+def settle_dead_run(t):
+    """The run died and is not resumed: its card is the human's now, and so is its worktree. Stop what still works
+    there; then, if a reviewer or replanner had it, note what that helper left (snap_left), so that the next launch
+    undoes that and nothing done since (ensure_worktree). RuntimeError when the agent does not stop."""
     with launch_lock(t["id"]) as mine:
-        run_ = {**t, **load_run(t["id"])}
-        wt = Path(run_.get("worktree") or "/nonexistent")
-        if not mine or not run_.get("snap") or run_.get("snap_left") or alive(run_) or not (wt / ".git").exists():
+        run_ = load_run(t["id"])
+        if not mine or not run_ or alive(run_):
             return
-        stop_left_agent(run_)
-        left = worktree_state(run_, wt)
-        save_run({**run_, **({"snap": ""} if left == run_["snap"] else {"snap_left": left or "unknown"})})
+        stop_left(t)
+        run_, wt = load_run(t["id"]), Path(run_.get("worktree") or "/nonexistent")
+        if run_.get("snap") and not run_.get("snap_left") and (wt / ".git").exists():
+            left = worktree_state(run_, wt)
+            save_run({**run_, **({"snap": ""} if left == run_["snap"] else {"snap_left": left or "unknown"})})
 
 
 def claude_projects():
@@ -4412,6 +4444,35 @@ HELPERS = set()  # the agents running without a run (t=None: `task check`'s Gold
 HELPERS_LOCK = threading.Lock()
 
 
+# an agent starts behind this: the same process (its pid, its group), which becomes the agent once the run has noted its
+# pid and says so. A run that dies in between never says it: no agent is left that the next one does not know of. Not
+# sh: it changes the environment on the way (macOS's sh counts SHLVL up, dash drops names it cannot take)
+AGENT_GATE = """import os, signal, sys
+if not os.read(0, 1):
+    sys.exit(1)
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+for name in ("SIGPIPE", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as e:
+    print(f"agent cannot run: {e}", flush=True)
+    os._exit(127)
+"""
+
+
+def behind_gate(argv, wt, env):
+    """argv behind AGENT_GATE. Raises FileNotFoundError or PermissionError as Popen would: the gate starts in any case."""
+    name = str(argv[0])
+    path = Path(wt, name) if os.path.dirname(name) else shutil.which(name, path=env.get("PATH"))
+    if not path or not os.path.exists(path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+    if not os.access(path, os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), name)
+    return [sys.executable, "-I", "-S", "-c", AGENT_GATE, *argv]
+
+
 def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
     import queue
     proc = None
@@ -4428,14 +4489,19 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
             stop_left_commands(t, say)  # never two writers in one worktree: a cut-short agent's long test, say
         argv, env = windows_command(agent_command(agent, prompt, resume, session or new_session()))
         env.update(command_groups_env(t))
-        argv = as_agent(argv, wt, [*pass_env(), *env])
-        proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace", env=run_env(**env),
-                                **AGENT_GROUP)
+        argv, env = as_agent(argv, wt, [*pass_env(), *env]), run_env(**env)
+        gate = t is not None and not WINDOWS  # there, the next start finds what was left (stop_left_agent)
+        proc = subprocess.Popen(behind_gate(argv, wt, env) if gate else argv, cwd=wt,
+                                stdin=subprocess.PIPE if gate else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace", env=env, **AGENT_GROUP)
         if t is not None:
             t["agent_pid"], t["agent_started"] = str(proc.pid), now()
             t["agent_group"] = proc.pid  # never saved: kept after it ends, for what it left in its group (run_worker)
             save_run(t)
+            if gate:
+                with contextlib.suppress(BrokenPipeError):  # it was killed meanwhile: seen below, as of any agent
+                    proc.stdin.write("\n")
+                    proc.stdin.close()
         else:
             with HELPERS_LOCK:
                 HELPERS.add(proc)
@@ -4506,6 +4572,9 @@ def agent_process(agent, prompt, wt, say, t=None, resume=False, session=None):
     finally:
         with HELPERS_LOCK:
             HELPERS.discard(proc)
+        if proc and proc.stdin:  # its pid could not be saved (a full disk): the gate ends, the agent never begins
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         if t is not None:
             t["agent_running"] = False
             if t.get("agent_pid") and (proc is None or proc.returncode is not None):
@@ -6565,6 +6634,8 @@ def cleanup(t):
     saved = load_run(t["id"])
     t = {**t, **saved}  # remove the saved run's resources, even if the card's settings changed
     with contextlib.suppress(RuntimeError):  # what a cut-short agent left running must not write on in its worktree
+        if not alive(saved):
+            stop_left_agent(t)
         stop_left_commands(t, lambda _line: None)
     if sandbox_mode() == "off":
         try:
@@ -7219,6 +7290,10 @@ def merge_step(t, e, column, settings):
 def merge_update(t, e, pr, settings):
     """Merge the PR's base into its branch, a real merge commit; push it, or start the conflict fix."""
     head, base = pr["headRefName"], pr["baseRefName"]
+    with launch_lock(t["id"]) as mine:
+        if not mine or alive(load_run(t["id"])):
+            return "its run is starting in another task-hub"
+        stop_left(t)  # a conflict fix that died
     wt = merge_worktree(t, head)
     if e.get("only") and git_out(wt, "rev-parse", "HEAD") not in e["only"]:  # it would be pushed with the merge
         return hand_back(t, e, f"the worktree {home(wt)} has commits its review did not see")
@@ -8338,6 +8413,7 @@ def launch_fix(t, base, head):
     t["agent"], passed_over = ready_agent(wanted)
     if passed_over:
         tell_fallback(t, wanted, passed_over)
+    stop_left(t)
     wt = merge_worktree(t, head)
     check_unseen(t, wt, head)
     LOGS.mkdir(parents=True, exist_ok=True)
@@ -8441,7 +8517,10 @@ def fix_conflicts(t, wt, base, say, theirs):
     report = ""
     if conflicted:
         say(f"== conflicts: {', '.join(conflicted)}")
-        code = run_agent_process(t["agent"], build_fix_prompt(t, base, conflicted), wt, say, "conflict fixer")
+        try:
+            code = run_agent_process(t["agent"], build_fix_prompt(t, base, conflicted), wt, say, "conflict fixer", t=t)
+        except UsageLimit as e:
+            return f"the conflict fixer hit its usage limit: {e.said}", "", conflicted, False
         say(f"== agent exited with code {code}")
         report = agent_file(wt / REPORT_FILE) or ""
         if not report.strip():
@@ -8556,7 +8635,10 @@ def sync(started_here=False):
                                 continue
                             except (RuntimeError, OSError, ValueError) as e:  # blocked below, as a failed start
                                 why = f"could not resume it: {str(e)[:300]}"
-                note_helper_edits(t)  # before the card is the human's to work on
+                try:
+                    settle_dead_run(t)  # before the card is the human's to work on
+                except RuntimeError as e:  # the next start tries again, and does not begin beside it
+                    why = f"{why}; {e}"
                 # a report the run could not deliver (GitHub was unreachable) is posted now
                 kept, held = Path(t.get("worktree") or "/nonexistent") / REPORT_FILE, held_report_file(t)
                 report = agent_file(kept) or (held.read_text() if held.exists() else "")  # held: died in a review
@@ -8569,8 +8651,9 @@ def sync(started_here=False):
                 shared_unlink(kept)
                 held.unlink(missing_ok=True)
                 set_status(t, BLOCKED, reason=reason)
-            elif before == BLOCKED and t.get("snap") and not t.get("snap_left"):  # it died in its replanner
-                note_helper_edits(t)
+            elif before == BLOCKED and not t["running"] and (t.get("agent_pid") or
+                                                             t.get("snap") and not t.get("snap_left")):
+                settle_dead_run(t)  # it died in its replanner
             elif before == IN_PROGRESS:  # alive: tell once if it runs much longer than usual
                 slow = check_slow(t)
                 if slow:

@@ -8854,6 +8854,97 @@ esac""")
         self.wait_for(lambda: process_gone(run) and process_gone(agent))
         return run
 
+    def living_agents(self, tid):
+        ps = subprocess.run(["ps", "-ax", "-o", "pid=,stat=,command="], capture_output=True, text=True).stdout
+        return [int(line.split()[0]) for line in ps.splitlines()
+                if f"{self.root}/agent" in line and f"Task {tid}:" in line and line.split()[1][0] != "Z"]
+
+    def test_an_agent_whose_run_died_while_starting_it_never_works_beside_the_next_one(self):
+        # the run died between starting its agent and noting its pid: the resume could not stop what it did not know of
+        mark = self.root / "died"
+        self.at_the_start_of_a_run(textwrap.dedent(f"""\
+            begin = subprocess.Popen.__init__
+            def init(self, argv, *a, **k):
+                begin(self, argv, *a, **k)
+                if any(str(x).endswith("/agent") for x in argv) and not os.path.exists({str(mark)!r}):
+                    open({str(mark)!r}, "w").close()
+                    os.kill(os.getpid(), 9)
+            subprocess.Popen.__init__ = init
+            """))
+        tid = self.new("slow")
+        self.task("start", tid)
+        self.wait_for(mark.exists)
+        self.wait_for(lambda: process_gone(self.run_state(tid)["pid"]))
+        self.assertIn("resumed: ", self.task())
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertEqual(len(self.agent_calls()), 1)
+
+    def test_an_agent_left_by_a_run_that_is_not_resumed_is_stopped_before_its_card_is_blocked(self):
+        tid = self.new("frozen")
+        self.task("start", tid)
+        self.wait_for(lambda: "waiting" in self.task("log", tid))
+        state = self.run_state(tid)
+        self.run_file(tid).write_text(json.dumps({**state, "resumes": "1"}))
+        os.kill(int(state["pid"]), signal.SIGKILL)
+        self.wait_for(lambda: process_gone(state["pid"]))
+        self.assertEqual(self.living_agents(tid), [int(state["agent_pid"])])
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertEqual(self.living_agents(tid), [])
+        self.assertEqual(self.run_state(tid)["agent_pid"], "")
+
+    def test_an_agent_left_behind_is_stopped_before_a_person_starts_the_card_again(self):
+        tid = self.new("frozen")
+        self.task("start", tid)
+        self.wait_for(lambda: "waiting" in self.task("log", tid))
+        state = self.run_state(tid)
+        os.kill(int(state["pid"]), signal.SIGKILL)
+        self.wait_for(lambda: process_gone(state["pid"]))
+        self.move(tid, "Ready")  # before a check of the board saw that the run died
+        self.edit_issue(tid, body="Say hello. MODE:ok")
+        self.task()
+        self.assertEqual(self.living_agents(tid).count(int(state["agent_pid"])), 0)
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_the_agent_of_a_conflict_fix_that_died_is_stopped_before_the_queue_goes_on(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second FIX=hang")
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged
+        self.task()  # second conflicts: the fix starts
+        self.wait_for(lambda: "fixing" in self.task("log", second))
+        left, = self.living_agents(second)
+        os.kill(int(self.run_state(second)["pid"]), signal.SIGKILL)
+        self.wait_for(lambda: process_gone(self.run_state(second)["pid"]))
+        self.task()
+        self.assertTrue(process_gone(left))
+
+    def test_on_windows_an_agent_its_run_did_not_note_is_found_by_its_parent_and_its_task(self):
+        task = self.hub_module()
+        lines, ran = {7: "claude -p Task 3: Add hello", 8: "conhost.exe", 9: "claude -p Task 30: Other"}, []
+        with unittest.mock.patch.object(task, "WINDOWS", True), \
+                unittest.mock.patch.object(task, "windows_command_line", lambda pid: lines.get(pid, "")), \
+                unittest.mock.patch.object(task, "windows_children", lambda pid: [7, 8, 9] if pid == 42 else []), \
+                unittest.mock.patch.object(task, "run", lambda *a, **k: ran.append(a)):
+            task.stop_left_agent({"id": "3", "pid": "42", "stage": "agent", "agent_pid": ""})
+            task.stop_left_agent({"id": "3", "pid": "42", "stage": "", "agent_pid": ""})  # it had ended
+        self.assertEqual(ran, [("taskkill", "/T", "/F", "/PID", "7")])
+
+    def test_a_process_that_got_the_pid_of_an_old_agent_is_never_stopped(self):
+        tid = self.new("blocked")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        self.run_file(tid).write_text(json.dumps({**self.run_state(tid), "agent_pid": str(other.pid), "stage": "agent",
+                                                  "agent_started": "2026-01-01T00:00:00Z"}))
+        self.edit_issue(tid, body="Say hello. MODE:ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertIsNone(other.poll())
+
     def test_a_run_killed_with_its_agent_is_resumed_once_from_its_stage(self):
         """lld.md 9, promise 17: the next check of the board starts the run again, once, from its stage. The card
         stays In progress meanwhile, and the agent gets its first prompt with # Resumed."""

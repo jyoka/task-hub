@@ -35,7 +35,7 @@ flowchart TB
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、git_config、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
-    runstate["run state<br/>load_run、save_run、write_atomic、alive、check_slow、record_run、<br/>resumable、relaunch、stop_left_agent、<br/>usage_limit、limit_stop、limit_resumed、limit_relaunch、agent_limits"]
+    runstate["run state<br/>load_run、save_run、write_atomic、alive、check_slow、record_run、<br/>resumable、relaunch、stop_left、stop_left_agent、settle_dead_run、<br/>usage_limit、limit_stop、limit_resumed、limit_relaunch、agent_limits"]
     boardl["board<br/>gh、graphql、board、tasks、fetch_items、shared_items、set_status、<br/>set_text、noted_move、left_moves、tell_left_moves、<br/>move_to_top、archive_overflow、tell、emit、notify、comment、issue"]
     config["config<br/>config、board_config、comments_from、parallel、agent_command、check_ready、fallback_agents、ready_agent、tell_fallback、sandbox_mode、check_sandbox"]
     output["output(TOON)<br/>out、table、fail、q"]
@@ -204,7 +204,7 @@ classDiagram
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review で herdr のタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
 | `merges` | 手元(`runs/<id>.json`。`note_merge` が書く。実行をまたいで残る) | task-hub が base を PR のブランチにマージして作ったコミット(新しい 20 個)。キューは、これだけなら push してよい(`check_unseen`) |
-| `snap_left` | 手元(`runs/<id>.json`。`note_helper_edits` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
+| `snap_left` | 手元(`runs/<id>.json`。`settle_dead_run` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
@@ -261,6 +261,11 @@ flowchart LR
   `resumable` が通れば 1 回だけ `relaunch` で再開し、通らなければ Blocked にします(4.1)。`relaunch` は残ったエージェントの
   グループを先に止め(`stop_left_agent`)、`launch` と同じ起動の部分(`start_run`)で `task _run <id>` を始めます。
   コマンドの形は同じなので、`alive` と task-rs はそのまま実行と見なします
+- 1 つの worktree で 2 つのエージェントを動かさないため、落ちた実行のエージェントは次のときに止めます(`stop_left`。
+  `stop_left_agent` と `stop_left_commands`)。止まらなければ、始めずに Blocked にします
+  - 人かキューが始める前(`launch`、`launch_fix`、`merge_update`)、再開の前(`relaunch`)、片付けの前(`cleanup`)
+  - 再開せずに Blocked にする前(`settle_dead_run`。replanner の途中で落ちた Blocked のカードも)
+  - pid が別のプロセスのものになっていたら止めません。始まった時刻と、このマシンが起動した時刻(pid 1)で見分けます
 - エージェントが利用の上限に当たったと言って終わったときは(4.3 の「利用の上限」)、`task _run` は段階を残して終わり、
   カードは Blocked になります。上限が戻る時刻を過ぎた最初の同期が、`limit_relaunch` で同じ段階から `task _run <id>` を始めます
 - エージェントだけが外から kill されたとき(POSIX で終了コードが負、task-hub が止めたのではない)と、watchdog がエージェントを
@@ -270,6 +275,11 @@ flowchart LR
   止めます(`stop_agent`: SIGTERM、`AGENT_STOP_SECONDS` の 10 秒待って SIGKILL。Windows は `taskkill /T /F`)。
   `[sandbox] mode = user` では、グループのうち専用ユーザーのプロセスへは `as_agent` の `kill` でも送ります。
   `task _run` は起動したエージェントの pid と開始時刻を `agent_pid`、`agent_started` に書き、終わったら空に戻します。
+  書く前に `task _run` が落ちても、知らないエージェントは残りません。POSIX では、エージェントは門(`AGENT_GATE`)の後ろで
+  始まります。門は小さな Python で、`task _run` が pid を書いて合図(stdin の 1 文字)を送ると、同じプロセスのままエージェントに
+  替わります(`exec`)。合図の前に `task _run` が落ちると、stdin が閉じて門が終わります。`sh` を使わないのは、環境変数を変えるからです。
+  Windows に門はありません。代わりに、止まった実行の pid を親に持ち、コマンドラインにそのタスクの番号があるプロセスを探します
+  (`windows_children`)。
   エージェントには制御端末がありません(`/dev/tty` に問いかけるコマンドは失敗します。stdin は今までどおり空です)
 - pi と Claude Code は、ツールのコマンド(長いテストなど)をさらに自分のプロセスグループで動かします(7 章)。エージェントの
   グループを止めても届かず、落ちたエージェントのコマンドが、再開したエージェントの横で最後まで動いていました。そこで
@@ -1342,7 +1352,8 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | `readiness_gate` の `gh issue view`(本文、ラベル、コメント) | gh(GraphQL) | 1 回 | `[runner] pre_start_check` が `warn`(既定)か `require` で、Ready のカード(と `[autopilot]` の Backlog のカード)の Goal かカードが前に読んだときから変わったときだけ。`off` では 0 |
 | 再開のエージェント(`[resume]` のコマンド、組み込みの `pi` と `claude` は `DEFAULT_RESUME`、なければ `[agents]`) | 同上。`{session}` で前の会話を続ける(pi は `--session-id`、claude は `--resume`) | 元のプロンプト(数 KB)を 1 回送り直す。会話を続けると、前の会話もモデルに送る(pi 1.4.0 では cache の読み込みになった) | 再開ごと(1 実行に 1 回まで) |
 | B の実行役のモデル(`durable/`、既定は `openai-codex/gpt-6-luna`、thinking `medium`) | pi-ai の `openai-codex` provider。pi の `auth.json` を読むだけ(`CredentialStore` の `modify` を断るので、切れかけたトークンは更新せず理由つきで 1 で終わる) | ChatGPT のサブスクリプション。再開では元のプロンプトを送り直さず、SQLite の会話から続ける | エージェントのターンごと |
-| `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | `relaunch` のとき、`agent_pid` が残っていれば |
+| `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | 落ちた実行を片付けるとき(`stop_left`、`relaunch`、`cleanup`)、`agent_pid` が残っていれば |
+| `powershell.exe -Command Get-CimInstance Win32_Process ...`(Windows だけ。`windows_children`) | 子プロセス。GitHub は 0 | - | 同じとき、段階が残っていれば |
 | `[balance]` のコマンド(Goal に `paid api:` があるときだけ) | 子プロセス(`sh -c`、自分のプロセスグループ。`[sandbox]` では `as_agent`)。60 秒で終わらなければグループごと止める | API 側(確かめ方による) | 最初から始める実行ごと、名前ごとに 1 回 |
 | Rex の CLI(`RexDisplay.rex`): `whoami`、`ls`、`window new`、`session inspect`、`block close`、`client ls`、`block call ... program_status` | 子プロセス。いつも `--autostart=false`(サーバーを自分で起こさない)と `--timeout 5s` を付け、返らなければ 10 秒で切る。`whoami` のほかは `-S` でサーバーを名指しする(`REX_SERVER` の相手がいないと、Rex は黙って既定のサーバーにつなぐため) | - | Rex のペインでの `task new` と、記録のないカードの `task start` で 2 回(`whoami`、`ls`)。Rex で頼んだカードの開始で 2 回(`ls`、`window new`)、タブを閉じるとき(Done、次の開始)に 2 回(`session inspect`、`block close`)。Rex のタブがあるカードの Blocked と In review の通知で 1 回(`client ls`)。アプリがつながっていれば、`program_status` を 0.1 秒おきに 3 秒まで(ふつうは数回)。頼んだ場所の記録がないカードの開始で 4 回(`whoami`、`ls`、`client ls`、`window new`)。`rex` がなければ 0 回、Rex が動いていなければ 1 回。herdr で頼んだカードの開始は 0 回 |
 | 通知(herdr、`osascript`、PowerShell のトースト、`notify-send`) | 切り離した子プロセス(待たない) | - | `notify`、`[notify] events` に入っている出来事ごと。Rex のアプリが同じ通知を出したときは 0 回(`told_in_display`) |
@@ -1560,7 +1571,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | 上限で止まったときに GitHub に届かなかった | カードは In progress のまま。次の同期が、時刻の前ならコメントと Blocked、時刻のあとなら再開 |
 | 再開のコマンドが何もせずに失敗した(会話が見つからないなど) | 同じ再開の中で 1 回だけ `[agents]` のコマンド(新しいセッション)で起動し直す |
 | 出来事 `resumed`、metrics の失敗 | 無視する(実行とコマンドを止めない) |
-| reviewer か replanner の途中で `task _run` が落ちた(kill -9、クラッシュ) | worktree に書き換えが残る。reviewer なら、再開が `snap` で戻してからレビューし直す。再開しないとき(replanner、2 回目)は、次の確認が `note_helper_edits` で今の worktree を `snap_left` に書いてから Blocked にする。次の `launch` は、worktree がそのままなら `undo_helper` で戻す。変わっていれば(人のファイルかコミットがある)、何も戻さずに続け、`cleanup`(`kept`)で知らせる |
+| reviewer か replanner の途中で `task _run` が落ちた(kill -9、クラッシュ) | worktree に書き換えが残る。reviewer なら、再開が `snap` で戻してからレビューし直す。再開しないとき(replanner、2 回目)は、次の確認が `settle_dead_run` で今の worktree を `snap_left` に書いてから Blocked にする。次の `launch` は、worktree がそのままなら `undo_helper` で戻す。変わっていれば(人のファイルかコミットがある)、何も戻さずに続け、`cleanup`(`kept`)で知らせる |
 | トリガーの GitHub の失敗 | `trigger_errors` に出し、ほかのリポジトリとトリガーは続ける。次は 5 分後 |
 | Project の id が古い | 書き込みが失敗したら `forget_board` で捨て、次は読み直す |
 | 手元のテスト(`local_ci`)の失敗 | テストが落ちた、時間切れ、始められない、のどれでも、カードもキューも止めず GitHub の CI を待つ。PR に結果を書けなければ、5 回試して使わない |
@@ -1806,6 +1817,13 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 65. PR に見えていないコミットは、承認された PR と一緒にマージされない。task-hub が base をマージしたコミットだけは、前の push が
     失敗していても送る(`test_commits_the_pr_never_showed_are_not_merged_with_it`、
     `test_a_conflict_fix_whose_push_failed_is_pushed_and_merged_when_queued_again`)
+66. 落ちた実行のエージェントは、次のエージェントが始まる前、カードが Blocked になる前に止まる。pid を書く前に落ちた実行の
+    エージェントは始まらない。pid が別のプロセスに渡っていたら止めない
+    (`test_an_agent_whose_run_died_while_starting_it_never_works_beside_the_next_one`、
+    `test_an_agent_left_by_a_run_that_is_not_resumed_is_stopped_before_its_card_is_blocked`、
+    `test_an_agent_left_behind_is_stopped_before_a_person_starts_the_card_again`、
+    `test_the_agent_of_a_conflict_fix_that_died_is_stopped_before_the_queue_goes_on`、
+    `test_a_process_that_got_the_pid_of_an_old_agent_is_never_stopped`)
 
 ## 10. テストの仕組み
 
