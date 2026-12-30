@@ -91,6 +91,8 @@ class ChangeCase(unittest.TestCase):
         test_task.TaskTest.setUp(self)
         (self.root / "change-agent").write_text(AGENT)
         (self.root / "change-agent").chmod(0o755)
+        (self.root / "passes").write_text("#!/bin/sh\nprintf '## Verdict\\n\\npass\\n\\n## Review\\n\\nfine\\n' > .task-review.md\n")
+        (self.root / "passes").chmod(0o755)
         self.script({"A": {"files": {"order.py": "both = True\n"}}, "C": {"files": {"order.py": "new = True\n"}},
                      "B mate/pay": FIX, "B mate/report": FIX})
         self.config()
@@ -103,7 +105,7 @@ class ChangeCase(unittest.TestCase):
         (self.root / "script.json").write_text(json.dumps(todo))
 
     def config(self, change=CONFIG, agent="scripted", extra="", **kw):
-        self.write_config(extra=f"scripted = {self.root}/change-agent {{prompt}}\n{extra}{change}", **kw)
+        self.write_config(extra=f"scripted = {self.root}/change-agent {{prompt}}\npasses = {self.root}/passes {{prompt}}\n{extra}{change}", **kw)
         cfg = self.root / ".config/task-hub/config.ini"
         cfg.write_text(cfg.read_text().replace("agent = fake", f"agent = {agent}", 1))
 
@@ -677,6 +679,249 @@ class CheckTest(ChangeCase):
         # the same names: the values tell the forms apart
         self.assertEqual(missing('{"amount": 12.5}', '{"amount": 1250}', "amount 12.50"), (["new form: 1250"], False))
         self.assertEqual(missing('{"s": "paid", "ok": true}', '{"s": "PAID", "ok": true}', "s ok 'paid' 'PAID'"), ([], True))
+
+
+class DecideTest(ChangeCase):
+    """The partner decides, the contract rules, silence is no yes."""
+
+    def pr_marks(self, tid, kind):
+        return [c["body"] for c in self.pr_of(tid).get("comments", []) if c["body"].startswith(f"<!-- task-hub change: {kind} ")]
+
+    def marks(self, number, kind):
+        return [c["body"] for c in self.gh()["issues"][number]["comments"]
+                if c["body"].startswith(f"<!-- task-hub change: {kind} ")]
+
+    def later(self, days):
+        """task-hub looks at the board days from now."""
+        at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)
+        self.env["TASK_NOW"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.edited_on_github()
+        return self.task()
+
+    def test_10_a_partners_pr_is_never_merged_by_task_hub(self):
+        """Pass condition 10: with the queue on and the repo on [autopilot], however the merge is asked for."""
+        self.config(change=CONFIG + "[merge]\nqueue = on\n[autopilot]\nrepos = mate/pay, mate/report, jyoka/app\n", reviewer="passes")
+        n = self.contract()
+        self.task("change", "start", n)
+        cards = {m[1]: t for t, i in self.gh()["issues"].items() if (m := re.search(r"(?m)^Part: (.*)$", i["body"]))}
+        self.wait_for(lambda: self.task() and self.status(cards["A"]) == "Done", 40)  # its own repo's PR: as before
+        for part in ("B mate/pay", "B mate/report"):
+            self.assertEqual(self.wait(cards[part]), "In review")
+            self.wait_ended(cards[part])
+        tid = cards["B mate/pay"]
+        self.assertNotIn("queued for merge", self.task())
+        said = f"the PR of task {tid} belongs to another team (mate/pay): only they merge it, task-hub never does"
+        self.assertIn(said, self.task("merge", tid, code=1))
+        self.move(tid, "wait for merge")
+        self.assertIn(said, self.task())
+        self.assertEqual(self.status(tid), "In review")
+        self.edit_db(lambda db: db["issues"][tid].update(body="Nothing about a change."))  # the lines are gone
+        self.assertIn(said, self.task("merge", tid, code=1))
+        self.move(tid, "wait for merge")
+        self.task()
+        self.task()
+        self.assertEqual({p["state"] for k, p in self.gh()["prs"].items() if k.startswith("mate/")}, {"OPEN"})
+        self.assertEqual(self.status(tid), "In review")
+
+    def test_10_the_queue_drops_a_partners_pr_and_the_queue_being_off_changes_no_answer(self):
+        _, cards = self.overlap()
+        tid = cards["B mate/pay"]
+        self.assertIn("belongs to another team", self.task("merge", tid, code=1))
+        pr = self.pr_of(tid)["url"]
+        queue = self.root / ".local/state/task-hub/merge-queue.json"
+        queue.write_text(json.dumps([{"id": tid, "repo": "mate/pay", "pr": pr, "since": "2020-01-01T00:00:00Z"}]))
+        self.config(change=CONFIG + "[merge]\nqueue = on\n")
+        self.move(tid, "wait for merge")
+        self.task()
+        self.assertEqual(self.pr_of(tid)["state"], "OPEN")
+        self.assertIn("queue: empty", self.task("merge"))
+
+    def test_6_a_contract_changed_midway_stops_the_prs_of_the_old_version(self):
+        """Pass condition 6: each PR is told why once, and its card stops; after `find` and `start` they go on."""
+        n, cards = self.overlap("B mate/report")
+        tid, old = cards["B mate/pay"], re.search(r"version: \"?(\w+)", self.show(n))[1]
+        self.write_contract(n, self.body(n).replace("cents\n## Old", "cents, never negative\n## Old"))
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        new = re.search(r"version: \"?(\w+)", self.show(n))[1]
+        self.task()
+        (said,) = self.pr_marks(tid, "changed")
+        self.assertIn(f"changed from version {old} to {new}", said)
+        self.assertEqual(self.pr_marks(cards["B mate/report"], "changed"), [])  # merged: the owner judges
+        (note,) = self.marks(n, "changed")
+        self.assertIn(f"merged already, look at it yourself: {self.pr_of(cards['B mate/report'])['url']}", note)
+        self.assertIn("changed: the contract was edited", self.show(n))
+        self.move(tid, "Ready")  # by hand: it does not start for the old version either
+        self.assertIn(f"is @{new} now, this card is for @{old}", self.task())
+        self.script({**self.scripted, "find mate/pay": answer("yes", "refund.py:2"), "find mate/report": answer("no")})
+        self.task("change", "find", n)
+        self.write_contract(n, re.sub(r"(?m)^- (mate/\w+) \| unchecked .*\| (@\w+)$", r"- \1 | yes | refund.py:2 | \2", self.body(n)))
+        out = self.task("change", "start", n)
+        self.assertIn("already merged for @" + old, out)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(len([k for k in self.gh()["prs"] if k.startswith("mate/pay")]), 1)
+        self.assertIn(f"(version {new})", self.pr_of(tid)["body"])
+        self.assertEqual(len(self.pr_marks(tid, "renewed")), 1)
+
+    def killed_run_opens_one_pr(self, match):
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(cards["A"])["url"]], env=self.env, check=True)
+        self.config(parallel="1")
+        self.edited_on_github()
+        tid = cards["B mate/pay"]
+        self.gh_fails(match.format(tid), after=True, kill=True)
+        self.task()
+        self.wait_ended(tid)
+        self.assertEqual(self.status(tid), "In progress")
+        self.edited_on_github()
+        self.assertIn(f"resumed: task {tid} at finishing", self.task())
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual([k for k in self.keys() if k == "B mate/pay"], ["B mate/pay"])
+        prs = [p["url"] for k, p in self.gh()["prs"].items() if k.startswith("mate/pay ")]
+        self.assertEqual((len(prs), self.gh().get("older_prs", {})), (1, {}))
+        self.assertIn("## Checks", self.pr_of(tid)["body"])
+
+    def test_9_a_run_killed_after_it_opened_its_pr_opens_no_second_one(self):
+        """Pass condition 9, for the PRs."""
+        self.killed_run_opens_one_pr("pr create")
+
+    def test_9_a_run_killed_after_its_report_opens_no_second_pr(self):
+        self.killed_run_opens_one_pr("issue comment {}")
+
+    def test_a_run_for_an_older_version_pushes_nothing(self):
+        self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
+        n, cards = self.start()
+        self.wait_for(lambda: "A" in self.keys())
+        self.write_contract(n, self.body(n).replace("1250", "1251"))
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        self.assertIsNone(self.pr_of(cards["A"]))
+        self.assertIn("changed while this ran", self.gh()["issues"][cards["A"]]["comments"][-1]["body"])
+
+    def test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why(self):
+        """Pass condition 5; and C starts neither by hand nor by autopilot without `change clean`."""
+        n, cards = self.overlap("B mate/pay")
+        self.config(change=CONFIG + "[merge]\nqueue = on\n[autopilot]\nrepos = jyoka/app\n", reviewer="passes")
+        out = self.task("change", "clean", n, "--unused", "0 hits in 7 days", code=1)
+        self.assertIn(f"mate/report: the PR of #{cards['B mate/report']} (B) is not merged (In review)", out)
+        self.assertNotIn("mate/pay: the PR", out)
+        self.assertEqual(self.marks(n, "clean"), [])
+        self.task("done", cards["B mate/report"])  # closed is not merged
+        self.assertIn("closed without a merged PR", self.task("change", "clean", n, "--unused", "0 hits", code=1))
+        self.move(cards["C"], "Ready")
+        self.assertIn("was closed without a merged PR" if self.marks(n, "clean") else "nobody said yet", self.task())
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(cards["B mate/report"])["url"]], env=self.env, check=True)
+        self.edited_on_github()
+        self.assertIn("nobody said yet that the old form is unused", self.task())
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.assertIn("say how you know", self.task("change", "clean", n, "--unused", " ", code=2))
+        self.assertEqual(self.status(cards["C"]), "Ready")
+        self.task("change", "clean", n, "--unused", "0 hits in 7 days")
+        self.assertIn("> 0 hits in 7 days", self.marks(n, "clean")[0])
+        self.assertEqual(self.wait(cards["C"]), "In review")
+        self.assertIn("state: cleaning", self.show(n))
+        self.merge(cards["C"])
+        self.assertIn("state: complete", self.show(n))
+
+    def test_7_silence_is_told_to_the_tie_break_person_and_is_no_yes(self):
+        """Pass condition 7: one reminder, one notice, also after a restart; nothing merged or removed."""
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.later(1)
+        self.assertEqual(self.pr_marks(tid, "reminder"), [])
+        self.later(5)  # at least 3 weekdays, at most 5
+        for _ in range(2):
+            (self.root / ".local/state/task-hub/change-told.json").unlink(missing_ok=True)  # another machine, or a new one
+            self.later(8)
+        (reminder,) = self.pr_marks(tid, "reminder")
+        self.assertIn("@sato This pull request has waited 3 working days", reminder)
+        (told,) = self.marks(n, "escalated")
+        self.assertIn(f"@yamada: mate/pay has not answered {self.pr_of(tid)['url']} for 5 working days", told)
+        self.later(800)  # long after `until`
+        self.assertEqual(len(self.pr_marks(tid, "reminder") + self.marks(n, "escalated")), 2)
+        self.assertEqual((self.pr_of(tid)["state"], self.status(tid), self.status(cards["C"])), ("OPEN", "In review", "Backlog"))
+        self.assertIn("not merged", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_an_answer_ends_the_reminders_and_tie_break_can_say_not_needed(self):
+        self.config(change=CONFIG + "language = ja\n")
+        n, cards = self.overlap()
+        pay, report = cards["B mate/pay"], cards["B mate/report"]
+        def answer_(db):
+            pr = next(p for k, p in db["prs"].items() if k.endswith(f" task/{pay}"))
+            pr["comments"] = [{"body": "next week", "user": {"login": "sato", "type": "User"},
+                               "created_at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5))
+                               .strftime("%Y-%m-%dT%H:%M:%SZ")}]
+        self.edit_db(answer_)
+        self.later(8)
+        self.assertEqual((self.pr_marks(pay, "reminder"), len(self.pr_marks(report, "reminder"))), ([], 1))
+        self.assertIn("@suzuki この PR は、返事を 3 営業日待っています", self.pr_marks(report, "reminder")[0])
+        self.assertEqual(len(self.marks(n, "escalated")), 1)
+        self.merge(pay)
+        self.says(n, "sato", "not needed: mate/report")  # not the tie-break person
+        self.assertIn("is not merged", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.says(n, "yamada", "not needed: mate/report")
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.task("change", "clean", n, "--unused", "x")
+        self.assertEqual(self.status(report), "Done")
+        self.assertEqual(self.pr_of(report)["state"], "OPEN")  # theirs to close
+        self.wait(cards["C"])
+
+    def test_a_refusal_holds_the_cards_not_sent_yet(self):
+        self.script({**self.scripted, "B mate/report": {"files": {}, "report": "## Blocked\n\nno\n"}})
+        n, cards = self.overlap()
+        subprocess.run([str(self.root / "gh"), "pr", "close", self.pr_of(cards["B mate/pay"])["url"]], env=self.env, check=True)
+        self.edited_on_github()
+        self.task()
+        self.assertEqual(self.status(cards["B mate/pay"]), "Blocked")
+        self.assertEqual(len(self.marks(n, "refused")), 1)
+        self.move(cards["B mate/report"], "Ready")
+        self.assertIn("mate/pay closed its PR without merging: change the contract, or @yamada writes", self.task())
+        self.says(n, "yamada", "`not needed: mate/pay` they have their own way")
+        self.assertIn("started[1]", self.task())
+        self.wait(cards["B mate/report"])
+
+    def test_stop_says_so_on_the_open_prs_and_lists_the_merged_ones(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.assertIn("say why", self.task("change", "stop", n, code=2))
+        out = self.task("change", "stop", n, "--reason", "the price team said no")
+        self.assertIn(self.pr_of(cards["B mate/report"])["url"], out)
+        self.assertNotIn(self.pr_of(tid)["url"] + " (", out)
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertIn("was stopped: the price team said no", self.pr_marks(tid, "stopped")[0])
+        self.assertIn("(already)", self.task("change", "stop", n, "--reason", "again"))
+        self.task()
+        self.assertEqual(len(self.pr_marks(tid, "stopped")), 1)
+        self.move(tid, "Ready")
+        self.assertIn(f"change #{n} is stopped: the price team said no", self.task())
+        self.assertIn("stopped: the price team said no", self.show(n))
+        self.assertIn("is stopped: the price team said no", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.task("change", "start", n)
+        self.assertEqual(self.wait(tid), "In review")
+
+    def test_a_partners_pr_is_fixed_twice_and_then_people_talk(self):
+        n, cards = self.overlap()
+        tid = cards["B mate/pay"]
+        for _ in range(2):
+            self.move(tid, "Ready")
+            self.task()
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+        self.move(tid, "Ready")
+        self.assertIn("its PR was fixed 2 times already: talk to @sato", self.task())
+        self.assertEqual(len([k for k in self.keys() if k == "B mate/pay"]), 3)
+
+    def test_working_days(self):
+        hub = self.hub_module()
+        at = lambda text: datetime.datetime.fromisoformat(text).astimezone()
+        for since, days, then in (("2026-06-01T15:00", 3, "2026-06-04T15:00"), ("2026-06-05T15:00", 1, "2026-06-08T15:00"),
+                                  ("2026-06-05T15:00", 5, "2026-06-12T15:00"), ("2026-06-06T15:00", 1, "2026-06-09T00:00")):
+            self.assertEqual(hub.after_weekdays(at(since), days), at(then), since)
 
 
 if __name__ == "__main__":

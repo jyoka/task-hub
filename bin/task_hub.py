@@ -132,7 +132,8 @@ WATCH_SECONDS = 60
 # "conflict": an In review PR that conflicts with its base now ([merge] queue = on);
 # "autopilot": a card [autopilot] moved to Ready or queued for merge in the human's place;
 # "over budget": a run used more than its budget (over_budget)
-NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback"
+NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, " \
+                "agent fallback, change"
 # told whatever [notify] events says: the merge queue undid a merge that turned the base red, or could not learn
 # whether a merge did, since GitHub had no runner for the base's CI
 ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
@@ -7356,6 +7357,10 @@ def merge_step(t, e, column, settings):
     if not t or t["status"] != column:  # a human moved it (or `task done`): no longer approved
         queue_drop(e["id"])
         return f"left the queue ({t['status'] if t else 'no longer open'})"
+    if why := never_merged(t):  # queued before its Goal said so, or by an older task-hub
+        queue_drop(t["id"])
+        set_status(t, IN_REVIEW, reason=why)
+        return f"refused: {why}"
     if t["running"]:
         return f"waiting for its run ({t.get('stage') or 'starting'})"
     pr = pr_view(e["pr"])
@@ -8503,11 +8508,12 @@ def watch_conflict(t, pull, settings):
     base, head = (pull.get("base") or {}).get("ref") or "", (pull.get("head") or {}).get("ref") or ""
     told = lambda name: any(x.get("id") == t["id"] and x.get("sha") == sha for x in events_named(name))
     lines = []
+    partner = is_partners(t)  # what reaches a partner's PR goes through change_checks: a run, not a conflict fix
     if not told("conflict"):
         emit(t, "conflict", pr=t["pr"], sha=sha, reason=f"its PR conflicts with {base} now"
-             + ("" if settings["prefix"] else f"; `task merge {t['id']}` queues it, and the queue resolves it"))
+             + ("; move the card to Ready to have it fixed and checked again" if partner else "" if settings["prefix"] else f"; `task merge {t['id']}` queues it, and the queue resolves it"))
         lines.append(f"merge: task {t['id']}: its PR conflicts with {base} now")
-    if settings["prefix"] and base and head and not told("conflict-fix"):
+    if settings["prefix"] and not partner and base and head and not told("conflict-fix"):
         with launch_lock(t["id"]) as mine:
             if not mine or alive(load_run(t["id"])):
                 return lines
@@ -8785,6 +8791,7 @@ def sync(started_here=False):
                     lines.append(f"slow: task {t['id']} {slow} ({slow_advice(t['id'])})")
             elif StatusLifecycle.needs_merge_watch(t):
                 merged, pull = pr_merged(t)
+                t["pull"] = pull  # change_watch looks at the same read
                 if merged:
                     close_merged(t, pull)  # None (found by its branch): read again by the branch
                 elif merge["queue"] and pull and t["id"] not in queued:
@@ -8798,6 +8805,7 @@ def sync(started_here=False):
     merging = {r.lower(): r for r in autopilot} | {t["repo"].lower(): t["repo"] for t in open_
                                                     if StatusLifecycle.needs_merge_watch(t)}
     lines += repo_setting_lines(set(merging.values()))
+    change_watch(open_, contracts, lines, changed, errors)  # before the merges: what it stops is not merged below
     if autopilot:
         autopilot_merge(open_, autopilot, lines, changed, errors)
     if merge["queue"]:
@@ -8809,7 +8817,7 @@ def sync(started_here=False):
             errors.append({"id": "", "error": f"archiving old Done cards: {e}"})
     board_ = tasks() if changed else open_
     readiness_gate(board_, readiness, autopilot, errors=errors)  # before autopilot: require holds its Backlog cards too
-    change_gate(board_, contracts, autopilot, errors)  # before autopilot too
+    change_gate(board_, contracts, autopilot)  # before autopilot too
     if autopilot:  # before the starts: what it approves starts in this same check
         autopilot_ready(board_, autopilot, lines, errors)
     if changed:
@@ -8960,7 +8968,7 @@ def autopilot_merge(open_, repos, lines, changed, errors):
     review, and the PR is the one the run opened, still at the commit the run pushed and not a draft. Once per review:
     a PR that was in the queue since (queued by anyone, then taken out) or that autopilot skipped is the human's."""
     cards = [t for t in open_ if t["status"] == IN_REVIEW and (t.get("repo") or "").lower() in repos
-             and not t.get("autopilot_off")]
+             and not t.get("autopilot_off") and not is_partners(t)]
     if not cards:
         return
     statuses, done = {}, {}
@@ -10249,7 +10257,7 @@ def review_actions(tid, pr, sha):
         return {"action": "http", "label": label, "url": f"{server}/{topic}", "method": "POST",
                 "headers": {"Authorization": f"Bearer {token}"} if token else {}, "clear": True,
                 "body": f"task-hub {action} {tid} {m[1]}#{m[2]} {sha} {action_token(action, tid, m[1], m[2], sha)}"}
-    merge = config()["merge"].get("queue", "").strip().lower() == "on"
+    merge = config()["merge"].get("queue", "").strip().lower() == "on" and not never_merged({"id": tid, **load_run(tid)})
     return [*([button("merge", "Merge")] if merge else []), button("reject", "Reject"),
             {"action": "view", "label": "View PR", "url": pr, "clear": False}]
 
@@ -10284,6 +10292,8 @@ def action_message(m):
         t = next((x for x in tasks() if x["id"] == tid), None)
         if not t:
             return refuse("the card is not on the board, or is Done")
+        if action == "merge" and (why := never_merged(t)):
+            return refuse(why)
         pr = pr_view(url)
         if pr.get("state") != "OPEN":
             return refuse(f"the PR is {(pr.get('state') or 'gone').lower()}")
@@ -11347,6 +11357,8 @@ def enqueue(t, only=None):
     """`task merge <id>` and the phone's Merge button: the card's PR joins the merge queue, as (entry, position).
     only: the commits it may merge (autopilot: what the review passed); a person's approval has no such limit.
     Raises ValueError(why, what to do) when it cannot; the caller has made sure it is not queued yet."""
+    if why := never_merged(t):
+        raise ValueError(why, NEVER_MERGED_HELP)
     if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
         raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
                          "can be queued")
@@ -11369,6 +11381,8 @@ def enqueue(t, only=None):
 
 def cmd_merge(a):
     """Approve a PR for the merge queue (or, with --cancel, take it out); no id: the queue as it is."""
+    if a.get("id") is not None and (why := never_merged({"id": a["id"], **load_run(a["id"])})):
+        fail(why, NEVER_MERGED_HELP)  # with the queue off too: turning it on would not help
     if not merge_config()["queue"]:
         fail("the merge queue is off", f"set  [merge]  queue = on  in {home(CONFIG)} (docs/operations.md)")
     if a.get("resume"):
@@ -12196,9 +12210,12 @@ def change_hold(t, change, open_):
             if p.startswith("B ") and p.partition(" ")[2].lower() not in change.waived and (why := unmerged(p)):
                 return why
     if part.startswith("B "):
+        if part.partition(" ")[2].lower() in change.waived:
+            return f"@{change.person('tie-break')} wrote that {part.partition(' ')[2]} does not need it"
         for kind, words, _ in change.marks:
             repo = next((p.partition(" ")[2] for p, n in change.cards.items() if words[:1] == [n]), "")
-            if kind == "refused" and words[1:2] == [change.version] and repo.lower() not in change.waived:
+            if kind == "refused" and words[1:2] == [change.version] and repo.lower() not in change.waived \
+                    and words[0] in open_:  # no longer open: it was merged after all
                 return (f"{repo or '#' + words[0]} closed its PR without merging: change the contract, or @"
                         f"{change.person('tie-break')} writes `not needed: {repo}` on #{change.id}")
         since = (change.last("start") or ("", [], {"at": ""}))[2]["at"]
@@ -12216,7 +12233,7 @@ def change_contact(change, part):
     return " ".join(re.findall(r"@[A-Za-z0-9](?:[\w/-]*[A-Za-z0-9_])?", row.get("contact", "")))
 
 
-def change_gate(board_, contracts=None, repos=(), errors=None, read=True):
+def change_gate(board_, contracts=None, repos=(), read=True):
     """Hold back the cards of team changes that must not start (change_hold): the reason joins waits_for, as
     readiness_gate's does, so neither the board, a person's drag nor autopilot (repos) starts one.
     read: False for the read-only `task list`, which shows what the last check found."""
@@ -12226,9 +12243,8 @@ def change_gate(board_, contracts=None, repos=(), errors=None, read=True):
     for t in cards if read else []:
         try:
             held[t["id"]] = change_hold(t, change_of(t, contracts), {x["id"]: x for x in board_})
-        except RuntimeError as e:  # unknown: never started meanwhile
+        except RuntimeError:  # unknown: never started meanwhile. change_watch says why
             held[t["id"]] = f"contract #{t['contract'].partition('@')[0]} cannot be read now"
-            errors.append({"id": t["id"], "error": f"team change: {e}"})
     if read and (cards or CHANGE_HELD.exists()):
         write_cache(CHANGE_HELD, json.dumps({k: v for k, v in held.items() if v}))
     for t in cards:
@@ -12511,6 +12527,7 @@ PARTNER_TEXT = {
         "stopped_pr": "Please do not merge this now. The change {ref} was stopped: {reason}",
         "reminder": "{who} This pull request has waited {days} working days for an answer. Merge it, ask for changes, or "
                     "close it to say no. Nothing is merged or removed without an answer.",
+        "renewed": "This pull request is updated for version {version} of {ref} and checked again. It can be merged now.",
         "someone": "Hello.", "tie_nobody": "the person the contract names",
     },
     "ja": {
@@ -12542,6 +12559,7 @@ PARTNER_TEXT = {
         "stopped_pr": "この PR は、マージしないでください。変更 {ref} は止まりました: {reason}",
         "reminder": "{who} この PR は、返事を {days} 営業日待っています。マージする、直しを頼む、または断るなら閉じてください。"
                     "返事がないまま、マージしたり消したりすることはありません。",
+        "renewed": "この PR を、約束 {ref} の版 {version} に合わせて直し、確認をやり直しました。もうマージできます。",
         "someone": "お世話になっております。", "tie_nobody": "約束に書かれた決める人",
     },
 }
@@ -12738,7 +12756,9 @@ def change_finish(t, wt, done, parsed, say):
     if why:
         say(f"== change checks: {why}; no pull request")
         return why + "; no pull request was opened or updated", None
-    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"])}
+    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"]),
+                "version": change.version,
+                "renewed": PARTNER_TEXT[cfg["language"]]["renewed"].format(version=change.version, ref=change.ref())}
 
 
 def change_deliver(t, wt, partner, base, say):
@@ -12756,6 +12776,14 @@ def change_deliver(t, wt, partner, base, say):
         return (f"{t['repo']} did not take the pull request ({clip(one_line(str(e)), 300)}); the checked fix is in "
                 f"{home(path)}: hand it over, or get write access and move the card to Ready")
     say(f"== PR: {t['pr']}")
+    try:  # the partner was told not to merge it, and must learn that this is over
+        halts = [c["body"] for c in pr_comments(t) if re.match(CHANGE_MARK + r"(changed|stopped) ", c["body"])]
+        if halts:
+            pr_say(t, ["renewed", partner["version"], str(len(halts))], partner["renewed"])
+    except GitHubAway:
+        raise
+    except RuntimeError as e:  # the PR's text says its version anyway
+        say(f"== could not comment on the PR: {e}")
     return ""
 
 
@@ -12793,7 +12821,305 @@ def partner_body(t, change, facts, language):
     return "\n\n".join(parts)
 
 
-CHANGE_ACTIONS = {"new": change_new, "find": change_find, "start": change_start, "show": change_show}
+CHANGE_TOLD = STATE / "change-told.json"  # {PR and card move: what was said about it}: only saves reads, GitHub has it all
+NEVER_MERGED_HELP = "ask them on the pull request; `task change show <contract>` says who"
+
+
+def never_merged(t):
+    """Why task-hub never merges the card's PR, "" when it may: another team's part of a change is theirs to decide,
+    whatever [merge], [autopilot] and the board say."""
+    return f"the PR of task {t['id']} belongs to another team ({t.get('repo')}): only they merge it, task-hub never does" \
+        if is_partners(t) else ""
+
+
+def pr_comments(t):
+    """The conversation of the card's PR, from REST."""
+    repo, number = re.fullmatch(PR_URL, t["pr"]).groups()
+    return [{**c, "body": c.get("body") or ""} for c in
+            gh_json("api", f"repos/{repo}/issues/{number}/comments?per_page=100") or []]
+
+
+def pr_say(t, words, text, comments=None):
+    """Comment on the card's PR, once: the mark on its first line is how a restarted task-hub knows it did."""
+    mark = f"{CHANGE_MARK}{' '.join(words)} -->"
+    if any(c["body"].startswith(mark) for c in (pr_comments(t) if comments is None else comments)):
+        return False
+    f = DATA / f"change-pr-{t['id']}.md"
+    f.write_text(f"{mark}\n\n{text}\n")
+    try:
+        gh("pr", "comment", t["pr"], "--body-file", f)
+    finally:
+        f.unlink(missing_ok=True)
+    return True
+
+
+def pr_answered(t, since, comments):
+    """Whether anyone but task-hub's own account said anything on the PR since then: a comment, a review, a line."""
+    repo, number = re.fullmatch(PR_URL, t["pr"]).groups()
+    me = signed_in().lower()
+    said = comments + [c for what in ("reviews", "comments")
+                       for c in gh_json("api", f"repos/{repo}/pulls/{number}/{what}?per_page=100") or []]
+    return any((c.get("created_at") or c.get("submitted_at") or "") > since and (c.get("user") or {}).get("type") != "Bot"
+               and ((c.get("user") or {}).get("login") or "").lower() != me for c in said)
+
+
+def after_weekdays(at, days):
+    """The time `days` working days after at (local time): Saturdays and Sundays do not count. Holidays do."""
+    at = at.astimezone()
+    if at.weekday() >= 5:
+        at = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    for n in range(days + 1):  # n = 0: a weekend's start is its Monday
+        at += datetime.timedelta(days=n > 0)
+        while at.weekday() >= 5:
+            at += datetime.timedelta(days=1)
+    return at
+
+
+def change_watch(open_, contracts, lines, changed, errors):
+    """What happens around the open cards of team changes, looked at in every check: a partner's PR is never queued, a
+    contract that changed or was stopped stops its PRs, a refusal, reminders, and the budget. All it did is on GitHub
+    as marked comments, so a restart neither repeats nor forgets it. Only the account that ran `task change start`
+    finds its marks, so only its task-hub does this."""
+    cards = [t for t in open_ if t.get("contract") and t["status"] != DONE]
+    for t in cards:
+        if is_partners(t) and t["status"] == WAIT_FOR_MERGE:
+            try:
+                queue_drop(t["id"])
+                set_status(t, IN_REVIEW, reason=never_merged(t))
+                lines.append(f"merge: refused: {never_merged(t)}; the card is back in {IN_REVIEW}")
+                changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
+            except RuntimeError as e:
+                errors.append({"id": t["id"], "error": f"team change: {e}"})
+    if not cards:
+        return
+    with file_lock(RUNS / "change-watch.lock") as mine:
+        if not mine:
+            return  # another check is at it
+        for number in dict.fromkeys(t["contract"].partition("@")[0] for t in cards):
+            its = [t for t in cards if t["contract"].partition("@")[0] == number]
+            before = {t["id"]: t["status"] for t in its}
+            try:
+                change = change_of(its[0], contracts)
+                if change.last("start"):
+                    change_late_merges(its)
+                    for step in (change_halt, change_answers, change_meter):
+                        lines += step(change, [t for t in its if t["status"] != DONE])
+            except RuntimeError as e:
+                errors.append({"id": number, "error": f"team change: {e}"})
+            changed += [{"id": t["id"], "title": t["title"], "now": t["status"]} for t in its
+                        if t["status"] != before[t["id"]]]
+
+
+def change_late_merges(cards):
+    """A Blocked card whose PR was merged all the same: the merge watch does not look at Blocked cards."""
+    for t in cards:
+        if t["status"] == BLOCKED and t.get("pr") and not t["running"]:
+            merged, pull = pr_merged(t)
+            if merged:
+                close_merged(t, pull)
+
+
+def change_merged_lines(change, open_ids):
+    """A line for each PR of the change that was merged already: task-hub does not undo one, its owner judges."""
+    lines = []
+    for part, number in change.cards.items():
+        if number not in open_ids:
+            pull = merged_pull({"id": number, "repo": change_repo(change, part), "pr": load_run(number).get("pr", "")})
+            if pull and (pull.get("merged") or pull.get("merged_at")):
+                lines.append(f"- merged already, look at it yourself: {pull.get('html_url') or change_repo(change, part)} "
+                             f"(#{number}, {part})")
+    return lines
+
+
+def change_halt(change, cards):
+    """Stop the open PRs of a change whose contract was edited or stopped: a comment on each, its card Blocked, and one
+    comment on the contract with what is merged already."""
+    halted = [t for t in cards if change.closed or change.stopped or t["contract"].partition("@")[2] != change.version]
+    if not halted:
+        return []
+    lines, starts = [], sum(kind == "start" for kind, _, _ in change.marks)
+    stop = change.stopped or ("the contract was closed" if change.closed else "")
+    words = ["stopped", str(starts)] if stop else ["changed", change.version, str(starts)]
+    told = any(kind == words[0] and w == words[1:] for kind, w, _ in change.marks)
+    failed = None
+    for t in halted:
+        old = t["contract"].partition("@")[2]
+        try:
+            if not told and t.get("pr") and (merged_pull(t) or {}).get("state") == "open":
+                text = PARTNER_TEXT[change_config()["language"] if is_partners(t) else "en"]
+                pr_say(t, words, text["stopped_pr"].format(ref=change.ref(), reason=stop) if stop else
+                       text["changed_pr"].format(ref=change.ref(), old=old, new=change.version))
+        except RuntimeError as e:  # the card stops in any case; the comment is tried again at the next check
+            failed = e
+        if t["status"] in (IN_REVIEW, WAIT_FOR_MERGE) and not t["running"]:
+            queue_drop(t["id"])
+            set_status(t, BLOCKED, reason=f"change #{change.id} was stopped: {stop}" if stop else
+                       f"contract #{change.id} is @{change.version} now, its PR is for @{old}")
+            lines.append(f"change: task {t['id']} is {BLOCKED}: " + ("the change was stopped" if stop else
+                                                                     f"the contract is @{change.version} now"))
+    if failed:
+        raise failed
+    if not told:
+        change_comment(change, words[0], words[1:], "\n".join([
+            f"Stopped: {stop}" if stop else f"The contract is version {change.version} now. Nothing for an older version "
+            "starts, and its open pull requests are stopped.", "",
+            *(f"- {t['pr']} (#{t['id']}, {t['part']})" for t in halted if t.get("pr")),
+            *change_merged_lines(change, {t["id"] for t in cards}), "",
+            f"To go on: `task change start {change.id}`" if stop else
+            f"To go on: `task change find {change.id}`, then `task change start {change.id}`"]))
+        emit({"id": change.id, "title": change.goal}, "change", reason="stopped" if stop else
+             f"the contract is version {change.version} now; its open pull requests are stopped")
+    return lines
+
+
+def change_answers(change, cards):
+    """The partners' PRs that wait for an answer: closed without a merge is a no; silence is asked about once, then told
+    to the tie-break person once. Neither merges, closes or removes anything."""
+    if change.stopped or change.closed:
+        return []
+    cfg, lines, tie = change_config(), [], change.person("tie-break")
+    told = read_json(CHANGE_TOLD)
+    for t in cards:
+        repo = t.get("repo") or ""
+        if not is_partners(t) or t["status"] != IN_REVIEW or t["running"] or not re.fullmatch(PR_URL, t.get("pr") or "") \
+                or t["contract"].partition("@")[2] != change.version or repo.lower() in change.waived:
+            continue
+        pull = t.get("pull") or merged_pull(t) or {}
+        if pull.get("state") == "closed" and not pull.get("merged"):
+            if not any(kind == "refused" and w == [t["id"], change.version] for kind, w, _ in change.marks):
+                change_comment(change, "refused", [t["id"], change.version],
+                               f"{repo} closed {t['pr']} without merging it. Nothing more is sent until the contract "
+                               f"changes, or @{tie} decides that {repo} does not need it and writes here:\n\n"
+                               f"    not needed: {repo}")
+            set_status(t, BLOCKED, reason=f"{repo} closed its PR without merging")
+            lines.append(f"change: task {t['id']}: {repo} closed its PR without merging")
+            continue
+        due = lambda since, days: after_weekdays(datetime.datetime.fromisoformat(since.replace("Z", "+00:00")),
+                                                 days) <= clock()
+        key = f"{t['pr']} {t.get('updated', '')}"  # moved since: fixed and shown again
+        done = told.get(key) or ""
+        asked = pull.get("created_at") or ""
+        if done == "over" or not asked or not due(asked, cfg["escalate" if done else "remind"]):
+            continue
+        asked = max([asked, *issue(t)["pr_reports"]])  # fixed after their comments: they were asked anew then
+        if not due(asked, cfg["remind"]):
+            continue
+        comments = pr_comments(t)
+        if pr_answered(t, asked, comments):
+            told[key] = "over"
+            continue
+        text = PARTNER_TEXT[cfg["language"]]
+        if pr_say(t, ["reminder", asked], text["reminder"].format(who=change_contact(change, t["part"]) or text["someone"],
+                                                                  days=cfg["remind"]), comments):
+            lines.append(f"change: task {t['id']}: reminded {repo}, no answer for {cfg['remind']} working days")
+        told[key] = "reminded"
+        if due(asked, cfg["escalate"]):
+            if not any(kind == "escalated" and w == [t["id"], asked] for kind, w, _ in change.marks):
+                change_comment(change, "escalated", [t["id"], asked],
+                               f"@{tie}: {repo} has not answered {t['pr']} for {cfg['escalate']} working days. Please talk "
+                               "to them. Nothing was merged, and the old form stays. If this repo does not need the change, "
+                               f"write here:\n\n    not needed: {repo}")
+                why = f"{repo} has not answered for {cfg['escalate']} working days; @{tie} was asked to decide"
+                emit(t, "change", pr=t["pr"], reason=why)
+                lines.append(f"change: task {t['id']}: {why}")
+            told[key] = "over"
+    write_cache(CHANGE_TOLD, json.dumps(dict(list(told.items())[-200:])))
+    return lines
+
+
+def change_meter(change, _cards):
+    """Say once that a change used 80% of its budget, and once that it used all of it. change_hold stops new runs."""
+    share, text = change_spent(change)
+    limits = ",".join(f"{k}={n}" for k, n in sorted(change.limits.items()))
+    step = "100" if share >= 1 else "80" if share >= 0.8 else ""
+    if not step or any(kind == "usage" and w == [step, limits] for kind, w, _ in change.marks):
+        return []
+    why = f"used {text}" + ("; no new AI starts for it. Raise `budget:` in the contract to go on" if step == "100" else "")
+    change_comment(change, "usage", [step, limits], f"This change {why}.")
+    emit({"id": change.id, "title": change.goal}, "change", reason=why)
+    return [f"change: #{change.id} {why}"]
+
+
+def change_card_done(t):
+    """Close a card nobody needs any more, as `task done` does; its PR, if any, stays the partner's to close."""
+    gh("issue", "close", t["id"], "--repo", board()["issues"])
+    set_status(t, DONE)
+    cleanup(t)
+
+
+def change_clean(a):
+    """The owner says why nobody uses the old form any more: only then may C, which removes it, start."""
+    why, number = one_line(a.get("unused") or ""), str(a["id"]).lstrip("#")
+    if not why:
+        fail("say how you know that nobody uses the old form any more",
+             f'usage: task change clean {number} --unused "0 hits in the last 7 days of logs"', 2)
+    parallel(), comments_from("", strict=True)
+    with file_lock(RUNS / f"change-{number}.lock") as mine:
+        if not mine:
+            fail(f"another `task change` is working on #{number}")
+        change = read_change(number)
+        if not change.started:
+            fail(f"#{change.id} is " + (f"stopped: {change.stopped}" if change.stopped else "not started for version "
+                                        f"{change.version}"), f"`task change start {change.id}` first")
+        board_ = {t["id"]: t for t in tasks()}
+        left = []
+        for part, n in change.cards.items():
+            if n in board_ and board_[n]["running"]:
+                left.append(f"{change_repo(change, part)}: #{n} ({part.partition(' ')[0]}) still runs")
+                continue
+            if part == "C" or part.partition(" ")[2].lower() in change.waived:
+                continue
+            if n in board_ or not change_merged(change, part):
+                t = board_.get(n) or {"status": "closed without a merged PR"}
+                left.append(f"{change_repo(change, part)}: the PR of #{n} ({part.partition(' ')[0]}) is not merged "
+                            f"({t['status']})")
+        if left:
+            out("change:", f"  id: {change.id}", *change_todo(left))
+            fail("the old form is still needed; nothing was changed",
+                 f"wait for them, or @{change.person('tie-break')} writes `not needed: owner/name` on #{change.id}")
+        again = change.cleaned
+        if not again:
+            change_comment(change, "clean", [change.version], f"The old form is unused, says the owner:\n\n{quoted(why)}")
+        for part, n in change.cards.items():  # C is Blocked by them, and they will never be merged
+            if n in board_ and part.partition(" ")[2].lower() in change.waived:
+                change_card_done(board_[n])
+        c = board_.get(change.cards.get("C", ""))
+        if c and c["status"] in ((BACKLOG,) if again else (BACKLOG, BLOCKED)) and not c["running"]:
+            set_status(c, READY)
+    synced, now_ = sync(started_here=True)
+    c = next((t for t in now_ if t["id"] == change.cards.get("C")), None)
+    out("change:", f"  id: {change.id}", f"  unused: {q(why)}" if not again else "  unused: said already (no-op)",
+        f"  C: #{change.cards.get('C')}, {c['status'] if c else DONE}", *synced)
+
+
+def change_stop(a):
+    """Stop a change: nothing of it starts or is pushed any more, and its open PRs say so. What is merged stays."""
+    why, number = one_line(a.get("reason") or ""), str(a["id"]).lstrip("#")
+    if not why:
+        fail("say why, the partners read it", f'usage: task change stop {number} --reason "..."', 2)
+    with file_lock(RUNS / f"change-{number}.lock") as mine:
+        if not mine:
+            fail(f"another `task change` is working on #{number}")
+        change = read_change(number)
+        cards = [t for t in tasks() if (t.get("contract") or "").partition("@")[0] == change.id]
+        if not cards and not change.cards:
+            fail(f"#{change.id} was never started: there is nothing to stop", "close its Issue if you do not need it")
+        if not (already := change.stopped):
+            change_comment(change, "stop", [change.version], why)
+        with file_lock(RUNS / "change-watch.lock", wait=True):  # a check may be at the same PRs
+            change = read_change(number)
+            lines = change_halt(change, cards)
+    running = [t["id"] for t in cards if t.get("running")]
+    merged = change_merged_lines(change, {t["id"] for t in cards})
+    out("change:", f"  id: {change.id}", f"  stopped: {q(already or why)}" + (" (already)" if already else ""),
+        *([f"  still running: {', '.join('#' + i for i in running)}; nothing of it is pushed (`task stop <id>` ends it "
+           "now)"] if running else []), *lines,
+        *([f"merged[{len(merged)}]:", *(f"  {line.removeprefix('- ')}" for line in merged)] if merged else
+          ["merged: none"]), "help[1]:", f"  `task change start {change.id}` goes on with it")
+
+
+CHANGE_ACTIONS = {"new": change_new, "find": change_find, "start": change_start, "show": change_show,
+                  "clean": change_clean, "stop": change_stop}
 
 
 def cmd_change(a):
@@ -12847,8 +13173,9 @@ COMMANDS = {
               "its PR then closes both"),
     "change": (cmd_change, ["action", "id?"], {"repo": True, "goal": True, "goal-file": True, "unused": True, "reason": True},
                'task change new --repo owner/name (--goal "..." | --goal-file path) | find <id> | '
-               "start <id> | show <id>  # a change of data that other repos read: one Issue is its contract; find: which "
-               "repos of [change] it affects; start: a card per repo, in order"),
+               "start <id> | show <id> | clean <id> --unused \"why nobody uses the old form\" | stop <id> --reason \"...\"  # a "
+               "change of data that other repos read: one Issue is its contract; find: which repos of [change] it "
+               "affects; start: a card per repo, in order; clean: lets the card that removes the old form start"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
               "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "

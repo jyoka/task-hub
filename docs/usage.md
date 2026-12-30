@@ -89,7 +89,7 @@ you/app.from = bob           ; このリポジトリのカードだけで聞く
 you/app = uv venv -q .venv && uv pip install -q -r requirements.txt --python .venv/bin/python
 
 [notify]
-events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback   ; 通知を出す出来事(これが既定)。空にすると出さない
+events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback, change   ; 通知を出す出来事(これが既定)。空にすると出さない
 ntfy =                    ; https://ntfy.sh/<トピック> を書くと、スマートフォンにも送る(既定は空)
 
 [digest]
@@ -217,6 +217,8 @@ task change new --repo shop/orders --goal "金額をセントにする"   # AI �
 task change find 120                                          # どのリポジトリが影響を受けるかを調べ、Affects に書く
 task change start 120                                         # カードを順番どおりに作り、始める
 task change show 120                                          # 何が足りないか、今どこか
+task change clean 120 --unused "直近 7 日のログで 0 件"          # 古い形を消すカードを始めてよいことにする
+task change stop 120 --reason "価格チームと話し直す"              # 止める。マージ済みの PR も並べる
 ```
 
 調べる相手は設定に書きます。
@@ -234,6 +236,7 @@ shop/payments.tests = test/**
 | `<リポジトリ>.check` | そのリポジトリのテストを動かすコマンド。相手のリポジトリに書かれたコマンドは使わない |
 | `<リポジトリ>.tests` | テストのファイルの場所。コンマで区切って複数書ける |
 | `language` | 相手の PR に書く言葉。`en`(既定)か `ja` |
+| `remind_days`、`escalate_days` | 返事がない PR に催促するまでと、`tie-break` の人に知らせるまでの営業日。既定は 3 と 5 |
 
 本文は次の形です。GitHub の画面で直します。
 
@@ -318,6 +321,34 @@ PR の本文は、約束の内容と、この確認で測ったことだけで�
 いちばん上に書きます。AI の報告は、自分のボードの Issue にだけ残ります。
 
 相手のリポジトリに書く権限がないときは、確認の済んだ変更をパッチのファイルにして、場所をカードに書きます。
+
+### 相手が決める
+
+- task-hub は、B の PR をマージしません。`task merge`、wait for merge の列、マージキュー、autopilot、通知の Merge ボタンの
+  どれでも断ります。相手のリポジトリの決まりで、相手がマージします
+- 直しを頼まれたら、カードを Ready に戻すと AI が直し、4 つの確認をやり直します。2 回直しても終わらなければ、3 回目は
+  始まりません。相手と話してください。相手のコメントを AI に渡すには、相手の名前を `[comments] from` に入れます
+- 相手がマージせずに PR を閉じたら、断られたと見なします。まだ始めていないほかの B も止まります。約束を直して `start` し
+  直すか、`tie-break` の人が約束の Issue に `not needed: shop/payments` と書くと進みます
+- 返事がないときは、3 営業日で PR に 1 回だけ催促し、5 営業日で `tie-break` の人に 1 回だけ知らせます(`remind_days`、
+  `escalate_days`)。土日は数えません。祝日は数えてしまいます。相手が 1 度でも PR に書けば、催促は止まります
+- 期限(`until`)が過ぎても、マージも削除もしません
+
+### 約束を途中で直したとき
+
+カードは止まり、開いている PR には「まだマージしないで」と 1 回だけ書きます。マージ済みの PR は、約束の Issue に並べます。
+元に戻すかは自分で決めます。`find` で調べ直して `start` すると、残りのカードが新しい版で続きます。PR は増えず、同じ PR が
+新しくなります。マージ済みの A が新しい版に合わないときは、新しい約束を作ってください。
+
+### 古い形を消す(clean)
+
+A と全部の B がマージされるまで、`clean` は断ります。`--unused` には、もう使われていないと分かる理由を書きます。理由は約束の
+Issue に残り、C のカードが始まります。C を手で Ready にしても、autopilot でも、`clean` の前には始まりません。
+
+### 動かす人とマシン
+
+`start` した GitHub アカウントの task-hub だけが、その変更を進めます。目印のコメントを、自分のアカウントのものだけ信じる
+ためです。`task watch` を動かしていない間は、催促も止める動きもありません。
 
 ## 役割と分担
 
