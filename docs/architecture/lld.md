@@ -1111,7 +1111,7 @@ sequenceDiagram
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
-  B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
+  A と B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が、確認したコミットだけを push して PR を開きます。ブランチがほかの
   コミットに動いていれば止めます。B の draft の PR はありません
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
@@ -1649,7 +1649,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task _fix` のエージェントの外(git、push)で `task stop` が届いた | エージェントの失敗と同じく、マージを取り消し、カードを Blocked にしてコメントする。取り消しとコメントの間に届いた SIGINT は無視する |
 | `task change find` で読めない、AI の失敗、書き換え | その行は `unchecked`。`start` は断る |
 | `task change start` が途中で止まった | もう一度動かすと、前のカードを見つけて続ける。カードは増えない |
-| B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。Issue には落ちた確認、終了コード、ログの場所だけを書く。出力はログと、次の実行のプロンプト(終わりの 4,000 字)にだけ入る |
+| A と B の 4 つの確認の失敗、時間切れ | push も PR もせず Blocked。Issue には落ちた確認、終了コード、ログの場所だけを書く。出力はログと、次の実行のプロンプト(終わりの 4,000 字)にだけ入る |
 | 相手のリポジトリに書けない | 確認の済んだ変更を `patches/` に残し、Blocked にして場所を書く |
 | 約束を読めない | カードを始めず、`github_errors` に出す。実行の終わりなら `outlast` で待つ |
 | `task share` の失敗 | チームの Project の列、欄、値がない、チームのリポジトリに書けない: 何も作らずに `error:` と `help:`。Issue を作ったあとの失敗: 作った Issue の URL を出して終わる(つなぎ先のコメントは書いてあるので、もう一度でも Issue は増えない) |

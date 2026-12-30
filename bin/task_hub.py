@@ -6506,17 +6506,17 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         git_shared(wt, "commit", "-q", "-m", f"task {t['id']}: {t['title']}", check=True)
     base = base_ref(t, wt)
     ahead = git_shared(wt, "rev-list", "--count", f"{base}..HEAD").stdout.strip() not in ("", "0")
-    t["change_held"], partner = "", None
+    t["change_held"], partner, checked = "", None, ""
     if t.get("contract"):  # before anything reaches GitHub, whichever way it is pushed
         done = ahead and report.strip() and not parsed.blocked and not blocked_override
-        t["change_held"], partner = change_finish(t, wt, done, parsed, say)
+        t["change_held"], partner, checked = change_finish(t, wt, done, parsed, say)
         if t["change_held"] or is_partners(t) and not partner:  # a partner is never shown what is not finished
             ahead = False
         blocked_override = blocked_override or t["change_held"]
     if ahead and sandbox_mode() != "off" and not partner:
         # the agent's user pushes with its own GitHub sign-in; what reached GitHub is then read from GitHub, never
         # from the git the agent could have set up (decision 28)
-        push_branch(wt, t["branch"], say)
+        push_branch(wt, t["branch"], say, checked or "HEAD")
         ahead = (branch_compare(t, base) or {}).get("ahead_by", 0) > 0
 
     # the Watchdog stopped the last agent, after its one resume (run_worker); `interrupted` stays "silent" after a
@@ -6542,8 +6542,8 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
             head = partner["head"]
     elif ahead:
         if sandbox_mode() == "off":
-            push_branch(wt, t["branch"], say)
-        head = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
+            push_branch(wt, t["branch"], say, checked or "HEAD")
+        head = checked or git_shared(wt, "rev-parse", "HEAD").stdout.strip()
         body, kept_pr = fit_report(t, parsed, lambda p: p.pr_body(t) + checked_mark(t))
         if kept_pr:
             say(f"== the report is too long for the PR: cut there, the whole of it is in {home(kept_pr)}")
@@ -12594,7 +12594,11 @@ def change_goal(change, part, cfg):
             f"{repo} gives the new form next to the old one, so that the repos that read it can move one by one.", "", *facts,
             "## Done when", "", "- [ ] The new form is there, with the value the contract shows",
             "- [ ] The old form is still there, unchanged: nobody who reads it breaks",
-            "- [ ] Tests cover both forms", "- [ ] Nothing of the old form is removed: another card does that later"])
+            f"- [ ] New tests, in new files matching `{cfg['tests'].get(repo.lower(), '')}`, use exactly the two examples "
+            "above: every name and value of both. They fail on the code before your change, and pass with it",
+            "- [ ] No existing test is changed or removed", "- [ ] Nothing of the old form is removed: another card does that later",
+            "", "task-hub runs the tests itself, before and after your change, and opens no pull request unless all of that "
+            "holds."])
     if part == "C":
         return "\n".join(head + [
             f"{repo} stops giving the old form. Every repo that read it has moved to the new one.", "", *facts,
@@ -12655,10 +12659,10 @@ def change_ready(change, cfg, cards):
     if len(partners) > CHANGE_MAX:
         problems.append(f"{len(partners)} repos are affected; this version sends to at most {CHANGE_MAX} at once "
                         "(sending in stages is not built yet)")
-    for r in partners:
+    for repo in filter(None, [change.repo, *(r["repo"] for r in partners)]):  # A and every B, before anyone starts
         for key, what in (("check", "the command that runs its tests"), ("tests", "which files are its tests")):
-            if not cfg[key].get(r["repo"].lower()):
-                problems.append(f"{r['repo']}: no `{r['repo']}.{key}` in [change] of {home(CONFIG)} ({what}); without it "
+            if not cfg[key].get(repo.lower()):
+                problems.append(f"{repo}: no `{repo}.{key}` in [change] of {home(CONFIG)} ({what}); without it "
                                 "nothing an agent claims could be checked")
     more, c = [p for p in change_parts(change) if change.cards and p not in change.cards], cards.get("C")
     if more and c and (c.get("running") or c["status"] in (IN_PROGRESS, IN_REVIEW, WAIT_FOR_MERGE)):
@@ -13013,7 +13017,7 @@ def run_check(t, repo_dir, name, commit, files, head, command, say):
 
 
 def change_checks(t, wt, change, cfg, say):
-    """The checks of a partner's PR, run by task-hub itself: (why there is no PR, output of the check that failed,
+    """The checks of the PR of A or a B, run by task-hub itself: (why there is no PR, output of the check that failed,
     facts), facts being what the PR says. Nothing in them comes from the agent's words."""
     repo, command = t["repo"], cfg["check"].get(t["repo"].lower(), "")
     globs = test_globs(cfg, repo)
@@ -13082,15 +13086,15 @@ def change_moved(t, change):
 
 def change_finish(t, wt, done, parsed, say):
     """The end of a run of a change's card, before anything reaches GitHub: (why it is held back, what change_deliver
-    needs for a partner's PR or None). done: the agent and the reviewer say it is finished. Which check failed joins
+    needs for a partner's PR or None, the commit that was checked or ""). done: the agent and the reviewer say it is finished. Which check failed joins
     the report on the card (parsed)."""
     change = read_change(t["contract"].partition("@")[0])
     if why := change_moved(t, change):
-        return why, None
+        return why, None, ""
     if t.get("part") == "C" and (left := change_open(change, {x["id"]: x for x in tasks()}, change_config())):
-        return f"the old form is still needed, so nothing was pushed: {left[0]}", None
-    if not is_partners(t) or not done:
-        return "", None
+        return f"the old form is still needed, so nothing was pushed: {left[0]}", None, ""
+    if t.get("part") == "C" or not done:
+        return "", None, ""
     cfg = change_config()
     why, output, facts = change_checks(t, wt, change, cfg, say)
     if not why:  # the tests took a while
@@ -13104,10 +13108,12 @@ def change_finish(t, wt, done, parsed, say):
     parsed.auto_review = "\n\n".join(filter(None, [parsed.auto_review, said]))
     if why:
         say(f"== change checks: {why}; no pull request")
-        return why + "; no pull request was opened or updated", None
+        return why + "; no pull request was opened or updated", None, ""
+    if not is_partners(t):  # A: a pull request of the owner's own, like any other card's
+        return "", None, facts["head"]
     return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"]) + checked_mark(t),
                 "version": change.version,
-                "renewed": PARTNER_TEXT[cfg["language"]]["renewed"].format(version=change.version, ref=change.ref())}
+                "renewed": PARTNER_TEXT[cfg["language"]]["renewed"].format(version=change.version, ref=change.ref())}, facts["head"]
 
 
 def change_deliver(t, wt, partner, base, say):

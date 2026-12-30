@@ -226,6 +226,8 @@ task change stop 120 --reason "価格チームと話し直す"              # �
 ```ini
 [change]
 repos = shop/orders, shop/payments, shop/reports, shop/admin
+shop/orders.check = make test
+shop/orders.tests = tests/**
 shop/payments.check = npm test
 shop/payments.tests = test/**
 ```
@@ -233,7 +235,7 @@ shop/payments.tests = test/**
 | 設定 | 意味 |
 |---|---|
 | `repos` | 影響を調べるリポジトリ。自分のリポジトリが入っていてもよい |
-| `<リポジトリ>.check` | そのリポジトリのテストを動かすコマンド。相手のリポジトリに書かれたコマンドは使わない |
+| `<リポジトリ>.check` | そのリポジトリのテストを動かすコマンド。相手のリポジトリに書かれたコマンドは使わない。変える側(A)と、影響する相手の全部に要る |
 | `<リポジトリ>.tests` | テストのファイルの場所。コンマで区切って複数書ける |
 | `language` | 相手の PR に書く言葉。`en`(既定)か `ja` |
 | `remind_days`、`escalate_days` | 返事がない PR に催促するまでと、`tie-break` の人に知らせるまでの営業日。既定は 3 と 5 |
@@ -312,9 +314,9 @@ Affects の 1 行になります。行は自分で書いてもかまいません
 - Affects から外した相手のカードは、もう始まりません。カードの番号が出るので、PR を閉じて `task done` します
 - `budget` をトークンで書いたのに、使うエージェントがトークンを記録しないときは始まりません。時間で書きます
 
-### 相手に送る前の確認
+### PR を開く前の確認
 
-B の PR を開く前に、task-hub が `<リポジトリ>.check` のコマンドを自分で動かします。AI の「テストは通りました」は使いません。
+A と B の PR を開く前に、task-hub が `<リポジトリ>.check` のコマンドを自分で動かします。AI の「テストは通りました」は使いません。
 
 1. 変更前のコードで、相手の既存のテストが通る
 2. 新しいテストを変更前のコードに置くと、落ちる

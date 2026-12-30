@@ -35,7 +35,7 @@ if todo is None:
     print("nothing scripted for", key); sys.exit(1)
 for name, text in todo.get("files", {}).items():
     Path(name).parent.mkdir(parents=True, exist_ok=True)
-    Path(name).write_text(text)
+    Path(name).unlink(missing_ok=True) if text is None else Path(name).write_text(text)
 for name, data in todo.get("bytes", {}).items():  # in hex: what is no UTF-8 text
     Path(name).write_bytes(bytes.fromhex(data))
 if "answer" in todo:
@@ -75,11 +75,21 @@ OLD_TEST = TEST.format(name="Old", body="        self.assertEqual(cents({\"amoun
 BOTH_TEST = TEST.format(name="Both", body=f"        self.assertEqual(cents({OLD}), 1250)\n"
                                           f"        self.assertEqual(cents({NEW}), 1250)\n")
 NEW_TEST = TEST.format(name="New", body=f"        self.assertEqual(cents({NEW}), 1250)\n")
+# the owner's repo, which gives the order
+ORDER_TEST = TEST.replace("refund import cents", "order import order")
+GIVES_OLD = f"def order():\n    return {OLD}\n"
+GIVES_BOTH = 'def order():\n    return {"amount": 12.50, "amount_cents": 1250}\n'
+GIVES_NEW = f"def order():\n    return {NEW}\n"
+GIVES_OLD_TEST = ORDER_TEST.format(name="Old", body="        self.assertEqual(order()[\"amount\"], 12.5)\n")
+GIVES_BOTH_TEST = ORDER_TEST.format(name="Both", body=f"        self.assertEqual(order(), {{**{OLD}, **{NEW}}})\n")
+FIRST = {"files": {"order.py": GIVES_BOTH, "test/test_both.py": GIVES_BOTH_TEST}}
 CHECK = "python3 -m unittest discover -s test"
 FIX = {"files": {"refund.py": READS_BOTH, "test/test_both.py": BOTH_TEST}}
 CONFIG = f"""
 [change]
 repos = jyoka/app, mate/pay, mate/report
+jyoka/app.check = {CHECK}
+jyoka/app.tests = test/**
 mate/pay.check = {CHECK}
 mate/pay.tests = test/**
 mate/report.check = {CHECK}
@@ -96,9 +106,10 @@ class ChangeCase(unittest.TestCase):
         (self.root / "change-agent").chmod(0o755)
         (self.root / "passes").write_text("#!/bin/sh\nprintf '## Verdict\\n\\npass\\n\\n## Review\\n\\nfine\\n' > .task-review.md\n")
         (self.root / "passes").chmod(0o755)
-        self.script({"A": {"files": {"order.py": "both = True\n"}}, "C": {"files": {"order.py": "new = True\n"}},
+        self.script({"A": FIRST, "C": {"files": {"order.py": GIVES_NEW, "test/test_old.py": None}},
                      "B mate/pay": FIX, "B mate/report": FIX})
         self.config()
+        self.commit("jyoka/app", {"order.py": GIVES_OLD, "test/test_old.py": GIVES_OLD_TEST})
         for repo in ("mate/pay", "mate/report"):
             self.origin(repo)
             self.commit(repo, {"refund.py": READS_OLD, "test/test_old.py": OLD_TEST})
@@ -206,7 +217,6 @@ class OneNameTest(unittest.TestCase):
 
 class ContractTest(ChangeCase):
     def test_new_makes_a_contract_that_is_no_card(self):
-        self.commit("jyoka/app", {"order.py": "x\n"})
         self.script({"new": {"answer": f"## Change\n\nCents, not floats\n\n## Old\n\n```json\n{OLD}\n```\n\n"
                                        f"## New\n\n{NEW}\n\n## Affects\n\n- mate/pay | no | trust me\n"}})
         out = self.task("change", "new", "--repo", "jyoka/app", "--goal", "Whole cents")
@@ -649,6 +659,30 @@ class CheckTest(ChangeCase):
         broken = {"files": {**FIX["files"], "refund.py": READS_NEW}}  # the old form does not work any more
         report = self.blocked(broken, "check 3 failed: the tests fail with the change (exit 1)", "All tests pass, I am sure.")
         self.assertLess(report.index("## Blocked"), report.index("## Change checks"))
+
+    def test_the_first_card_is_checked_too(self):
+        """Nobody may move while the old form is gone already: A goes through the same four checks, in the owner's repo."""
+        for a, said in (({"files": {**FIRST["files"], "order.py": GIVES_NEW}}, "check 3 failed: the tests fail with the change"),
+                        ({"files": {"order.py": GIVES_BOTH}}, "check 2 failed: the change has no new test")):
+            self.script({**self.scripted, "A": a})
+            _, cards = self.start(CONTRACT)
+            self.assertEqual(self.wait(cards["A"]), "Blocked")
+            self.wait_ended(cards["A"])
+            self.assertIn(said, self.gh()["issues"][cards["A"]]["comments"][-1]["body"])
+            self.assertIsNone(self.pr_of(cards["A"]))
+        self.script({**self.scripted, "A": FIRST})
+        self.move(cards["A"], "Ready")
+        self.task()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.assertIn("## Change checks", self.pr_of(cards["A"])["body"])
+        self.assertIn(f"Run by task-hub with `{CHECK}`", self.pr_of(cards["A"])["body"])
+
+    def test_start_needs_the_checks_of_every_repo(self):
+        n = self.contract()
+        for key in ("jyoka/app.check", "jyoka/app.tests", "mate/pay.check"):
+            self.config(change=re.sub(rf"(?m)^{key} = .*\n", "", CONFIG))
+            self.assertIn(f"no `{key}` in [change]", self.task("change", "start", n, code=1))
+        self.assertEqual(self.gh()["items"], {})
 
     def test_what_a_failed_check_printed_stays_on_this_machine(self):
         """It may hold a key of any shape (#260): the Issue says which check, its exit code and which file to read."""
