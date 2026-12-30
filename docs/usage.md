@@ -209,8 +209,8 @@ org/app.status.In review = Review    ; この共有先だけの対応
 変更の約束を 1 つの Issue に書き、その Issue を読んで動きます
 (設計は [team-change.md](architecture/designs/team-change.md))。
 
-約束の Issue は `[board] issues` のリポジトリにでき、ラベル `change` が付きます。Project には載らないので、カードとして
-実行されることはありません。
+約束の Issue は `[board] issues` のリポジトリにでき、ラベル `task-hub-contract` が付きます。Project には載らないので、
+カードとして実行されることはありません。同じ名前のラベルがもうあれば、色も説明もそのまま使います。
 
 ```sh
 task change new --repo shop/orders --goal "金額をセントにする"   # AI がコードを読んで下書きを作る。コードは変えない

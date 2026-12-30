@@ -274,7 +274,10 @@ elif cmd == ["issue", "list"] and opt("--repo") == db["issues_repo"]:  # the boa
            if (not opt("--label") or opt("--label") in [x["name"] for x in i.get("labels", [])])
            and (opt("--state") == "all" or i["state"] == "OPEN")][:int(opt("--limit") or 30)]
 elif cmd == ["label", "create"]:
+    if a[2] in db.get("labels", []) and "--force" not in a:
+        fail(f'label with name "{a[2]}" already exists; use `--force` to update its color and description')
     db.setdefault("labels", []).append(a[2])
+    db.setdefault("label_calls", []).append(a[2:])
 elif cmd == ["issue", "close"]:
     db["issues"][a[2]]["state"] = "CLOSED"
     db["issues"][a[2]]["reason"] = "NOT_PLANNED" if opt("--reason") == "not planned" else "COMPLETED"

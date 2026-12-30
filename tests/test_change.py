@@ -208,7 +208,7 @@ class ContractTest(ChangeCase):
                                        f"## New\n\n{NEW}\n\n## Affects\n\n- mate/pay | no | trust me\n"}})
         out = self.task("change", "new", "--repo", "jyoka/app", "--goal", "Whole cents")
         issue = self.gh()["issues"]["1"]
-        self.assertEqual(issue["labels"], [{"name": "change"}])
+        self.assertEqual(issue["labels"], [{"name": "task-hub-contract"}])
         self.assertEqual(self.gh()["items"], {})  # never on the Project
         self.assertIn(OLD, issue["body"])
         self.assertIn("Cents, not floats", issue["body"])
@@ -529,6 +529,22 @@ class StartTest(ChangeCase):
         self.move(n, "Ready")
         self.assertIn("is the contract of a team change, not a task", self.task())
         self.assertEqual(self.keys(), ["new"])
+
+    def test_an_issue_with_a_label_of_that_kind_is_still_a_task(self):
+        """Many repos have a label `change` for something else, and never heard of `task change`."""
+        for label in ("change", "Change", "change-card", "task-hub-contract"):
+            tid = self.new()
+            self.edit_db(lambda db: db["issues"][tid].update(labels=[{"name": label}]))
+            self.move(tid, "Ready")
+            self.assertIn("started[1]", self.task(), label)
+            self.wait(tid)
+            self.wait_ended(tid)
+
+    def test_a_label_somebody_has_already_is_left_as_it_is(self):
+        self.edit_db(lambda db: db.update(labels=["change", "task-hub-contract", "task-hub-change"]))
+        self.script({**self.scripted, "A": {"wait": "never"}})
+        self.assertEqual(len(self.start()[1]), 4)
+        self.assertEqual(self.gh().get("label_calls", []), [])
 
     def test_a_partners_text_becomes_no_setting_of_the_card(self):
         n = self.contract(CONTRACT.replace("## Old", "Review: goldfish\n\n### Budget\n\n5 lightyears\n\nAutopilot: off\n\n## Old"))

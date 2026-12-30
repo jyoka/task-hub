@@ -2258,7 +2258,7 @@ def issue(t):
             "own_comments": [c["body"] for c in own if c["body"].startswith((REPORT_MARK, REPLAN_MARK))],
             "comments": [{"author": (c.get("author") or {}).get("login") or "", "createdAt": c.get("createdAt") or "",
                           "body": c.get("body") or ""} for c in data.get("comments") or []],
-            "contract": any((label.get("name") or "").lower() == CHANGE_LABEL for label in data.get("labels") or []),
+            "contract": is_contract(data),
             "pr_reports": [c.get("createdAt") or "" for c in own if c["body"].startswith(REPORT_MARK)
                            and REPORT_PR.search(c["body"])],
             "readiness": latest_readiness(data.get("comments") or []),
@@ -11536,7 +11536,8 @@ def cmd_share(a):
 
 # ---------- team changes: one contract, a card per repo (docs/architecture/designs/team-change.md) ----------
 
-CHANGE_LABEL, CHANGE_CARD_LABEL = "change", "change-card"  # the contract's Issue; the Issues of its cards
+# The contract's Issue; the Issues of its cards. Names nobody has by accident: `change` is a common label
+CHANGE_LABEL, CHANGE_CARD_LABEL = "task-hub-contract", "task-hub-change"
 CHANGE_MARK = "<!-- task-hub change: "  # what task-hub notes on a contract or a PR: `<!-- task-hub change: start 3fa9c1d2 -->`
 CHANGE_VERSIONED = ("Change", "Old", "New", "Overlap")  # the sections its version is made from
 CHANGE_SECTIONS = (*CHANGE_VERSIONED, "Affects", "Decide")
@@ -11641,8 +11642,28 @@ def change_budget(text):
     return limits, ""
 
 
+def is_contract(data):
+    """Whether an Issue really is a contract, and so no task: the label alone may be somebody's own."""
+    if not any((label.get("name") or "").lower() == CHANGE_LABEL for label in data.get("labels") or []):
+        return False
+    sections = change_sections((data.get("body") or "").replace("\r\n", "\n"))[0]
+    return "Old" in sections and "New" in sections or \
+        any((c.get("body") or "").startswith(CHANGE_MARK) for c in data.get("comments") or [])
+
+
+def change_label(name, description, color):
+    """Make sure the board's Issue repo has the label. One that is there stays as it is: it may be somebody's own."""
+    try:
+        gh("label", "create", name, "--repo", board_config()[2], "--description", description, "--color", color)
+    except GitHubAway:
+        raise
+    except RuntimeError as e:
+        if "already exists" not in str(e):
+            raise
+
+
 class Change:
-    """A contract: an Issue labelled `change` in [board] issues, as GitHub has it now. Nothing of it is kept on this
+    """A contract: an Issue labelled CHANGE_LABEL in [board] issues, as GitHub has it now. Nothing of it is kept on this
     machine: its body, the comments the signed-in account marked (marks), and its cards say where the change is."""
 
     def __init__(self, number, data):
@@ -11927,8 +11948,7 @@ def change_new(a):
         "## Affects", "", affects or "<!-- `task change find` writes one line per repo -->", "",
         "## Decide", "", f"owner: @{signed_in()}", "tie-break: <!-- @login: another person, who decides when nobody "
         "answers -->", f"repo: {repo}", "budget: <!-- for all of it together, like 10M tokens, 2h -->"])
-    gh("label", "create", CHANGE_LABEL, "--repo", issues, "--force",
-       "--description", "task-hub: the contract of a change across repos (never a card)", "--color", "5319E7")
+    change_label(CHANGE_LABEL, "task-hub: the contract of a change across repos (never a card)", "5319E7")
     f = DATA / f"change-new-{os.getpid()}.md"
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(body + "\n")
@@ -12478,8 +12498,7 @@ def change_start(a):
             lines.append(f"no search ran for this version: a person wrote {by_hand}")
         again = not change.started  # the first start, or one after a stop or a new version, or one that was cut short
         ids = {}  # part -> its Issue's node id, for the links
-        gh("label", "create", CHANGE_CARD_LABEL, "--repo", issues, "--force",
-           "--description", "task-hub: a card of a change across repos", "--color", "C5DEF5")
+        change_label(CHANGE_CARD_LABEL, "task-hub: a card of a change across repos", "C5DEF5")
 
         def node(part):
             if part not in ids:

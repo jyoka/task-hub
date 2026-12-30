@@ -1094,12 +1094,12 @@ sequenceDiagram
 
 仕組みと決めた理由は [設計メモ](designs/team-change.md) にあります。ここは関数の順だけです。
 
-- 約束: `read_change` が Issue(ラベル `change`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
+- 約束: `read_change` が Issue(ラベル `task-hub-contract`)を読み、`Change` にします。`version` は 4 つの節のハッシュ、`marks` は
   自分のアカウントの印つきコメントです。`started`、`stopped`、`cards`、`waived`、`cleaned`、`decided_for` はそこから求めます
 - `change_find`: リポジトリごとに `ensure_clone` → `change_grep`(`git grep`)→ `goldfish`(読むだけ。書き換えは戻す)→
   `place_there`(書かれた行が本当にあるか)。どこで失敗しても `unchecked` です。書く直前に Issue を読み直し、版が変わって
   いれば何も書きません
-- `change_start`: `change_cards`(Project と、ラベル `change-card` の Issue)で前のカードを探し、ない部分だけ `create_task`、
+- `change_start`: `change_cards`(Project と、ラベル `task-hub-change` の Issue)で前のカードを探し、ない部分だけ `create_task`、
   Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。`change_renew` は、古い版のカードのうち
   マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします。最後に `start` の印を書き、
   `sync` を呼びます
@@ -1383,7 +1383,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
 | `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
 | `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。コメントとレビューは、催促の日と知らせる日にだけ |
-| `task change start` のカード探し(`gh issue list --label change-card`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
+| `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |
 | Issue の作成、コメント、閉じる、PR の作成と更新 | `gh issue`、`gh pr`(gh の中で GraphQL) | gh 任せ(測っていない) | 登録、実行の終わり。research のカード(`task new --research`、`[triggers] drift_report`)は作る前に `gh label create --force` も |
