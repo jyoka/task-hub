@@ -262,7 +262,7 @@ task-hub は出来事を書くその場で、同じ内容を通知として出�
 
 ```ini
 [notify]
-events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback   ; 既定。列の名前か replan、slow、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
+events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback, change   ; 既定。列の名前か replan、slow、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
 ntfy = https://ntfy.sh/<トピック>   ; 既定は空(送らない)。自分の ntfy サーバーなら https://<サーバー>/<トピック>
 ntfy_token = tk_...                ; 任意。アクセス制御のあるトピックのトークン(Authorization: Bearer で送る)
 ```

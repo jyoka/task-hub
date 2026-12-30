@@ -262,6 +262,17 @@ elif cmd == ["issue", "view"]:
         fail(f"GraphQL: Could not resolve to an issue or pull request with the number of {a[2]}. (repository.issue)")
     i = db["issues"][a[2]]
     out = {"id": f"I_{a[2]}", "body": i["body"], "state": i["state"], "comments": i["comments"], "labels": i.get("labels", [])}
+elif cmd == ["issue", "edit"]:
+    if opt("--repo") != db["issues_repo"]:
+        fail("could not resolve repository")
+    too_long()
+    db["issues"][a[2]]["body"] = open(opt("--body-file")).read()
+    print(f"https://github.com/{db['issues_repo']}/issues/{a[2]}")
+elif cmd == ["issue", "list"] and opt("--repo") == db["issues_repo"]:  # the board's own Issues, newest first
+    out = [{"number": int(n), "title": i["title"], "body": i["body"], "state": i["state"],
+            "url": f"https://github.com/{db['issues_repo']}/issues/{n}"} for n, i in reversed(list(db["issues"].items()))
+           if (not opt("--label") or opt("--label") in [x["name"] for x in i.get("labels", [])])
+           and (opt("--state") == "all" or i["state"] == "OPEN")][:int(opt("--limit") or 30)]
 elif cmd == ["label", "create"]:
     db.setdefault("labels", []).append(a[2])
 elif cmd == ["issue", "close"]:
@@ -281,7 +292,8 @@ elif cmd == ["pr", "create"]:
         fail(f'a pull request for branch "{opt("--head")}" into branch "{opt("--base")}" already exists')
     url = f"https://github.com/{opt('--repo')}/pull/{len(db['prs']) + 1}"
     db["prs"][key] = {"url": url, "state": "OPEN", "isDraft": "--draft" in a,
-                      "body": open(opt("--body-file")).read(), "base": opt("--base")}
+                      "body": open(opt("--body-file")).read(), "base": opt("--base"), "title": opt("--title"),
+                      "created_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())}
     print(url)
 elif cmd == ["pr", "view"]:
     if db.get("pr_view_fails"):
@@ -380,7 +392,8 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
     out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
-           "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"}}
+           "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"},
+           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at")}
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
 elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a branch
@@ -394,7 +407,7 @@ elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?he
     # newest first: the current PR, then the branch's older ones ("older_prs", newest first)
     prs = [p for p in [db["prs"].get(f"{repo} {head}"), *db.get("older_prs", {}).get(f"{repo} {head}", [])] if p]
     out = [{"merged_at": p.get("merged_at") or ("2026-09-23T00:00:00Z" if p.get("merged") else None),
-            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}}
+            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url")}
            for p in prs if state == "all" or p["state"] != "OPEN"][:1]
 elif a[0] == "api" and "/compare/" in a[1]:  # REST: repos/<owner>/<name>/compare/<base>...<head>, from the origin
     import subprocess, urllib.parse
