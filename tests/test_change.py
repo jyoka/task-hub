@@ -677,6 +677,32 @@ class CheckTest(ChangeCase):
         self.assertIn("## Change checks", self.pr_of(cards["A"])["body"])
         self.assertIn(f"Run by task-hub with `{CHECK}`", self.pr_of(cards["A"])["body"])
 
+    def test_nobody_to_ask_is_said_before_the_cards_are_made(self):
+        n = self.contract(CONTRACT.replace(" | @suzuki", ""))
+        said = "mate/report has no @login in ## Affects; nobody there will be asked"
+        self.assertIn(f"note: {said}", self.show(n))
+        seen = self.root / "seen.txt"  # what stood on the screen when the first card was made
+        gh = self.root / "gh"
+        real = self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'#!/bin/sh\ncase "$1 $2" in "issue create") cp "{self.root}/err.txt" "{seen}";; esac\nexec "{real}" "$@"\n')
+        gh.chmod(0o755)
+        with open(self.root / "err.txt", "w") as err:
+            subprocess.run([str(test_task.BIN), "change", "start", n], env=self.env, stdout=subprocess.DEVNULL, stderr=err)
+        self.assertIn(said, seen.read_text())
+
+    def test_a_change_that_is_complete_closes_its_contract(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.task("change", "clean", n, "--unused", "0 hits")
+        self.assertEqual(self.wait(cards["C"]), "In review")
+        self.assertEqual(self.gh()["issues"][n].get("state", "OPEN"), "OPEN")
+        self.merge(cards["C"])
+        self.assertEqual(self.gh()["issues"][n]["state"], "CLOSED")
+        self.assertEqual(self.gh()["issues"][n]["reason"], "COMPLETED")
+        self.assertIn("state: complete", self.show(n))
+        self.assertNotIn("stopped", self.show(n))
+        self.assertNotIn("change: stopped", json.dumps(self.gh()))
+
     def test_start_needs_the_checks_of_every_repo(self):
         n = self.contract()
         for key in ("jyoka/app.check", "jyoka/app.tests", "mate/pay.check"):

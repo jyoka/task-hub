@@ -7295,6 +7295,10 @@ def close_merged(t, pull=None):
     set_status(t, DONE)
     delete_merged_branch(t, pull)
     cleanup(t)
+    if t.get("part") == "C" and t.get("contract"):
+        change = read_change(t["contract"].partition("@")[0])
+        if not change.closed and change_merge(change, "C")[0]:  # the old form is gone: nothing is left to do
+            gh("issue", "close", change.id, "--repo", board()["issues"])
 
 
 def merge_queue(open_, settings, lines, changed, errors):
@@ -12579,6 +12583,11 @@ def change_contact(change, part):
     return " ".join(re.findall(r"@[A-Za-z0-9](?:[\w/-]*[A-Za-z0-9_])?", row.get("contact", "")))
 
 
+def change_nobody(change):
+    return [f"{r['repo']} has no @login in ## Affects; nobody there will be asked" for r in change.affected()
+            if not change_contact(change, f"B {r['repo']}")]
+
+
 def change_gate(board_, contracts=None, repos=(), read=True):
     """Hold back the cards of team changes that must not start (change_hold): the reason joins waits_for, as
     readiness_gate's does, so neither the board, a person's drag nor autopilot (repos) starts one.
@@ -12723,6 +12732,8 @@ def change_start(a):
             f"{r['repo']} ({r['verdict']})" for k, r in change.rows.items() if k != change.repo.lower())
         if by_hand:  # accepted, and never silently: whoever misses a repo here can see that nothing looked for it
             lines.append(f"no search ran for this version: a person wrote {by_hand}")
+        for line in change_nobody(change):  # now: with no card yet, the owner can still stop and write them in
+            print(f"task change: {line}", file=sys.stderr, flush=True)
         again = not change.started  # the first start, or one after a stop or a new version, or one that was cut short
         ids = {}  # part -> its Issue's node id, for the links
         change_label(CHANGE_CARD_LABEL, "task-hub: a card of a change across repos", "C5DEF5")
@@ -12777,8 +12788,7 @@ def change_start(a):
              "waits_for": now_.get(cards[p]["id"], cards[p]).get("waits_for", "")} for p in parts]
     out("change:", f"  id: {change.id}", f"  version: {change.version}",
         f"  made: {', '.join('#' + i for i in made) or 'no new card'}", *(f"  {line}" for line in lines),
-        *(f"  note: {r['repo']} has no @login in ## Affects; nobody there will be asked" for r in change.affected()
-          if not change_contact(change, f"B {r['repo']}")),
+        *(f"  note: {line}" for line in change_nobody(change)),
         *table("cards", rows, ["part", "id", "repo", "status", "waits_for"]), *synced)
 
 
@@ -12871,6 +12881,7 @@ def change_show(a):
                       f"`task change find {change.id}`" if change.cards and not change.started else CHANGE_STATES[state]),
         *(table("affects", list(change.rows.values()), ["repo", "verdict", "evidence", "contact"]) if change.rows else
           ["affects: none written yet"]),
+        *(f"  note: {line}" for line in change_nobody(change) if state != "complete"),
         *(table("cards", rows, ["part", "id", "repo", "status", "ask", "pr", "waits_for", "used"]) if rows else []),
         *([f"used: {budget_text('seconds', used['seconds'])}{limit('seconds')}, "
            f"{budget_text('tokens', used['tokens'])}{limit('tokens')} (on this machine)"] if rows else []),
