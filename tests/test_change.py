@@ -437,7 +437,7 @@ class StartTest(ChangeCase):
         self.save_db(db)
         self.assertIn(f"the PR of part A (#{cards['A']}) is not merged (In review)", self.task())
         self.task("done", cards["A"])  # closed by hand, its PR still open
-        self.assertIn(f"#{cards['A']} (part A) was closed without a merged PR", self.task())
+        self.assertIn(f"part A (#{cards['A']}) was closed without a merged PR", self.task())
         self.assertIn("was closed without a merged PR", self.task("list"))
         self.assertEqual([k for k in self.keys() if k.startswith("B")], [])
         subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(cards["A"])["url"]], env=self.env, check=True)
@@ -856,7 +856,10 @@ class DecideTest(ChangeCase):
         self.task("change", "find", n)
         self.write_contract(n, re.sub(r"(?m)^- (mate/\w+) \| unchecked .*\| (@\w+)$", r"- \1 | yes | refund.py:2 | \2", self.body(n)))
         out = self.task("change", "start", n)
-        self.assertIn("already merged for @" + old, out)
+        self.assertIn("(A) was merged for @" + old, out)
+        self.assertIn(f"part A (#{cards['A']}) was merged for @{old}, not for @{new}", self.task())  # the new form B needs
+        self.says(n, "tanaka", "confirmed: jyoka/app")
+        self.task()
         self.assertEqual(self.wait(tid), "In review")
         self.wait_ended(tid)
         self.assertEqual(len([k for k in self.gh()["prs"] if k.startswith("mate/pay")]), 1)
@@ -881,6 +884,7 @@ class DecideTest(ChangeCase):
         new = self.edited(n)
         fix = {"files": {**FIX["files"], "test/test_both.py": both}}
         self.script({**self.scripted, "B mate/pay": fix, "B mate/report": fix})
+        self.says(n, "tanaka", "confirmed: jyoka/app")
         self.task("change", "start", n)
         for part in ("B mate/pay", "B mate/report"):
             self.assertEqual(self.wait(cards[part]), "In review")
@@ -919,18 +923,25 @@ class DecideTest(ChangeCase):
         n, cards = self.overlap("B mate/report")
         tid, old = cards["B mate/pay"], re.search(r"version: \"?(\w+)", self.show(n))[1]
         self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app")
         self.script({**self.scripted, "B mate/pay": {"files": {}, "report": "## Blocked\n\nno\n"}})
         out = self.task("change", "start", n)
-        self.assertIn(f"already merged for @{old}, look at it yourself: #{cards['B mate/report']}", out)
+        self.assertIn(f"#{cards['B mate/report']} (B mate/report) was merged for @{old}, not for @", out)
+        self.says(n, "suzuki", "confirmed: mate/report")  # neither the owner nor the tie-break person
+        self.assertIn('mate/report,"merged for', self.show(n))
+        self.says(n, "yamada", "I looked, nothing to do.\n\nconfirmed: mate/report")
+        self.assertIn("mate/report,merged,", self.show(n))
         self.assertEqual(self.wait(tid), "Blocked")
         self.merge(tid)
         self.assertIn(f"merged for @{old}", self.show(n))
         self.assertIn("state: migrating", self.show(n))
         out = self.task("change", "clean", n, "--unused", "0 hits", code=1)
         self.assertIn(f"mate/pay: the PR of #{tid} (B) was merged for @{old}", out)
-        self.assertIn(f"`task change start {n}` takes it as it is", out)
+        self.assertIn(f"@tanaka or @yamada writes `confirmed: mate/pay` on #{n}", out)
         self.assertNotIn("mate/report: ", out)
-        self.assertIn(f"already merged for @{old}, look at it yourself: #{tid}", self.task("change", "start", n))
+        self.assertIn(f"#{tid} (B mate/pay) was merged for @{old}", self.task("change", "start", n))
+        self.assertIn("state: migrating", self.show(n))
+        self.says(n, "tanaka", "confirmed: mate/pay")
         self.assertIn("state: waiting to clean", self.show(n))
         self.task("change", "clean", n, "--unused", "0 hits")
         self.assertEqual(self.wait(cards["C"]), "In review")
@@ -940,10 +951,9 @@ class DecideTest(ChangeCase):
         tid = cards["B mate/pay"]
         self.edited(n)
         subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(tid)["url"], "--merge"], env=self.env, check=True)
-        self.assertIn("already merged for @", self.task("change", "start", n))
+        self.assertIn("(B mate/pay) was merged for @", self.task("change", "start", n))
         self.assertEqual(self.status(tid), "Done")
         self.assertEqual(self.pr_marks(tid, "changed"), [])
-        self.wait(cards["B mate/report"])
 
     def killed_run_opens_one_pr(self, match):
         n, cards = self.start()
@@ -1099,6 +1109,106 @@ class DecideTest(ChangeCase):
         self.edited_on_github()
         self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
 
+    def test_the_old_form_stays_while_affects_names_a_team_that_did_not_merge(self):
+        """Affects as it is now, not as it was at the start: for `clean`, and again when C is about to start."""
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        body = self.body(n)
+        for row, said in (("- mate/desk | yes | a.py:1 | @kei", "mate/desk: yes, but it has no card"),
+                          ("- mate/desk | unchecked | nobody could read it", "mate/desk: unchecked")):
+            self.write_contract(n, body.replace("## Decide", f"{row}\n## Decide"))
+            self.assertIn(said, self.task("change", "clean", n, "--unused", "x", code=1))
+            self.assertIn(said, self.show(n))
+            self.assertIn("state: migrating", self.show(n))
+        self.write_contract(n, body)
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.config(parallel="1")
+        self.script({**self.scripted, "": {"wait": "go"}})
+        other = self.new()  # another task has the only slot
+        self.task("start", other)
+        self.task("change", "clean", n, "--unused", "x")
+        self.assertEqual(self.status(cards["C"]), "Ready")
+        self.write_contract(n, body.replace("## Decide", "- mate/desk | unchecked | found late\n## Decide"))
+        (self.root / "go").write_text("")
+        self.wait(other)
+        self.wait_ended(other)
+        self.edited_on_github()
+        self.assertIn("mate/desk: unchecked", self.task())
+        self.assertEqual(self.status(cards["C"]), "Ready")
+
+    def test_a_team_found_while_the_old_form_is_being_removed_stops_the_push(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.script({**self.scripted, "C": {"wait": "go", **self.scripted["C"]}})
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait_for(lambda: "C" in self.keys())
+        self.write_contract(n, self.body(n).replace("## Decide", "- mate/desk | unchecked | found late\n## Decide"))
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["C"]), "Blocked")
+        self.wait_ended(cards["C"])
+        self.assertIsNone(self.pr_of(cards["C"]))
+        self.assertIn("mate/desk: unchecked", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
+
+    def test_not_needed_counts_only_for_the_version_it_was_written_for(self):
+        n, cards = self.overlap("B mate/report")
+        self.says(n, "yamada", "not needed: mate/pay")
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app\nconfirmed: mate/report")
+        self.task("change", "start", n)
+        self.wait(cards["B mate/pay"])
+        self.assertIn("state: migrating", self.show(n))
+        out = self.task("change", "clean", n, "--unused", "x", code=1)
+        self.assertIn(f"mate/pay: the PR of #{cards['B mate/pay']} (B) is not merged", out)
+        self.assertIn("`not needed: mate/pay` was written for @", out)
+        self.says(n, "yamada", "not needed: mate/pay")
+        self.assertIn("state: waiting to clean", self.show(n))
+
+    def test_a_pr_merged_into_another_branch_does_not_count(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        subprocess.run(["git", "-C", str(self.root / "origins/mate/pay.git"), "branch", "someday", "main"], check=True)
+        self.edit_db(lambda db: next(p for k, p in db["prs"].items() if k.endswith(f" task/{tid}")).update(base="someday"))
+        self.merge(tid)
+        said = f"mate/pay: the PR of #{tid} (B) was merged into `someday`, not into `main`"
+        self.assertIn(said, self.task("change", "clean", n, "--unused", "x", code=1))
+        self.assertIn("state: migrating", self.show(n))
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def revert(self, repo, tid, message):
+        """The repo's people take the merge of the card's PR back, with that message ({sha}: the merge)."""
+        sha = self.pr_of(tid)["merge_sha"]
+        self.commit(repo, {"refund.py": READS_OLD, "test/test_both.py": None}, message.format(sha=sha))
+
+    def test_a_reverted_fix_holds_the_removal(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "Merge pull request"\n\nThis reverts commit {sha}, reversing\nchanges')
+        for _ in range(2):
+            out = self.task("change", "clean", n, "--unused", "x", code=1)
+            self.assertIn(f"mate/pay: the PR of #{cards['B mate/pay']} (B) was merged, and reverted since", out)
+        self.assertNotIn("mate/report: ", out)
+        self.assertEqual(len(self.marks(n, "reverted")), 1)
+        self.assertIn("mate/pay,\"merged, and reverted since", self.show(n))
+        self.says(n, "tanaka", "confirmed: mate/pay")  # they fixed it in another way
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_a_revert_stops_the_cards_of_the_other_teams(self):
+        """Whatever its message says, when nothing of the fix is left."""
+        self.config(parallel="1")
+        n, cards = self.start()
+        self.wait(cards["A"])
+        self.merge(cards["A"])
+        first, other = ("B mate/pay", "B mate/report") if self.status(cards["B mate/pay"]) != "Ready" else ("B mate/report", "B mate/pay")
+        self.wait(cards[first])
+        self.wait_ended(cards[first])
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(cards[first])["url"]], env=self.env, check=True)
+        self.revert(first.split()[1], cards[first], "back to what worked")
+        self.edited_on_github()
+        self.assertIn(f"part {first} (#{cards[first]}) was merged, and reverted since", self.task())
+        self.task()
+        self.assertEqual(self.status(cards[other]), "Ready")
+        self.assertEqual(self.keys().count(other), 0)
+        self.assertEqual(len(self.marks(n, "reverted")), 1)
+
     def held_at(self, *words):
         """gh waits just before its first call that has these words, until the returned function is called: what happens
         meanwhile falls between two steps of a run."""
@@ -1138,6 +1248,7 @@ exec "{real}" "$@"
         n, cards = self.overlap("B mate/report")
         tid = cards["B mate/pay"]
         self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app")
         self.task("change", "start", n)
         go = self.held_at("pr edit", "mate/pay")
         self.write_contract(n, self.body(n).replace("1251", "1252"))
@@ -1166,6 +1277,7 @@ exec "{real}" "$@"
         self.assertEqual(len(said), 1)
         self.assertIn("Please do not merge this now", said[0]["body"])
         self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app")
         self.task("change", "start", n)
         self.assertEqual(self.wait(tid), "In review")
         self.wait_ended(tid)
@@ -1189,6 +1301,7 @@ exec "{real}" "$@"
         self.assertEqual(len(self.pr_marks(pay, "changed")), 1)
         self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
         self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app")
         out = self.task("change", "start", n)
         self.assertIn(f"#{pay} (B mate/pay) stays as it is: its PR could not be read", out)
         self.assertRegex(out, rf"#{report} \(B mate/report\) is for @")
@@ -1217,10 +1330,10 @@ exec "{real}" "$@"
         self.merge(cards["A"])
         self.wait(cards["B mate/pay"])
         self.merge(cards["B mate/pay"])
-        self.config()
         return n, cards
 
     def add_report(self, number):
+        self.config()
         self.write_contract(number, self.body(number).replace("@sato\n", "@sato\n- mate/report | yes | refund.py:2 | @suzuki\n"))
 
     def test_a_repo_found_after_the_start_counts_like_the_others(self):
@@ -1251,7 +1364,6 @@ exec "{real}" "$@"
         n, cards = self.start(CONTRACT.replace("- mate/report | yes | refund.py:2 | @suzuki\n", ""))
         self.wait(cards["A"])
         self.wait_ended(cards["A"])
-        self.config()
         self.add_report(n)
         _, cards = self.start(number=n)
         self.assertEqual(self.status(cards["B mate/report"]), "Ready")

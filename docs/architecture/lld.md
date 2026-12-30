@@ -1103,8 +1103,10 @@ sequenceDiagram
   Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。`change_renew` は、古い版のカードのうち
   マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします。最後に `start` の印を書き、
   `sync` を呼びます
-- `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark` にあります。別の版の PR は、
-  最後の `start` の印に `taken:<カード>` があるときだけ数えます
+- `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark`、マージ先は REST の
+  `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます。数えられない PR は、
+  そのあとに `confirmed:` があるときだけ数えます(`Change.decided`)
+- `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、C の実行の終わりが見ます
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
@@ -1384,7 +1386,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
 | `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
-| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。コメントとレビューは、催促の日と知らせる日にだけ |
+| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
 | `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |
 | `task comment`、`task send-back` の `gh issue comment` | gh(GraphQL) | コマンド 1 回につき ボードの読み 1 + コメント 1。send-back は Status と開始の分(`task start` と同じ) | 人がコマンドを動かしたときだけ。毎分の同期は GitHub のコメントを読まない |
@@ -1917,9 +1919,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_3_new_tests_that_pass_without_the_fix_open_no_pr`)
 76. 読めなかったリポジトリは `no` にならず、判定は調べた版だけに効く
     (`test_find_never_says_no_for_what_was_not_read`、`test_a_verdict_counts_only_for_the_version_it_was_made_for`)
-77. A の PR がマージされるまで B は始まらず、全部の B と `task change clean` がそろうまで C は始まらない
+77. A の PR がマージされるまで B は始まらず、今の Affects の全部の相手と `task change clean` がそろうまで C は始まらない
     (`test_4_no_partner_card_starts_before_the_new_form_is_merged`、
-    `test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why`)
+    `test_5_the_old_form_goes_only_after_every_team_merged_and_the_owner_said_why`、
+    `test_the_old_form_stays_while_affects_names_a_team_that_did_not_merge`、`test_a_reverted_fix_holds_the_removal`)
 78. `task change start` と B の実行は、途中で kill してやり直しても、カードも PR も増えない
     (`test_9_start_again_or_after_a_kill_makes_nothing_twice`、
     `test_9_a_run_killed_after_it_opened_its_pr_opens_no_second_one`)

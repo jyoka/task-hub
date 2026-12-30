@@ -11740,20 +11740,28 @@ class Change:
         found = (w.partition("=") for w in words[1:])
         return {part.replace(":", " "): number for part, _, number in found if number.isdigit()}
 
-    @property
-    def taken(self):
-        """The cards whose PR was merged for another version, and which the last start, for this one, took as it is."""
-        m = self.last("start")
-        return {w.partition(":")[2] for w in m[1] if w.startswith("taken:")} if m and m[1][:1] == [self.version] else set()
+    def decided(self, what, *people):
+        """({repo: which comment}, {repo: the older version}) of the lines `<what>: owner/name` those people (`owner`,
+        `tie-break`) wrote: for the contract as it is now, and for an older version, where they count no more. Which
+        version a comment is about is the last one task-hub noted before it. Never in a comment with a mark: task-hub
+        writes such a line too, to show what to write, and may do so with that person's account."""
+        who, noted = {self.person(p).lower() for p in people} - {""}, {}
+        for kind, words, c in self.marks:
+            if kind in ("find", "start", "changed") and words:
+                noted[id(c)] = words[0]
+        at, now_, old = next(iter(noted.values()), self.version), {}, {}
+        for n, c in enumerate(self.comments):
+            at = noted.get(id(c), at)
+            if c["author"].lower() not in who or c["body"].lstrip().startswith("<!-- task-hub"):
+                continue
+            for repo in re.findall(rf"(?mi)^[ \t]*[*_`]*{what}[*_`]*[ \t]*[:：][ \t]*[*_`]*({CHANGE_REPO})", c["body"]):
+                (now_ if at == self.version else old)[repo.lower()] = n if at == self.version else at
+        return now_, old
 
     @property
     def waived(self):
-        """The repos the tie-break person wrote `not needed: owner/name` about: lower case. Never in a comment with a mark:
-        task-hub writes that line too, to show what to write, and may do so with that person's account."""
-        who = self.person("tie-break").lower()
-        return {repo.lower() for c in self.comments if who and c["author"].lower() == who
-                and not c["body"].lstrip().startswith("<!-- task-hub")
-                for repo in re.findall(rf"(?mi)^[ \t]*[*_`]*not needed[*_`]*[ \t]*[:：][ \t]*[*_`]*({CHANGE_REPO})", c["body"])}
+        """The repos the tie-break person wrote `not needed: owner/name` about: lower case."""
+        return set(self.decided("not needed", "tie-break")[0])
 
     @property
     def cleaned(self):
@@ -12243,11 +12251,12 @@ def checked_for(pull):
     return (re.findall(rf"(?m)^{re.escape(CHANGE_MARK)}checked (\w+) -->", pull.get("body") or "") or [""])[-1]
 
 
-def change_merge(change, part):
+def change_merge(change, part, deep=False):
     """(whether the PR of a part's card was merged and counts, why not). Its Issue being closed says nothing: anyone can
-    close one. A PR merged for another version than the contract's was never checked for this one: it counts once its
-    owner read that and ran `task change start` (Change.taken)."""
-    number = change.cards.get(part)
+    close one. One that was merged into another branch, for another version than the contract's, or that was reverted
+    since counts only once the owner or the tie-break person wrote `confirmed: owner/name` after it. deep: also look at
+    the repo itself for a revert (change_reverted); what was found is noted on the contract."""
+    number, repo = change.cards.get(part), change_repo(change, part)
     if not number:
         return False, "has no card"
     try:
@@ -12256,10 +12265,85 @@ def change_merge(change, part):
         return False, f"cannot be read: {one_line(str(e))}"
     if not pull or not (pull.get("merged") or pull.get("merged_at")):
         return False, "was closed without a merged PR"
-    if (old := checked_for(pull)) == change.version or number in change.taken:
+    base = pull.get("base") or {}
+    into, default, sha = base.get("ref") or "", (base.get("repo") or {}).get("default_branch") or "", pull.get("merge_commit_sha") or ""
+    said = lambda: next((n for n, c in enumerate(change.comments) for kind, words, mark in change.marks
+                         if mark is c and kind == "reverted" and words == [number, sha[:12]]), None)
+    if deep and into == default and said() is None:
+        try:
+            why = change_reverted(repo, pull)
+        except RuntimeError as e:
+            return False, f"was merged, and whether it was reverted since cannot be read: {one_line(str(e))}"
+        if why:
+            change_comment(change, "reverted", [number, sha[:12]],
+                           f"{pull.get('html_url') or repo} was merged and reverted since: {why}. No card of another team starts, "
+                           f"and the old form stays. Talk to {change_contact(change, part) or 'them'}.")
+    reverted, looked = said(), change.decided("confirmed", "owner", "tie-break")[0].get(repo.lower(), -1)
+    old, exit_ = checked_for(pull), (f": look at it, then @{change.person('owner')} or @{change.person('tie-break')} writes "
+                                     f"`confirmed: {repo}` on #{change.id}")
+    if looked > (-1 if reverted is None else reverted):
         return True, ""
-    return False, (f"was merged for @{old}" if old else "was merged without task-hub's checks") + \
-        f", not for @{change.version}: look at it yourself, then `task change start {change.id}` takes it as it is"
+    if reverted is not None:
+        return False, "was merged, and reverted since" + exit_
+    if into != default:
+        return False, f"was merged into `{one_line(into)}`, not into `{one_line(default)}`" + exit_
+    if old != change.version:
+        return False, (f"was merged for @{old}" if old else "was merged without task-hub's checks") + f", not for @{change.version}" + exit_
+    return True, ""
+
+
+def change_reverted(repo, pull):
+    """Why the merged PR is no longer in its repo's default branch, "" when it is: a later commit says that it reverts
+    it, in git's words or GitHub's, or nothing is left of what it changed. Seen from the repo itself, so it needs one
+    `git fetch` and no call of GitHub's API. A fix taken back in part, by a commit that does not say so, is not seen."""
+    repo_dir, sha = ensure_clone(repo), pull.get("merge_commit_sha") or ""
+    ref = base_ref({}, repo_dir)
+    git_ = lambda *a: git_shared(repo_dir, *a, check=True).stdout
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or git_shared(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}").returncode:
+        raise RuntimeError(f"its merge commit {sha[:12]} is not in the clone")
+    if git_shared(repo_dir, "merge-base", "--is-ancestor", sha, ref).returncode:
+        return f"{sha[:12]} is no longer in {ref.partition('/')[2]}"
+    own, undone = {sha, *git_("rev-list", f"{sha}^1..{sha}").split()}, []
+    for entry in git_("log", "--topo-order", "--format=%H%n%B%x00", f"{sha}..{ref}").split("\0"):  # newest first
+        commit, _, text = entry.strip().partition("\n")
+        if any(commit.startswith(u) for u in undone):
+            continue  # a revert that was reverted itself
+        undone += re.findall(r"(?i)\breverts commit ([0-9a-f]{7,40})", text)
+        if re.search(rf"(?im)^reverts (?:{re.escape(repo)})?#{pull.get('number') or '-'}\b", text):
+            undone.append(sha)
+        if any(o.startswith(u) for o in own for u in undone):
+            return f"{commit[:12]} says so"
+    paths = [p for p in git_("diff", "--name-only", "--no-renames", "-z", f"{sha}^1", sha).split("\0") if p]
+    same = lambda some: git_shared(repo_dir, "diff", "--quiet", f"{sha}^1", ref, "--", *(f":(top,literal){p}" for p in some)).returncode == 0
+    if paths and all(same(paths[n:n + 200]) for n in range(0, len(paths), 200)):
+        return "every file it changed is as it was before"
+    return ""
+
+
+def change_open(change, open_, cfg, deep=False):
+    """What still needs the old form, one line each: every repo of ## Affects as it is now, for the version as it is now.
+    Asked by `task change clean`, and again when C is about to start. open_: {id: card} of the open cards."""
+    found, older = change.impact_problems(cfg), change.decided("not needed", "tie-break")[1]
+    parts = {p.partition(" ")[2].lower(): p for p in change.cards if p.startswith("B ")}
+    for repo in dict.fromkeys([*(r["repo"].lower() for r in change.affected()), *parts]):
+        row, part = change.rows.get(repo) or {}, parts.get(repo)
+        name = row.get("repo") or part.partition(" ")[2]
+        if repo in change.waived:
+            continue
+        if not part:
+            found.append(f"{name}: yes, but it has no card: `task change start {change.id}` makes it")
+            continue
+        n = change.cards[part]
+        counts, why = (False, f"is not merged ({open_[n]['status']})") if n in open_ else change_merge(change, part, deep)
+        if counts:
+            continue
+        why = f"{name}: the PR of #{n} (B) {why}"
+        if row.get("verdict") == "no":
+            why += f"; Affects says no now: `task change start {change.id}` takes its card out"
+        found.append(why + (f"; `not needed: {name}` was written for @{older[repo]}" if repo in older else ""))
+    n = change.cards.get("A")
+    counts, why = (False, f"is not merged ({open_[n]['status']})") if n in open_ else change_merge(change, "A", deep)
+    return found if counts else [f"{change.repo}: the PR of #{n} (A) {why}", *found]
 
 
 def change_used(change, of=None):
@@ -12338,9 +12422,10 @@ def change_agents(agent=""):
     return [own, *fallback_agents(), helper_agent({"agent": own}, "reviewer"), helper_agent({"agent": own}, "replanner")]
 
 
-def change_hold(t, change, open_):
+def change_hold(t, change, open_, deep=False):
     """Why a change's card must not start now, however it became Ready; "" when it may. open_: {id: card} of the open
-    cards. Read again at every check, from GitHub: nothing here is remembered on this machine."""
+    cards. Read again at every check, from GitHub: nothing here is remembered on this machine. deep: it starts in this
+    check when nothing holds it, so its last question may cost more (change_merge)."""
     old, part, again = t["contract"].partition("@")[2], t["part"], f"`task change start {change.id}`"
     anew = f"`task change find {change.id}`, then {again}"
     if not part:
@@ -12361,15 +12446,14 @@ def change_hold(t, change, open_):
         if number in open_:
             return f"the PR of part {p} (#{number}) is not merged ({open_[number]['status']})"
         merged, why = change_merge(change, p)
-        return "" if merged else f"#{number} (part {p}) {why}"
+        return "" if merged else f"part {p} (#{number}) {why}"
     if part != "A" and (why := unmerged("A")):
         return why
     if part == "C":
         if not change.cleaned:  # first: it needs no more reads, and it is what a C mostly waits for
             return f'nobody said yet that the old form is unused (`task change clean {change.id} --unused "..."`)'
-        for p in change.cards:
-            if p.startswith("B ") and p.partition(" ")[2].lower() not in change.waived and (why := unmerged(p)):
-                return why
+        if left := change_open(change, open_, change_config()):
+            return left[0]
     if part.startswith("B "):
         if part.partition(" ")[2].lower() in change.waived:
             return f"@{change.person('tie-break')} wrote that {part.partition(' ')[2]} does not need it"
@@ -12385,7 +12469,17 @@ def change_hold(t, change, open_):
     if none := unmetered(change_agents(t.get("agent")), change.limits):
         return f"the budget counts tokens, and {', '.join(none)} leaves no record of them"
     share, text = change_spent(change)
-    return f"the budget of change #{change.id} is used up ({text})" if share >= 1 else ""
+    if share >= 1:
+        return f"the budget of change #{change.id} is used up ({text})"
+    if deep and part == "C":
+        return next(iter(change_open(change, open_, change_config(), deep=True)), "")
+    if deep and part.startswith("B "):  # a revert at one team stops what goes to the others
+        for p, n in change.cards.items():
+            if p != part and p != "C" and n not in open_ and p.partition(" ")[2].lower() not in change.waived:
+                counts, why = change_merge(change, p, deep=True)
+                if not counts and "revert" in why:
+                    return f"part {p} (#{n}) {why}"
+    return ""
 
 
 def change_contact(change, part):
@@ -12403,7 +12497,7 @@ def change_gate(board_, contracts=None, repos=(), read=True):
     held = read_json(CHANGE_HELD) if not read else {}
     for t in cards if read else []:
         try:
-            held[t["id"]] = change_hold(t, change_of(t, contracts), {x["id"]: x for x in board_})
+            held[t["id"]] = change_hold(t, change_of(t, contracts), {x["id"]: x for x in board_}, deep=True)
         except RuntimeError:  # unknown: never started meanwhile. change_watch says why
             held[t["id"]] = f"contract #{t['contract'].partition('@')[0]} cannot be read now"
     if read and (cards or CHANGE_HELD.exists()):
@@ -12562,7 +12656,7 @@ def change_start(a):
                     set_text(t, "Target repo", repo)
             cards[part] = t
         with file_lock(RUNS / "change-watch.lock", wait=True), change_told() as told:  # a check may be at the same PRs
-            said, taken, renewed = change_renew(change, cards, parts, cfg, told)
+            said, renewed = change_renew(change, cards, parts, cfg, told)
         lines += said + [f"#{t['id']} ({p}) is no longer part of it: close its PR if it has one, then `task done {t['id']}`"
                          for p, t in cards.items() if p not in parts and t["status"] != DONE]
         for part, t in cards.items():
@@ -12570,7 +12664,7 @@ def change_start(a):
                 continue
             if t["status"] == BACKLOG or (again or part in renewed) and t["status"] == BLOCKED:
                 set_status(t, READY)
-        mark = [*(f"{p.replace(' ', ':')}={cards[p]['id']}" for p in parts), *(f"taken:{n}" for n in taken)]
+        mark = [f"{p.replace(' ', ':')}={cards[p]['id']}" for p in parts]
         if again or set(mark) != set(change.last("start")[1][1:]):
             text = "\n".join([
                 f"Started for version {change.version}.", "",
@@ -12594,8 +12688,8 @@ def change_start(a):
 def change_renew(change, cards, parts, cfg, told):
     """The cards made for an older version get the Goal of this one, after their open PRs were stopped as change_halt
     does: what was checked for the old version counts for nothing now. What was merged for an older one is said, for the
-    owner to judge. Returns (lines, the numbers of those merged cards, the parts that are for this version now)."""
-    lines, taken, renewed, unread = [], [], [], {}
+    owner to judge. Returns (lines, the parts that are for this version now)."""
+    lines, renewed, unread = [], [], {}
     failed = lambda t, e: unread.setdefault(t["id"], one_line(str(e)))
     old = lambda t: (t.get("contract") or "").partition("@")[2]
     stale = [t for p, t in cards.items() if p in parts and old(t) not in ("", change.version) and not t.get("off")]
@@ -12605,15 +12699,8 @@ def change_renew(change, cards, parts, cfg, told):
         if part not in parts:
             continue
         if t["status"] == DONE:
-            try:
-                pull = merged_pull({"id": t["id"], "repo": change_repo(change, part), "pr": load_run(t["id"]).get("pr", "")})
-            except RuntimeError as e:
-                lines.append(f"#{t['id']} ({part}): its PR could not be read ({one_line(str(e))})")
-                continue
-            if pull and (pull.get("merged") or pull.get("merged_at")) and (was := checked_for(pull)) != change.version:
-                taken.append(t["id"])
-                lines.append(f"already merged {f'for @{was}' if was else 'without the checks'}, look at it yourself: "
-                             f"#{t['id']} ({part})")
+            if part in change.cards and not (merged := change_merge(change, part))[0]:
+                lines.append(f"#{t['id']} ({part}) {merged[1]}")
         elif t not in stale:
             continue
         elif t.get("running"):
@@ -12627,7 +12714,7 @@ def change_renew(change, cards, parts, cfg, told):
             t["contract"] = f"{change.id}@{change.version}"
             renewed.append(part)
             lines.append(f"#{t['id']} ({part}) is for @{change.version} now (was @{was})")
-    return lines, taken, renewed
+    return lines, renewed
 
 
 CHANGE_STATES = {"draft": "write the contract", "impact search": "find out who it affects",
@@ -12644,9 +12731,10 @@ def change_state(change, open_):
         return ("draft" if change.draft_problems() else "impact search"), {}
     ended = {p: change_merge(change, p) for p, n in change.cards.items() if n not in open_}
     merged = {p for p, (counts, _) in ended.items() if counts}
-    partners = [p for p in change.cards if p.startswith("B ") and p.partition(" ")[2].lower() not in change.waived]
+    repos = lambda parts: {p.partition(" ")[2].lower() for p in parts if p.startswith("B ")}
+    needed = (repos(change.cards) | {k for k, r in change.rows.items() if r["verdict"] != "no"}) - {change.repo.lower(), *change.waived}
     state = ("complete" if "C" in merged else "overlap" if "A" not in merged else
-             "migrating" if not merged >= set(partners) else "cleaning" if change.cleaned else "waiting to clean")
+             "migrating" if not repos(merged) >= needed else "cleaning" if change.cleaned else "waiting to clean")
     return state, ended
 
 
@@ -12654,7 +12742,9 @@ def change_show(a):
     change, cfg = read_change(a["id"]), change_config()
     board_ = {t["id"]: t for t in tasks()} if change.cards else {}
     state, ended = change_state(change, board_)
-    problems = [] if change.cards else change.draft_problems() or change.impact_problems(cfg)
+    problems = [] if state == "complete" else change.draft_problems() or change.impact_problems(cfg) + [
+        f"{r['repo']}: yes, but it has no card: `task change start {change.id}` makes it" for r in change.affected()
+        if change.cards and f"B {r['repo']}" not in change.cards]
     rows = []
     for part, number in change.cards.items():
         t = board_.get(number) or {"status": DONE, "waits_for": "", "pr": load_run(number).get("pr", "")}
@@ -12928,6 +13018,8 @@ def change_finish(t, wt, done, parsed, say):
     change = read_change(t["contract"].partition("@")[0])
     if why := change_moved(t, change):
         return why, None
+    if t.get("part") == "C" and (left := change_open(change, {x["id"]: x for x in tasks()}, change_config())):
+        return f"the old form is still needed, so nothing was pushed: {left[0]}", None
     if not is_partners(t) or not done:
         return "", None
     cfg = change_config()
@@ -13302,16 +13394,9 @@ def change_clean(a):
             fail(f"#{change.id} is " + (f"stopped: {change.stopped}" if change.stopped else "not started for version "
                                         f"{change.version}"), f"`task change start {change.id}` first")
         board_ = {t["id"]: t for t in tasks()}
-        left = []
-        for part, n in change.cards.items():
-            if n in board_ and board_[n]["running"]:
-                left.append(f"{change_repo(change, part)}: #{n} ({part.partition(' ')[0]}) still runs")
-                continue
-            if part == "C" or part.partition(" ")[2].lower() in change.waived:
-                continue
-            counts, not_so = (False, f"is not merged ({board_[n]['status']})") if n in board_ else change_merge(change, part)
-            if not counts:
-                left.append(f"{change_repo(change, part)}: the PR of #{n} ({part.partition(' ')[0]}) {not_so}")
+        left = [f"{change_repo(change, part)}: #{n} ({part.partition(' ')[0]}) still runs"
+                for part, n in change.cards.items() if n in board_ and board_[n]["running"]]
+        left = left or change_open(change, board_, change_config(), deep=True)
         if left:
             out("change:", f"  id: {change.id}", *change_todo(left))
             fail("the old form is still needed; nothing was changed",

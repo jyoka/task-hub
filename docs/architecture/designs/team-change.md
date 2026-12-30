@@ -84,7 +84,8 @@ sequenceDiagram
 3. B と C: A の PR がマージされていない。Issue が閉じただけでは足りない
 4. B: ほかの相手が PR を断った(約束を直すか、決める人が `not needed: owner/name` と書くまで)
 5. B: 同じ PR をもう 2 回直した
-6. C: マージされていないか、別の版でマージされた B がある。`task change clean` の記録が今の版にない
+6. C: `task change clean` の記録が今の版にない。今の Affects に `unchecked` の行か、マージ済みに数えられない相手がいる
+   (`change_open`。`clean` も同じものを見る)
 7. 使用量が上限に着いた
 
 ### 4 つの確認(change_checks)
@@ -111,7 +112,7 @@ B では draft の PR を作りません。
 
 - 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
-  `stop`、`stopped`、`changed`、`refused`、`escalated`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
+  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
   確認し直したことを知らせる `renewed` を書く。PR の本文には、確認した版の `checked` を書く。
   gh にサインインしている人が書いたものだけを数える(PR のコメントも同じ)。印のあるコメントは、だれのアカウントで書いたものでも、人の決定
   (`not needed:`)としては読まない。task-hub を動かす人が、決める人(`tie-break`)でもあることがあるため
@@ -200,8 +201,15 @@ B では draft の PR を作りません。
 - 版が変わる前にマージされた A や B は、やり直さない。`start` が並べ、残すか戻すかは人が決める。A が新しい版に合わないときは、
   新しい約束を作る
 - PR が数えられるのは、確認した版だけ。どの版かは、PR の本文の最後の行 `<!-- task-hub change: checked <版> -->` に書く。
-  カードの本文は `start` で新しい版に変わるので、PR の中身がどちらの版かは分からないため。別の版でマージされた PR は、
-  人が見てから `start` すると数える。`start` の目印に `taken:<カード>` と残す
+  カードの本文は `start` で新しい版に変わるので、PR の中身がどちらの版かは分からないため。PR の本文は相手も書き換え
+  られるが、それで困るのは相手のリポジトリだけなので、そこは信じる
+- 別の版でマージされた PR、既定のブランチ以外へのマージ、取り消されたマージは、`owner` か `tie-break` の人が約束の Issue に
+  `confirmed: owner/name` と書くまで数えない。人が中を見たことを、だれがいつ決めたか分かる形で残すため
+- `not needed:` と `confirmed:` は、その前に task-hub が最後に書いた目印(`find`、`start`、`changed`)の版の分として数える。
+  版を書かせると、人が間違えるため。書き換えた直後、task-hub が気づく前に書いたものは古い版の分になるが、`clean` がそう言う
+- 取り消しは、相手のリポジトリを `git fetch` して、マージのあとのコミットの文と中身で見る(`change_reverted`)。GitHub の API は
+  呼ばない。見るのは、カードがほかの理由では止まらず今から始まるときと、`clean` のときだけ。見つけたら約束に目印 `reverted` を
+  書くので、同じマージは 2 度調べない。文を書かずに一部だけ戻した変更は分からない
 - `start` の目印は、カードの顔ぶれが前と違うときにも書き直す。上限、`show`、`clean`、C の門は、この顔ぶれを見るため。最後の
   `start` より前の `clean` は数えない。足した相手のことを知らずに書いた理由かもしれないため。使った量は、外した相手の
   カードの分も数える

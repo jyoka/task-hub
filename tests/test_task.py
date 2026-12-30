@@ -395,7 +395,8 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
     out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
-           "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"},
+           "base": {"ref": pr.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": pr.get("merge_sha"),
+           "user": {"login": pr.get("author") or "jyoka"},
            "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at")}
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
@@ -412,7 +413,8 @@ elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?he
     # newest first: the current PR, then the branch's older ones ("older_prs", newest first)
     prs = [p for p in [db["prs"].get(f"{repo} {head}"), *db.get("older_prs", {}).get(f"{repo} {head}", [])] if p]
     out = [{"merged_at": p.get("merged_at") or ("2026-09-23T00:00:00Z" if p.get("merged") else None),
-            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url")}
+            "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
+            "base": {"ref": p.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": p.get("merge_sha")}
            for p in prs if state == "all" or p["state"] != "OPEN"][:1]
 elif a[0] == "api" and "/compare/" in a[1]:  # REST: repos/<owner>/<name>/compare/<base>...<head>, from the origin
     import subprocess, urllib.parse
