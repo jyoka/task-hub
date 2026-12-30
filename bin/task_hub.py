@@ -261,7 +261,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "review_attempt", "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session",
             "session_role", "budget", "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits",
             "resume_why", "comments_since", "undelivered", "drafts", "withheld", "display", "stopping", "cleanup",
-            "merges"]
+            "merges", "merge_began"]
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
@@ -295,6 +295,8 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # cleanup: why cleanup kept the task's worktree and branch (unsaved_work), or REMOVING once it began to remove them
 # merges: the commits task-hub itself made on the PR's branch by merging its base (note_merge): with them alone the
 # merge queue may push a worktree that is ahead of GitHub (check_unseen). Kept from run to run
+# merge_began: `<HEAD> <the base's commit>` while task-hub merges the base in the worktree, so that a merge whose
+# process died there is known for its own (undo_left_merge)
 RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "snap_left", "review_attempt", "interrupted", "resumes",
              "resumed", "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until",
              "limit_agent", "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
@@ -3782,15 +3784,52 @@ def stop_left_agent(t):
 
 def stop_left(t):
     """Before anything touches the worktree of a card whose run is over (the caller holds launch_lock and has checked
-    that it is not alive): stop what a run that died left working there. RuntimeError when it does not stop."""
+    that it is not alive): stop what a run that died left working there, and undo the merge it died in; whether there
+    was one. RuntimeError when it does not stop."""
     left = load_run(t["id"])
     if not left:
-        return
+        return False
     stop_left_agent(left)
     stop_left_commands(left, lambda line: print(line, file=sys.stderr))
     if left.get("agent_pid"):
         save_run({**left, "agent_pid": "", "agent_started": ""})
     t["agent_pid"] = t["agent_started"] = ""
+    return undo_left_merge(t)
+
+
+def undo_left_merge(t):
+    """Undo the merge of the base that task-hub noted it began in the card's worktree and never ended; whether it did.
+    One that is not that very merge is a person's, and stays. What was changed in it, by the agent or by a person
+    since, stays on a branch of the clone; new files stay where they are."""
+    left = load_run(t["id"])
+    wt, began = Path(left.get("worktree") or "/nonexistent"), (left.get("merge_began") or "").split()
+    if len(began) != 2:
+        return False
+    at = lambda ref: git_shared(wt, "rev-parse", "-q", "--verify", ref).stdout.strip()
+    undone = False
+    if (wt / ".git").exists() and [at("HEAD"), at("MERGE_HEAD")] == began and worktree_state(t, wt):  # stages all
+        name = keep_worktree(t, wt, "a merge that was cut short")
+        added = [set(git_shared(wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", c, "--",
+                                check=True).stdout.split("\0")) - {""} for c in began]
+        git_paths(wt, ["update-index", "--force-remove"], sorted(added[0] & added[1]))  # in neither side
+        git_shared(wt, "merge", "--abort", check=True)
+        undone = True
+        emit(t, "cleanup", action="kept", pr=t.get("pr", ""),
+             reason=f"undid the merge of the base that was cut short in {home(wt)}; what was changed in it is kept as "
+                    f"branch {name} in {home(clone_dir(t['repo']))}")
+    note_run(t, merge_began="")
+    return undone
+
+
+def note_run(t, **changes):
+    """These keys of the run's record, and nothing else of t, which may have been read before others wrote theirs."""
+    t.update(changes)
+    save_run({**t, **load_run(t["id"]), **changes})
+
+
+def begin_merge(t, wt, base):
+    """Note the merge of base (a ref) about to be made in the worktree (undo_left_merge), until it is made or undone."""
+    note_run(t, merge_began=f"{git_out(wt, 'rev-parse', 'HEAD')} {git_out(wt, 'rev-parse', base)}")
 
 
 def windows_children(pid):
@@ -4071,6 +4110,16 @@ def worktree_state(t, wt):
         return ""
 
 
+def keep_worktree(t, wt, after):
+    """The worktree as it is now, as a commit on a branch of its own in the clone, before it is undone: the name."""
+    tree, head = snapshot(t, wt)
+    commit = git_shared(wt, "commit-tree", tree, "-p", head, "-m", f"task {t['id']}: undone by task-hub after {after}",
+                        check=True).stdout.strip()
+    name = f"kept/task/{t['id']}-{commit[:7]}"
+    git_shared(wt, "branch", "-f", "--no-track", name, commit, check=True)
+    return name
+
+
 def undo_helper(t, wt):
     """restore after a run that died while a reviewer or replanner had the worktree: what it did, or "" when nothing
     had changed. A worktree that changed since the card became the human's (snap_left) is kept as it is: theirs cannot
@@ -4083,11 +4132,7 @@ def undo_helper(t, wt):
         said = f"the worktree {home(wt)} changed since a review of it died: kept as it is, and the next run goes on " \
                "from it. Look in the PR for changes the reviewer made"
     else:
-        left = state.split()
-        commit = git_shared(wt, "commit-tree", left[0], "-p", left[1], "-m",
-                            f"task {t['id']}: undone by task-hub after a review that died", check=True).stdout.strip()
-        name = f"kept/task/{t['id']}-{commit[:7]}"
-        git_shared(wt, "branch", "-f", "--no-track", name, commit, check=True)
+        name = keep_worktree(t, wt, "a review that died")
         said = f"undid what a review that died left in {home(wt)}; it is kept as branch {name} in " \
                f"{home(clone_dir(t['repo']))}"
         restore(wt, snap)
@@ -7100,8 +7145,7 @@ def merge_worktree(t, head):
 
 def note_merge(t, wt):
     """The worktree's HEAD is a merge of the base that task-hub made: the push may fail, and a later one sends it."""
-    t["merges"] = [*(t.get("merges") or []), git_out(wt, "rev-parse", "HEAD")][-20:]
-    save_run(t)
+    note_run(t, merges=[*(t.get("merges") or []), git_out(wt, "rev-parse", "HEAD")][-20:])
 
 
 def check_unseen(t, wt, head):
@@ -7308,17 +7352,20 @@ def merge_update(t, e, pr, settings):
     with launch_lock(t["id"]) as mine:
         if not mine or alive(load_run(t["id"])):
             return "its run is starting in another task-hub"
-        stop_left(t)  # a conflict fix that died
+        if stop_left(t) and not e.get("cut"):  # a conflict fix that died: the same conflict gets one more
+            queue_set(e, fixed="", cut="yes")
     wt = merge_worktree(t, head)
     if e.get("only") and git_out(wt, "rev-parse", "HEAD") not in e["only"]:  # it would be pushed with the merge
         return hand_back(t, e, f"the worktree {home(wt)} has commits its review did not see")
     check_unseen(t, wt, head)
     base_sha = git_out(wt, "rev-parse", f"origin/{base}")
     before = git_out(wt, "rev-parse", "HEAD")
+    begin_merge(t, wt, f"origin/{base}")
     r = git_shared(wt, "merge", "--no-edit", "-q", f"origin/{base}")
     if r.returncode == 0:
         if git_out(wt, "rev-parse", "HEAD") != before:
             note_merge(t, wt)
+        note_run(t, merge_began="")
         if e.get("only"):  # nothing but the reviewed commit and the base; noted before the push
             merged = git_out(wt, "rev-parse", "HEAD")
             e["only"].append(merged)
@@ -7335,6 +7382,7 @@ def merge_update(t, e, pr, settings):
         return f"merged {base} into {head} and pushed; its checks come next"
     conflicted = unmerged(wt)
     git_shared(wt, "merge", "--abort")
+    note_run(t, merge_began="")
     if not conflicted:
         raise RuntimeError(f"git merge origin/{base} failed: {git_said(r)}")
     files = ", ".join(conflicted)
@@ -8485,6 +8533,7 @@ def cmd_fix(a):
     set_aside_report(t, "undelivered", say)
     say(f"== task {t['id']}: conflict fix of {t['branch']} with {base} | agent {t['agent']} | {now()}")
     start = git_out(wt, "rev-parse", "HEAD")
+    begin_merge(t, wt, base)
     theirs = untracked(wt)  # a person's: neither undone nor part of the merge commit
     try:
         reason, report, conflicted, keep = fix_conflicts(t, wt, base, say, theirs)
@@ -8500,6 +8549,7 @@ def cmd_fix(a):
         git_shared(wt, "merge", "--abort")
         git_shared(wt, "reset", "-q", "--hard", start)
         git_paths(wt, ["clean", "-fdq"], sorted(set(untracked(wt)) - set(theirs)))
+    note_run(t, merge_began="")
     parsed = AgentReport(report)
     render = lambda p: "\n\n".join([
         f"{MERGE_MARK}\n\n## Merge queue",

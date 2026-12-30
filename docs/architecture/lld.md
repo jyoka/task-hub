@@ -204,6 +204,7 @@ classDiagram
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review で herdr のタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
 | `merges` | 手元(`runs/<id>.json`。`note_merge` が書く。実行をまたいで残る) | task-hub が base を PR のブランチにマージして作ったコミット(新しい 20 個)。キューは、これだけなら push してよい(`check_unseen`) |
+| `merge_began` | 手元(`runs/<id>.json`。`begin_merge` が書き、終わったら空に戻す) | task-hub が base をマージしている間の `<HEAD> <base のコミット>`。途中で落ちたマージを、自分のものと見分ける(`undo_left_merge`) |
 | `snap_left` | 手元(`runs/<id>.json`。`settle_dead_run` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前(レビューの段階ではその始め)の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
@@ -886,6 +887,10 @@ wait for merge、Blocked のカードだけ)です。
 - 人が承認するのは、GitHub の PR に見えている中身です。worktree が GitHub より進んでいるとき、`check_unseen` は、進んだ
   コミットがすべて記録の `merges`(task-hub が base をマージしたもの。push に失敗したものも)かを見ます。ほかのコミットが
   あれば push せず、理由を付けて人に戻します(`NeedsPerson`)。コミットは worktree に残します。`merge_update` と `launch_fix` が見ます
+- マージの途中で落ちると、worktree に `MERGE_HEAD` と競合の印が残ります。次に使う前(`stop_left`)に `undo_left_merge` が、HEAD と
+  `MERGE_HEAD` が記録の `merge_began` と同じときだけ取り消します。人が始めたマージには触りません。取り消す前の中身は
+  `kept/task/<id>-...` のブランチに残し、新しいファイルは worktree に残します。落ちた競合の解消は、キューがもう 1 回だけ
+  始めます(キューの項目の `cut`)
 - `cmd_fix` は、始める前からある git の管理外のファイル(`untracked`)を覚えます。人のものなので、だめだったときも消さず、
   うまくいってもマージコミットに入れません(エージェントが `git add -A` していても外します)
 - `cmd_fix`(`fix_conflicts`)は `git merge --no-ff --no-commit origin/<base>` で止まった競合をエージェントに渡し、
@@ -1080,7 +1085,7 @@ sequenceDiagram
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
-| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging, error, only}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`seen` は PR の先頭のコミットと、キューがそれを初めて見た時刻(`{sha, at}`)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`error` は同じ段の失敗が続いている間の、始まりと最後の時刻(`{since, last}`。4.8)、`only` はオートパイロットが入れた項目がマージしてよいコミットの一覧(なければ、空なら、どれでも。4.9)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
+| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging, error, only, cut}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`seen` は PR の先頭のコミットと、キューがそれを初めて見た時刻(`{sha, at}`)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`error` は同じ段の失敗が続いている間の、始まりと最後の時刻(`{since, last}`。4.8)、`only` はオートパイロットが入れた項目がマージしてよいコミットの一覧(なければ、空なら、どれでも。4.9)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `state/local-ci/<key>.json` | 起動の前は `local_ci_start`、あとは `task _local-ci` | `local_ci_result`、`local_ci_sweep`(読み終えたら消す) | `{key, mark, id, repo, pr, sha, base, command, seconds, worktree, log, started, pgid, leader}`、終わったら `result`(`passed` か `failed`)、`why`、`counts`、`tests`、`took` |
@@ -1843,6 +1848,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_resume_after_a_usage_limit_that_github_does_not_answer_is_made_at_the_next_check`)
 72. キューの push が GitHub の一時的な失敗に当たっても、カードは Blocked にならず、同じマージコミットをもう一度 push する
     (`test_one_push_of_the_queue_that_github_did_not_answer_is_made_again`)
+73. 途中で落ちた base のマージは、task-hub が始めたと記録したものだけを取り消し、もう 1 回だけやり直す。中の変更はブランチに
+    残る。人が始めたマージは取り消さない
+    (`test_a_merge_a_conflict_fix_died_in_is_undone_and_made_once_more_and_nothing_in_it_is_lost`、
+    `test_a_merge_a_person_began_in_the_worktree_is_never_undone`)
 
 ## 10. テストの仕組み
 

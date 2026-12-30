@@ -8971,6 +8971,46 @@ esac""")
             task.stop_left_agent({"id": "3", "pid": "42", "stage": "", "agent_pid": ""})  # it had ended
         self.assertEqual(ran, [("taskkill", "/T", "/F", "/PID", "7")])
 
+    def test_a_merge_a_conflict_fix_died_in_is_undone_and_made_once_more_and_nothing_in_it_is_lost(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second FIX=hang")
+        wt = Path(self.run_state(second)["worktree"])
+        (wt / "before.txt").write_text("was there before the fix\n")
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged
+        for n in (1, 2):
+            self.task()  # second conflicts: the fix starts
+            self.wait_for(lambda: self.task("log", second).count("\nfixing") == n)
+            state = self.run_state(second)
+            os.kill(int(state["pid"]), signal.SIGKILL)
+            self.wait_for(lambda: process_gone(state["pid"]))
+            (wt / "by-hand.txt").write_text("hours of work\n")  # whose it is, no one can tell: it stays
+            (wt / "hello.txt").write_text("half resolved\n")
+        self.task()
+        self.assertEqual(self.status(second), "Blocked")  # not for ever
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "?? before.txt\n?? by-hand.txt")
+        self.assertEqual(self.git(wt, "rev-parse", "HEAD"), self.on_origin(f"task/{second}", "rev-parse").strip())
+        kept = [re.search(r"kept/task/\S+", e["reason"])[0] for e in self.kept_events(second)]
+        self.assertEqual(len(kept), 2)
+        for name in kept:
+            self.assertEqual(self.git(wt, "show", f"{name}:hello.txt"), "half resolved")
+
+    def test_a_merge_a_person_began_in_the_worktree_is_never_undone(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second")
+        self.task("merge", first)
+        self.task()
+        wt = Path(self.run_state(second)["worktree"])
+        self.git(wt, "fetch", "-q", "origin")
+        subprocess.run(["git", "-C", str(wt), "merge", "-q", "origin/main"], env=self.env, capture_output=True)
+        (wt / "hello.txt").write_text("resolved by hand\n")
+        self.task("merge", second)
+        self.task()
+        self.assertEqual(self.status(second), "Blocked")
+        self.assertEqual((wt / "hello.txt").read_text(), "resolved by hand\n")
+        self.git(wt, "rev-parse", "--verify", "MERGE_HEAD")
+
     def test_a_process_that_got_the_pid_of_an_old_agent_is_never_stopped(self):
         tid = self.new("blocked")
         self.task("start", tid)
