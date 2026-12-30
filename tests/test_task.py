@@ -2264,9 +2264,10 @@ os.execv(real, [real, *sys.argv[1:]])
         self.env["TASK_GH"] = str(wrapper)
         self.env["TASK_NET_SECONDS"] = "2"
 
-    def gh_fails(self, match, said, times=1, after=False):
+    def gh_fails(self, match, said="", times=1, after=False, kill=False):
         """Make gh fail with `said` for the first `times` calls whose arguments contain `match`; the others go to the
-        fake GitHub. after: the fake GitHub does the call first, and only its answer is lost."""
+        fake GitHub. after: the fake GitHub does the call first, and only its answer is lost. kill: the task-hub that
+        called ends as if by kill -9."""
         real, hits = self.root / "gh", self.root / "fail-hits.txt"
         hits.write_text("")
         wrapper = self.root / "failgh"
@@ -2278,6 +2279,8 @@ if {match!r} in " ".join(sys.argv[1:]) and len(open({str(hits)!r}).read()) < {ti
         f.write("x")
     if {after!r}:
         subprocess.run([real, *sys.argv[1:]], stdout=subprocess.DEVNULL)
+    if {kill!r}:
+        os.kill(os.getppid(), 9)
     print({said!r}, file=sys.stderr)
     sys.exit(1)
 os.execv(real, [real, *sys.argv[1:]])
@@ -11865,6 +11868,58 @@ sys.exit(code)
         self.assertIn("merged", self.task())
         sha = self.pr(tid)["merge_sha"]
         return tid, sha, self.on_origin(f"{sha}^1", "rev-parse").strip()
+
+    def test_a_merge_whose_answer_was_lost_is_finished_and_its_base_ci_watched(self):
+        # GitHub merged it, and only its answer was lost: that merge's red CI on main was never reverted, nor told
+        self.queue_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        self.gh_fails("pr merge", "read: connection reset by peer", after=True)
+        self.assertIn("connection reset by peer", self.task())
+        self.finished_once(tid)
+
+    def test_a_merge_killed_before_it_was_noted_is_finished_even_with_the_queue_paused(self):
+        self.queue_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        self.gh_fails("pr merge", after=True, kill=True)
+        self.task(code=-9)
+        q = self.merge_state()
+        self.save_merge_state({**q, "paused": {"jyoka/app": {"id": "9", "repo": "jyoka/app", "reason": "a revert"}}})
+        self.finished_once(tid)
+
+    def merge_state(self):
+        return json.loads((self.root / ".local/state/task-hub/merge-queue.json").read_text())
+
+    def save_merge_state(self, state):
+        (self.root / ".local/state/task-hub/merge-queue.json").write_text(json.dumps(state))
+
+    def finished_once(self, tid):
+        """The next check finishes the queue's merge of the card: told once, and its base's CI is watched once."""
+        self.task()
+        self.assertEqual([e["event"] for e in self.events_of(tid)].count("merged"), 1)
+        self.assertEqual(self.status(tid), "Done")
+        state = self.merge_state()
+        self.assertEqual((state["queue"], [w["id"] for w in state["watch"]]), ([], [tid]))
+        sha = self.pr(tid)["merge_sha"]
+        self.ci_runs((sha, "test", "failure"), (self.on_origin(f"{sha}^1", "rev-parse").strip(), "test", "success"))
+        self.task()
+        self.task()
+        self.assertEqual(len(self.revert_prs()), 1)
+
+    def test_a_refused_merge_that_someone_makes_by_hand_later_is_not_the_queues(self):
+        self.queue_on()
+        tid, = self.in_review("first")
+        self.task("merge", tid)
+        self.gh_fails("pr merge", "HTTP 405: Merge commits are not allowed on this repository.")
+        self.task()
+        sha = self.on_origin(f"task/{tid}", "rev-parse").strip()
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr(tid)["url"], "--merge", "--match-head-commit", sha],
+                       check=True, capture_output=True, env=self.env)
+        self.task()
+        self.assertEqual(self.status(tid), "Done")
+        self.assertNotIn("merged", [e["event"] for e in self.events_of(tid)])
+        self.assertEqual(self.merge_state()["watch"], [])
 
     def revert_prs(self):
         return {k.split(" ", 1)[1]: p for k, p in self.gh()["prs"].items() if " task-hub/revert-" in k}

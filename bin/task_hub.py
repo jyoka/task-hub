@@ -6759,8 +6759,8 @@ def local_ci_config(m):
 
 
 def read_queue():
-    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci}; none when the file
-    is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
+    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, merging}; none when the
+    file is missing. merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
     checks. no_runner: the cancelled checks that never got a runner (no_runner_of). local_ci: this machine's own test
     of a commit (local_ci)."""
     q = read_json(MERGE_QUEUE).get("queue")
@@ -6918,6 +6918,7 @@ def merge_queue(open_, settings, lines, changed, errors):
             lines.append("merge: another task-hub is working the queue")
             return
         revert_watch(settings, lines, errors)  # before the merges below: a merge made now is first looked at next time
+        finish_merges(cards, settings, lines, changed, errors)
         state = read_merge_state()
         local_ci_sweep(state["queue"])
         heads = {}
@@ -6939,6 +6940,41 @@ def merge_queue(open_, settings, lines, changed, errors):
                 lines.append(f"merge: task {e['id']}: {line}")
             if t and t["status"] != before:
                 changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
+
+
+def merged_by_queue(t, e, pr, settings, note=""):
+    """The queue merged this PR: out of the queue and into the watch on its base's CI in one write, so that a process
+    killed anywhere leaves it to one of the two; then told, and the card is closed."""
+    w = new_watch(t, e, pr) if settings["revert"] else None
+
+    def change(state):
+        state["queue"][:] = [x for x in state["queue"] if x["id"] != e["id"]]
+        if w and not any(x.get("pr") == w["pr"] for x in state["watch"]):  # a PR is merged once
+            state["watch"].append(w)
+    change_merge_state(change)
+    emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue{note}")
+    if t.get("item") and t["status"] != DONE:  # the merge watch, or GitHub itself, may have closed it already
+        close_merged(t, {"merged": True, "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]}})
+    return f"merged {e['pr']}"
+
+
+def finish_merges(cards, settings, lines, changed, errors):
+    """The merges the queue asked for whose answer never came (merge_ci's `merging`): finish those GitHub made,
+    whatever became of the card or the queue meanwhile. Another commit of that PR was merged by someone else."""
+    for e in read_queue():
+        merging = e.get("merging") if isinstance(e.get("merging"), dict) else {}
+        if not merging.get("sha"):
+            continue
+        t = cards.get(e["id"]) or {"id": e["id"], "title": merging.get("title", ""), "repo": e["repo"]}
+        before = t.get("status")
+        try:
+            pr = pr_view(e["pr"])
+            if pr["state"] == "MERGED" and pr["headRefOid"] == merging["sha"]:
+                lines.append(f"merge: task {e['id']}: {merged_by_queue(t, e, pr, settings)}")
+        except (RuntimeError, OSError) as err:  # the same look again at the next check
+            errors.append({"id": e["id"], "error": f"merge queue: {err}"})
+        if t.get("status") != before:
+            changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
 
 
 def queued_after(e, fetched):
@@ -7089,21 +7125,21 @@ def merge_ci(t, e, pr, settings):
     # required, and GitHub merges an UNSTABLE PR. tested: every check passed but the one tested on this machine
     if state in MERGE_READY or (state == "UNSTABLE" and (settings["required"] or tested)):
         # only the commit whose checks passed: a push since then waits for its own
+        # noted first: GitHub may merge it, and its answer be lost, or this process end before the queue says so
+        queue_set(e, merging={"sha": pr["headRefOid"], "title": t.get("title", "")})
         try:
             gh("pr", "merge", e["pr"], "--merge", "--match-head-commit", pr["headRefOid"])
+        except GitHubAway:  # merged or not: the next check sees (finish_merges), or takes the same step again
+            raise
         except RuntimeError as err:
-            # no answer, or GitHub is down: the same step again. A refusal is never worked around: GitHub's CI decides
-            if not tested or isinstance(err, NetTimeout) or re.search(r"HTTP 5\d\d", str(err)):
+            queue_set(e, merging={})
+            if not tested:
                 raise
+            # a refusal is never worked around: GitHub's CI decides
             local_ci_set(e, state="refused", why=f"GitHub refused the merge: {err}")
             return f"GitHub refused the merge of a commit tested on this machine ({err}); waiting for its own CI"
-        queue_drop(t["id"])
-        if settings["revert"]:
-            watch_merge(t, e, pr)
-        emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue"
-             + (f"; {mine['workflow']}/{mine['check']} was tested on this machine" if tested else ""))
-        close_merged(t, {"merged": True, "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]}})
-        return f"merged {e['pr']}"
+        return merged_by_queue(t, e, pr, settings,
+                               f"; {mine['workflow']}/{mine['check']} was tested on this machine" if tested else "")
     if state == "UNSTABLE" and waited < limit:
         # none of the checks read above (after the PR) failed or is running: GitHub has not yet counted the one that
         # finished last (it lags seconds behind), so wait like for a running one; one that failed blocks above
@@ -7767,16 +7803,15 @@ def local_ci_stop(rec, seen):
 
 # ---------- revert: the base's CI after a merge the queue made; a revert PR when that merge turned it red ----------
 
-def watch_merge(t, e, pr):
-    """Note the merge just made, to read its base's CI from the next check on. The merge commit is asked for now;
-    a GitHub failure here leaves it to the watch."""
+def new_watch(t, e, pr):
+    """The merge just made, as MERGE_QUEUE's watch keeps it, to read its base's CI from the next check on. The merge
+    commit is asked for now; a GitHub failure here leaves it to the watch."""
     try:
         sha = ((gh_json("pr", "view", e["pr"], "--json", "mergeCommit") or {}).get("mergeCommit") or {}).get("oid") or ""
     except RuntimeError:
         sha = ""
-    w = {"id": t["id"], "title": t.get("title", ""), "repo": e["repo"], "pr": e["pr"], "base": pr["baseRefName"],
-         "sha": sha, "since": now()}
-    change_merge_state(lambda state: state["watch"].append(w))
+    return {"id": t["id"], "title": t.get("title", ""), "repo": e["repo"], "pr": e["pr"], "base": pr["baseRefName"],
+            "sha": sha, "since": now()}
 
 
 def commit_runs(repo, sha):

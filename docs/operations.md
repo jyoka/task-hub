@@ -527,6 +527,7 @@ GitHub の Mac が付かないときだけ、このマシンでテストして�
 4. `gh pr view --json mergeable,mergeStateStatus` が `CLEAN`(`checks = required` なら、必須でないチェックが通っていない
    ときの `UNSTABLE` も)なら、チェックが通ったコミットのまま
    (`--match-head-commit`)`gh pr merge --merge` でマージし、カードを Done にして、次の PR に進みます。
+   マージの返事だけが届かなかったときは、次の確認で PR を読み、マージされていれば続きをします(base の CI も見ます)。
    その間に base が進んでいれば(`BEHIND`、`DIRTY`)、1 に戻ります。
    `UNSTABLE` で、チェックはどれも落ちても動いてもいないときは、待って次の確認で見直します。GitHub が最後に終わった
    チェックを数えるのは数秒遅れるので、通った直後は `UNSTABLE` のままのことがあるからです。待つのは 3 と同じく

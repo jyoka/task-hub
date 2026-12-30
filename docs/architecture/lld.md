@@ -28,7 +28,7 @@
 ```mermaid
 flowchart TB
     commands["commands<br/>cmd_home、cmd_list、cmd_start、cmd_comment、cmd_send_back、cmd_new、cmd_done、cmd_merge、cmd_share、cmd_watch、<br/>cmd_show、cmd_log、cmd_view、cmd_open、cmd_events、cmd_stats、cmd_update、cmd_feedback"]
-    mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>ci_failed、no_runner_check、ci_no_runner、merge_rerun、<br/>local_ci、local_ci_start、local_ci_result、cmd_local_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、no_runner_run、base_no_runner、<br/>revert_merge、push_revert、base_green"]
+    mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、merge_update、merge_ci、<br/>ci_failed、no_runner_check、ci_no_runner、merge_rerun、<br/>local_ci、local_ci_start、local_ci_result、cmd_local_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>merged_by_queue、finish_merges、new_watch、revert_watch、watch_step、ci_verdict、new_failures、no_runner_run、base_no_runner、<br/>revert_merge、push_revert、base_green"]
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
     readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
@@ -754,6 +754,13 @@ stateDiagram-v2
   してから、最後にキューから外します(GitHub の失敗のときは残して、次に試し直す)
 - マージしたら、`sync` のマージの確認と同じ `close_merged`(Issue を閉じる、Done、`delete_merged_branch`、`cleanup`)を
   呼びます。キューは、マージした PR の `headRefName` と `headRefOid` を `delete_merged_branch` に渡します
+- マージの返事が届かない、または返事のすぐあとに止まることがあります。そこで `merge_ci` は、`gh pr merge` の前に、頼むコミットを
+  項目の `merging` に書きます。断られたら空に戻し、`GitHubAway` なら残します
+  - 次の確認の `finish_merges` が、`merging` のある項目の PR を読みます。そのコミットで `MERGED` なら、キューのマージとして
+    終わらせます。カードが先に Done になっていても、キューが止まって(`paused`)いても同じなので、先頭を進める前に行います
+  - 別のコミットで `MERGED` なら、人のマージです。今までどおりキューから外すだけです
+  - 終わらせるのは、いつも `merged_by_queue` です。キューから外すのと、`watch` に足すのを 1 回で書き、そのあと `merged` を出して
+    カードを閉じます。同じ PR の `watch` は 2 つ作りません
 
 #### マージしたあとの GitHub のブランチ(`delete_merged_branch`)
 
@@ -856,7 +863,7 @@ wait for merge、Blocked のカードだけ)です。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> watch: merge_ci が gh pr merge(watch_merge。sha は gh pr view --json mergeCommit)
+    [*] --> watch: merge_ci が gh pr merge(merged_by_queue、new_watch。sha は gh pr view --json mergeCommit)
     watch --> watch: 実行が動いている、または直前のコミットの同じワークフローが動いている(ci_minutes まで)
     watch --> watch: runner が付かなかった(base_no_runner が gh run rerun --failed。run ごとに 3 回まで)
     watch --> [*]: runner が付かないまま 3 回を過ぎた(base-unchecked)、base が先に進んだ
@@ -1021,7 +1028,7 @@ sequenceDiagram
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
-| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
+| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, merging}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `state/local-ci/<key>.json` | 起動の前は `local_ci_start`、あとは `task _local-ci` | `local_ci_result`、`local_ci_sweep`(読み終えたら消す) | `{key, mark, id, repo, pr, sha, base, command, seconds, worktree, log, started, pgid, leader}`、終わったら `result`(`passed` か `failed`)、`why`、`counts`、`tests`、`took` |
@@ -1490,6 +1497,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | clone の設定(`.git/config`)を別の git が書いている | `git_config` が 10 秒までやり直す。過ぎたら、開始なら Blocked(理由は git の `could not lock config file ...`)、実行の終わりと片付けなら進む。ロックのファイルは消さない |
 | カードを動かしてから、出来事を書く前に止まった。動かした返事が届かなかった | 次の同期が `moves/<id>.json` から出来事を書き、通知も出す(`moved: task <番号> to ...` の 1 行)。動いていなければ捨てる |
 | `_run` が pid を書く前にマシンが眠り、起きたら 2 つ目の実行が始まっていた | 先に pid を書いたほうだけが進む(`claim_run`)。もう一方は 1 行出して終わる |
+| `gh pr merge` の返事が届かない、返事のすぐあとに止まった | 次の確認で `finish_merges` が PR を読み、そのコミットでマージされていれば、`merged` を出して base の CI を見はじめる。されていなければ、同じ段をやり直す |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
 | Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
 | Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
@@ -1730,6 +1738,11 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_the_next_move_of_a_card_writes_the_event_the_last_one_lost`)
 57. 始まった直後のスリープで同じタスクの `_run` が 2 つになっても、進むのは 1 つだけで、エージェントも 1 つだけ
     (`test_a_run_that_slept_through_its_own_restart_leaves_the_task_to_the_new_one`)
+58. キューのマージの返事が届かなくても、直後に止まっても、`merged` は 1 回だけ出て、base の CI を見る。赤くなれば revert の PR は 1 つ。
+    断られたあとに人がマージした PR は、キューのマージと数えない
+    (`test_a_merge_whose_answer_was_lost_is_finished_and_its_base_ci_watched`、
+    `test_a_merge_killed_before_it_was_noted_is_finished_even_with_the_queue_paused`、
+    `test_a_refused_merge_that_someone_makes_by_hand_later_is_not_the_queues`)
 
 ## 10. テストの仕組み
 
