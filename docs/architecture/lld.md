@@ -1086,7 +1086,7 @@ sequenceDiagram
 | `share/run/<id>.sh` | `launch`(herdr のときだけ。0600) | ペインの `sh`(読んだら自分を消す) | シェルスクリプト |
 | `state/logs/<id>.log` | `task _run` | `task log`、`task _view`、task-rs の `log_tail`、Kiro の拡張(ログのタブ) | テキスト。エージェントの出力は 1 行ずつ。コマンドに JSON の出力のフラグがあるエージェント(組み込みの 4 つ。`step_format`)は、`Steps` が手順ごとの 1 行(`LOG_LINE_MAX` 字まで)と最後の結果の全文に直したもの |
 | `state/moves/<id>.json` | `noted_move`(`set_status` が GitHub でカードを動かす前に書き、出来事を書いたら消す)、`tell_left_moves`(消す) | `left_moves`、`tell_left_moves`、`noted_move` | 書くはずの出来事そのもの(`events.jsonl` の 1 行と同じ JSON) |
-| `state/moves/<id>.lock` | `noted_move`(動かしている間ずっと持つ)、`left_moves`、`tell_left_moves` | 同じ | 空のファイル。誰も持っていないのに `<id>.json` があれば、書いた者は途中で止まったか、GitHub の答えを受け取れなかった |
+| `state/moves/<id>.lock` | `noted_move`(動かしている間ずっと持つ)、`left_moves`、`tell_left_moves`、`sync`(GitHub が Done にしたカードを見て書く間)| 同じ | 空のファイル。誰も持っていないのに `<id>.json` があれば、書いた者は途中で止まったか、GitHub の答えを受け取れなかった |
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
@@ -1834,6 +1834,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_resume_cut_short_before_its_run_began_is_made_once_more_and_not_counted_again`)
 69. 前から落ちているワークフローが先に終わっても、同じマージのほかのワークフローが新しく落ちれば戻す
     (`test_a_workflow_red_before_the_merge_does_not_hide_one_that_fails_later`)
+70. GitHub が Done にしたカードを 2 つの task-hub が同時に見ても、Done の出来事と通知は 1 つ。見て書く間は `moves/<id>.lock` を取る
+    (`test_done_by_github_is_told_once_when_two_task_hubs_see_it_at_once`)
 
 ## 10. テストの仕組み
 

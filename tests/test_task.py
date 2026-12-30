@@ -7488,6 +7488,21 @@ esac""")
         self.assertIn("cleaned up", out)
         self.assertEqual(len(self.done_events(tid)), 1)  # the one `task done` wrote
 
+    def test_done_by_github_is_told_once_when_two_task_hubs_see_it_at_once(self):
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.move(tid, "Done")
+        self.hanging_gh("updateProjectV2ItemPosition")  # the first is slow between seeing the card and telling
+        first = subprocess.Popen([sys.executable, str(BIN)], env=self.env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        self.wait_for(self.hung_pids)
+        self.task()
+        first.wait(timeout=30)
+        self.assertEqual(len(self.done_events(tid)), 1)
+        self.assertFalse(self.run_file(tid).exists())
+
     def test_done_by_github_with_a_failing_cleanup_is_written_once_and_cleaned_up_later(self):
         tid = self.new("ok")
         self.task("start", tid)

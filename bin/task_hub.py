@@ -8609,12 +8609,16 @@ def sync(started_here=False):
             # GitHub moved it to Done (its "Item closed" workflow, about a second after the Issue closed), so no
             # set_status wrote the event. Once per run, as check_slow does: `task done` or the merge watch may have
             # written it already
-            if card and card["status"] == DONE and not any(
-                    e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "") for e in events_named(DONE)):
-                move_to_top(card)
-                to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
-                emit(t, DONE, pr=t.get("pr", ""))
-                delete_merged_branch(t)  # only when its PR was merged (its "Closes ..." closed the Issue)
+            if card and card["status"] == DONE:
+                with file_lock(MOVES / f"{t['id']}.lock", wait=True) as mine:  # noted_move's: one looks and tells at a time
+                    if not mine:  # (Windows) another process is long at it: the next check looks again
+                        continue
+                    if not any(e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "")
+                               for e in events_named(DONE)):
+                        move_to_top(card)
+                        to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
+                        emit(t, DONE, pr=t.get("pr", ""))
+                        delete_merged_branch(t)  # only when its PR was merged (its "Closes ..." closed the Issue)
             left = cleanup(t)
             if left and (started_here or left != t.get("cleanup")):  # what it kept: a watch says it once
                 lines.append(f"cleanup: task {t['id']}: {left}; trying again at the next check")
