@@ -2510,6 +2510,99 @@ class RemovalTest(ChangeCase):
         self.wait(c)
         self.wait_ended(c)
 
+    def relanded(self, again):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.commit("mate/pay", {"refund.py": READS_BOTH, "test/test_both.py": BOTH_TEST}, "Read both forms, second try")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        again()
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_the_second_try_reverted_too_holds_the_removal(self):
+        def again():
+            git = self.seed()
+            git("revert", "--no-edit", "HEAD")
+            git("push", "-q", "origin", "main")
+        self.relanded(again)
+
+    def test_the_second_try_taken_back_by_hand_holds_the_removal(self):
+        self.relanded(lambda: self.commit("mate/pay", {"refund.py": READS_OLD, "test/test_both.py": None}, "back"))
+
+    def by_github(self, tid):
+        """GitHub itself: the merge closes the Issue, and the Project's workflow moves its card to Done, before the next check."""
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(tid)["url"], "--merge"], env=self.env, check=True)
+        self.edit_db(lambda db: db["issues"][tid].update(state="CLOSED"))
+        self.move(tid, "Done")
+
+    def test_a_needed_removal_merged_on_github_is_told_when_github_moved_the_card(self):
+        n, cards, c = self.cleaning()
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.by_github(c)
+        out = self.look(3)
+        self.assertEqual(self.status(c), "Done")
+        self.assertEqual(len(self.marks(n, "gone")), 1, out + self.show(n))
+
+    def test_a_complete_change_closes_its_contract_when_github_moved_the_card(self):
+        n, cards, c = self.cleaning()
+        self.by_github(c)
+        out = self.look(3)
+        self.assertEqual(self.gh()["issues"][n]["state"], "CLOSED", out + self.show(n))
+
+    def test_a_change_of_their_own_with_that_number(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.newer_pr(cards["B mate/pay"], body="Closes mate/board#3\n\n<!-- task-hub change: checked 0123abcd -->")
+        out = self.task("change", "start", n)
+        self.assertEqual(self.status(cards["B mate/pay"]), "Done", out)
+
+    def test_a_word_about_a_after_clean_does_not_finish_c(self):
+        n, cards, c = self.cleaning()
+        self.commit("jyoka/app", {"order.py": GIVES_OLD, "test/test_both.py": None}, "back")
+        self.look()
+        self.says(n, "tanaka", "confirmed: jyoka/app")
+        self.look()
+        self.edit_db(lambda db: next(p for k, p in db["prs"].items() if k.endswith(f" task/{c}")).update(state="CLOSED"))
+        self.task("done", c)
+        self.edited_on_github()
+        self.assertNotIn("state: complete", self.show(n))
+
+    def test_a_fix_thrown_away_but_for_its_renamed_test(self):
+        both = BOTH_TEST.replace("refund import", "both import")
+        self.script({**self.scripted, "B mate/pay": {"files": {"both.py": READS_BOTH, "test/test_both.py": both}}})
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        old = TEST.format(name="Refund", body=f"        self.assertEqual(cents({OLD}), 1250)\n")
+        self.commit("mate/pay", {"both.py": None, "test/test_both.py": None, "test/test_refund.py": old}, "simpler")
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_second_try_with_other_work_in_its_file_taken_back(self):
+        """The file is not as it was before the fix, since somebody changed it for another reason meanwhile."""
+        def again():
+            git = self.seed()
+            tried = git("rev-parse", "HEAD")
+            self.commit("mate/pay", {"refund.py": "# money\n" + READS_BOTH}, "a note")
+            self.commit("mate/pay", {"refund.py": "# money\n" + READS_OLD, "test/test_both.py": None},
+                        f'Revert "Read both forms, second try"\n\nThis reverts commit {tried}.')
+        self.relanded(again)
+
+    def test_a_third_yes_stands(self):
+        n = []
+        def again():
+            self.commit("mate/pay", {"refund.py": READS_OLD, "test/test_both.py": None}, "back")
+        said = self.says
+        self.says = lambda number, *a: (n.append(number), said(number, *a))
+        self.relanded(again)
+        self.commit("mate/pay", {"refund.py": READS_BOTH, "test/test_both.py": BOTH_TEST}, "third try")
+        self.says(n[0], "tanaka", "confirmed: mate/pay")
+        self.task("change", "clean", n[0], "--unused", "x")
+
+    def test_a_removal_closed_without_a_merge_is_not_told_as_gone(self):
+        n, cards, c = self.cleaning()
+        self.edit_db(lambda db: (db["issues"][c].update(state="CLOSED"),
+                                 next(p for k, p in db["prs"].items() if k.endswith(f" task/{c}")).update(state="CLOSED")))
+        self.move(c, "Done")
+        self.look(2)
+        self.assertEqual((self.gh()["issues"][n]["state"], self.marks(n, "gone")), ("OPEN", []))
+
 
 if __name__ == "__main__":
     unittest.main()

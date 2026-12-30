@@ -1115,7 +1115,9 @@ sequenceDiagram
 - `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark`、マージ先は REST の
   `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます(PR が既定のブランチの
   どこから始まるかは `merged_from`)。数えられない PR は、
-  そのあとに `confirmed:` があるときだけ数えます(`Change.decided`)
+  そのあとに `confirmed:` があるときだけ数えます(`Change.confirmed`)
+- `change_removed`: C が Done になったとき、PR がマージ済みなら約束の Issue を閉じます。古い形がまだ要る相手がいれば、閉じずに
+  `gone` を書いて知らせます。`close_merged` と、GitHub が先に Done へ動かしたカードを片付ける `sync` が呼びます
 - `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、`removal_held` が見ます
 - `removal_held`: C を push やマージしてはいけない理由。C の実行の終わり(`change_finish`)と、マージの前(`never_merged` の
   `sure`)が見ます

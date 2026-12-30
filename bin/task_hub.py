@@ -7482,15 +7482,27 @@ def close_merged(t, pull=None):
     set_status(t, DONE)
     delete_merged_branch(t, pull)
     cleanup(t)
-    if t.get("part") == "C" and t.get("contract"):
-        change = read_change(t["contract"].partition("@")[0])
-        left = "" if change.closed else removal_held(change)
-        if left and UNREAD not in left:  # merged by hand all the same: its owner must know, and the contract stays open
-            change_comment(change, "gone", [change.version], f"{t.get('pr') or 'The PR of C'} was merged, but {left}. What reads the "
-                           "old form there may break: talk to them, or revert that PR.")
-            emit({"id": change.id, "title": change.goal}, "change", reason=f"the old form was removed, but {left}")
-        elif not change.closed and change_merge(change, "C")[0]:  # the old form is gone: nothing is left to do
-            gh("issue", "close", change.id, "--repo", board()["issues"])
+    change_removed(t)
+
+
+def change_removed(t):
+    """C is Done: when its PR was merged, nothing is left to do and the contract closes, unless a team still needs the old
+    form (merged by hand all the same). Its owner must know that, and the contract stays open."""
+    if t.get("part") != "C" or not t.get("contract"):
+        return
+    change = read_change(t["contract"].partition("@")[0])
+    pull = None if change.closed or (change.last("clean", "gone") or [""])[0] == "gone" else change_pull(change, "C", t["id"])
+    if not pull or not (pull.get("merged") or pull.get("merged_at")):
+        return
+    if left := removal_held(change):
+        if UNREAD in left:
+            left = f"whether anybody still needs the old form is not known: {left.partition(': ')[2]}"
+        change_comment(change, "gone", [change.version], f"{pull.get('html_url') or 'The PR of C'} was merged, but {left}. What reads "
+                       "the old form there may break: talk to them, or revert that PR. This Issue stays open: close it once "
+                       "that is settled.")
+        emit({"id": change.id, "title": change.goal}, "change", reason=f"the old form was removed, but {left}")
+    elif change_merge(change, "C")[0]:
+        gh("issue", "close", change.id, "--repo", board()["issues"])
 
 
 def merge_queue(open_, settings, lines, changed, errors):
@@ -9008,6 +9020,12 @@ def sync(started_here=False):
                         continue
                     if not any(e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "")
                                for e in events_named(DONE)):
+                        try:
+                            change_removed({**card, "pr": t.get("pr", "")})
+                        except RuntimeError as e:
+                            errors.append({"id": t["id"], "error": str(e)})
+                            if isinstance(e, GitHubAway):  # the next check does all of this
+                                continue
                         move_to_top(card)
                         to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
                         emit(t, DONE, pr=t.get("pr", ""))
@@ -12034,10 +12052,13 @@ class Change:
 
     def confirmed(self, part, repo):
         """Which comment says `confirmed:` about the PR of that part, -1 for none. A and C are in one repo: what was said
-        before `task change clean` is about A."""
+        before `task change clean` is about A, and so is everything once A was found reverted after it."""
         at = self.decided("confirmed", "owner", "tie-break")[0].get(repo.lower(), -1)
-        cleans = [n for n, c in enumerate(self.comments) for kind, _, mark in self.marks if mark is c and kind == "clean"]
-        return at if part != "C" or cleans and at > cleans[-1] else -1
+        if part != "C":
+            return at
+        about = [(n, kind) for n, c in enumerate(self.comments) for kind, words, mark in self.marks
+                 if mark is c and (kind == "clean" or kind == "reverted" and words[:1] == [self.cards.get("A")])]
+        return at if about and about[-1][1] == "clean" and at > about[-1][0] else -1
 
     def not_taken(self, what, repo, *people):
         """What to add for those people when one of them wrote that line in another way, "" when none did: passed over
@@ -12644,7 +12665,8 @@ def change_pull(change, part, number):
                          "&direction=desc&per_page=30") or []
     closes = lambda p: re.findall(r"(?i)\bcloses ([\w.-]+/[\w.-]+#\d+)\b", p.get("body") or "")
     card = f"{board_config()[2]}#{number}".lower()
-    mine = [p for p in prs if card in map(str.lower, closes(p)) or checked_for(p)]
+    versions = {change.version, *(words[0] for kind, words, _ in change.marks if kind == "start" and words)}
+    mine = [p for p in prs if card in map(str.lower, closes(p)) or checked_for(p) in versions]
     if not mine and prs:  # its people may have written the text anew
         me = signed_in().lower()
         mine = [p for p in prs if ((p.get("user") or {}).get("login") or "").lower() == me and not closes(p)]
@@ -12670,22 +12692,23 @@ def change_merge(change, part, deep=False):
         return looked >= 0, "" if looked >= 0 else "was closed without a merged PR"
     base = pull.get("base") or {}
     into, default, sha = base.get("ref") or "", (base.get("repo") or {}).get("default_branch") or "", pull.get("merge_commit_sha") or ""
-    said = lambda: max(((n, words[2:]) for n, c in enumerate(change.comments) for kind, words, mark in change.marks
-                        if mark is c and kind == "reverted" and words[:2] == [number, sha[:12]]), default=(None, []))
+    said = lambda: max((n for n, c in enumerate(change.comments) for kind, words, mark in change.marks
+                        if mark is c and kind == "reverted" and words[:2] == [number, sha[:12]]), default=-1)
     # one that is noted and not looked at yet needs no other look; after a confirmation it may have been reverted again
-    if deep and into == default and (said()[0] is None or looked > said()[0]):
+    if deep and into == default and (said() < 0 or looked > said()):
         try:
-            why, commit = change_reverted(repo, pull)
+            why, commit = change_reverted(repo, pull, {
+                w for kind, words, _ in change.marks if kind == "reverted" and words[:2] == [number, sha[:12]] for w in words[2:]})
         except RuntimeError as e:
             return False, f"was merged, and whether it was reverted since {UNREAD}: {one_line(str(e))}"
-        if why and said()[1] != [commit]:
+        if why:
             change_comment(change, "reverted", [number, sha[:12], commit],
                            f"{pull.get('html_url') or repo} was merged and reverted since: {why}. No card of another team starts, "
                            f"and the old form stays. Talk to {change_contact(change, part) or 'them'}.")
-    reverted, old = said()[0], checked_for(pull)
-    if looked > (-1 if reverted is None else reverted):
+    reverted, old = said(), checked_for(pull)
+    if looked > reverted:
         return True, ""
-    if reverted is not None:
+    if reverted >= 0:
         return False, "was merged, and reverted since" + exit_
     if into != default:
         return False, f"was merged into `{one_line(into)}`, not into `{one_line(default)}`" + exit_
@@ -12715,18 +12738,19 @@ def merged_from(repo_dir, pull, sha):
         first = before[0]
 
 
-def change_reverted(repo, pull):
+def change_reverted(repo, pull, known=()):
     """(why the merged PR is no longer in its repo's default branch, the commit that shows it), "" twice when it is: a
     later commit says that it reverts it, in git's words or GitHub's, or nothing is left of what it changed. Seen from
-    the repo itself, so it needs one `git fetch` and no call of GitHub's API. A fix taken back in part, by a commit that
-    does not say so, is not seen."""
+    the repo itself, so it needs one `git fetch` and no call of GitHub's API. known: the commits that a person was told of
+    and said yes after; only what came since counts, also a second try that was reverted too. A fix taken back in part, by
+    a commit that does not say so, is not seen."""
     repo_dir, sha = ensure_clone(repo), pull.get("merge_commit_sha") or ""
     ref = base_ref({}, repo_dir)
     git_ = lambda *a: git_shared(repo_dir, *a, check=True).stdout
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or git_shared(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}").returncode:
         raise RuntimeError(f"its merge commit {sha[:12]} is not in the clone")
     if git_shared(repo_dir, "merge-base", "--is-ancestor", sha, ref).returncode:
-        return f"{sha[:12]} is no longer in {ref.partition('/')[2]}", "gone"
+        return ("", "") if "gone" in known else (f"{sha[:12]} is no longer in {ref.partition('/')[2]}", "gone")
     before = merged_from(repo_dir, pull, sha)
     own = {sha, *git_("rev-list", f"{before}..{sha}").split()}
     since, numbers = [], {str(pull.get("number") or ""): [sha]}  # of the commits since, newest first; by PR number
@@ -12751,22 +12775,30 @@ def change_reverted(repo, pull):
         if hit(chain, said):
             chain.add(commit)
             last = commit
+    paths = [p for p in git_("diff", "--name-only", "--no-renames", "-z", before, sha).split("\0") if p]
+    place = {commit: n for n, (commit, _) in enumerate(since)}
+    told = min((n for commit, n in place.items() if commit[:12] in known), default=0)  # what is before it is newer
+    again = lambda said: any(n < told and hit([c], said) and set(paths) & set(
+        git_("diff", "--name-only", "--no-renames", "-z", f"{c}^1", c).split("\0")) for c, n in place.items())
     undone = []
     for commit, said in reverts:
         if hit([commit], undone):
             continue  # a revert that was reverted itself
         undone += said
-        if hit(own, said):
+        if hit(own, said) and last[:12] not in known:
             return f"{commit[:12]} says so", last[:12]
-    paths = [p for p in git_("diff", "--name-only", "--no-renames", "-z", before, sha).split("\0") if p]
+        if place[commit] < told and again(said):
+            return f"{commit[:12]} takes back what came after the first revert", commit[:12]
     named = lambda some: ("--", *(f":(top,literal){p}" for p in some))
     same = lambda some: git_shared(repo_dir, "diff", "--quiet", before, ref, *named(some)).returncode == 0
     if paths and all(same(paths[n:n + 200]) for n in range(0, len(paths), 200)):
         new = git_("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", before, sha).split("\0")
         moved = git_("diff", "--name-status", "-M", "--diff-filter=R", "-z", sha, ref).split("\0")[1::3]
-        if set(paths) <= set(new) and set(paths) & set(moved):
-            return "", ""  # it only added files, and they have other names now
-        return "every file it changed is as it was before", git_("log", "-1", "--format=%H", ref, *named(paths[:200])).strip()[:12]
+        if set(paths) <= set(new) and set(paths) <= set(moved):
+            return "", ""  # it only added files, and they all have other names now
+        commit = git_("log", "-1", "--format=%H", ref, *named(paths[:200])).strip()[:12]
+        if commit not in known:
+            return "every file it changed is as it was before", commit
     return "", ""
 
 
