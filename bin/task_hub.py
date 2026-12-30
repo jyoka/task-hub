@@ -8162,6 +8162,14 @@ def ci_verdict(runs):
     return "green", list(latest.values())
 
 
+def unfinished(runs):
+    """The workflows whose newest run of these (one commit's, newest first) has not ended."""
+    latest = {}
+    for r in runs:
+        latest.setdefault(r.get("workflowName") or "?", r)
+    return [r for r in latest.values() if r.get("status") != "completed"]
+
+
 def new_failures(red, history, no_runner=lambda r: False):
     """(the red workflows that were not already failing before the merge, those still to be seen there).
     history: the runs of each commit before the merge, newest first, the nearest commit first; read only as far as
@@ -8287,9 +8295,12 @@ def watch_step(w, settings):
     if not new and stalled:
         return base_no_runner(w, stalled, every, waited < limit)
     if not new:
+        rest = unfinished(every)
+        if rest and waited < limit:  # one of them can still fail anew
+            return f"waiting for the rest of the {w['base']} CI of its merge: {workflow_names(rest)}"
         watch_drop(w)
-        return (f"{w['base']} CI failed after its merge, but {workflow_names(runs)} "
-                "failed before it too: not reverted")
+        return (f"{w['base']} CI failed after its merge, but {workflow_names(runs)} failed before it too: not reverted"
+                + (f"; {workflow_names(rest)} did not finish in {limit // 60} min" if rest else ""))
     return revert_merge(w, new)
 
 
@@ -8319,9 +8330,9 @@ def base_no_runner(w, stalled, every, in_time):
                  reason=f"GitHub had no runner for the {base} CI ({names}) after merging {w['pr']}; {again}")
             return f"GitHub had no runner for the {base} CI of its merge ({names}); {again}"
     gone = {r.get("workflowName") for r in stalled}
-    rest = [r for r in every if r.get("workflowName") not in gone]
-    if rest and in_time and ci_verdict(rest)[0] == "pending":  # another workflow can still fail: judge that one first
-        return f"waiting for the other {base} CI of its merge: {workflow_names(ci_verdict(rest)[1])}"
+    rest = unfinished([r for r in every if r.get("workflowName") not in gone])
+    if rest and in_time:  # another workflow can still fail: judge that one first
+        return f"waiting for the other {base} CI of its merge: {workflow_names(rest)}"
     reason = (f"GitHub had no runner for the {base} CI ({names}) after merging {w['pr']}, {why}: "
               f"{', '.join(r.get('url') or '?' for r in stalled)}; not reverted, and {base} is not checked")
     watch_drop(w)

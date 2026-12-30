@@ -12501,6 +12501,28 @@ sys.exit(code)
         self.assertNotIn("reverted", [e["event"] for e in self.events_of(tid)])
         self.assertNotIn("paused[", self.task("merge"))
 
+    def test_a_workflow_red_before_the_merge_does_not_hide_one_that_fails_later(self):
+        # lint, red already, finished first: the merge was no longer watched, and the new failure never reverted
+        old = [("lint", "failure"), ("test", "success"), ("docs", "failure")]
+        for how in ("fails", "never ends"):
+            with self.subTest(how):
+                self.queue_on()
+                tid, sha, parent = self.merged_by_queue(how.split()[0])
+                before = [(parent, *run) for run in old]
+                self.ci_runs((sha, "lint", "failure"), (sha, "test", None), (sha, "docs", None), *before)
+                self.assertIn("waiting for the rest of the main CI of its merge: test, docs", self.task())
+                if how == "fails":  # and a new failure is not waited for
+                    self.ci_runs((sha, "lint", "failure"), (sha, "test", "failure"), (sha, "docs", None), *before)
+                    self.assertIn("opened the revert PR", self.task())
+                    self.task("merge", "--resume", "jyoka/app")
+                    continue
+                q = self.merge_state()
+                q["watch"][0]["since"] = "2026-01-01T00:00:00Z"  # past ci_minutes
+                self.save_merge_state(q)
+                self.assertIn("lint failed before it too: not reverted; test, docs did not finish in 60 min", self.task())
+                self.assertEqual(self.merge_state()["watch"], [])
+                self.assertEqual(len(self.revert_prs()), 1)
+
     def test_a_cancelled_run_is_never_green_and_the_commit_before_it_is_read_instead(self):
         self.queue_on()
         tid, sha, parent = self.merged_by_queue()

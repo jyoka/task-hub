@@ -926,7 +926,8 @@ stateDiagram-v2
 - `new_failures` は落ちたワークフローを、マージコミットの 1 つ目の親から `git rev-list --first-parent --max-count=10`
   (`CI_LOOKBACK`)でたどったコミットの実行と、近い順に比べます。そのワークフローが動いていない、`cancelled`、`skipped`、runner が付かなかった
   のコミットは飛ばし、最初に `CI_PASSED` なら新しく落ちた、`CI_FAILED` なら外し、動いているなら待ちます(`ci_minutes` を
-  過ぎたら新しく落ちたと数える)。どのコミットでも分からなければ新しく落ちたと数えます。`gh run list --commit` は
+  過ぎたら新しく落ちたと数える)。新しく落ちたものがなくても、同じコミットのほかのワークフローが終わるまで(`unfinished`。
+  `ci_minutes` まで)watch から外しません。前から赤いものが先に終わり、あとから別のものが落ちることがあるからです。どのコミットでも分からなければ新しく落ちたと数えます。`gh run list --commit` は
   要るところまでしか呼びません
 - `revert_merge` はまず `gh pr list --head task-hub/revert-<sha の 12 文字>` で PR を探し、なければ(ブランチもまだ
   なければ `push_revert` で、`DATA/worktrees/revert-<sha>` の一時的な worktree に `origin/<base>` を detach で出し、
@@ -1831,6 +1832,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_run_that_died_as_its_review_began_is_resumed_unless_someone_committed_since`)
 68. 再開を数えてから、その実行が始まる前に同期が落ちても、再開を使い切ったことにはならない。もう 1 回だけ始める
     (`test_a_resume_cut_short_before_its_run_began_is_made_once_more_and_not_counted_again`)
+69. 前から落ちているワークフローが先に終わっても、同じマージのほかのワークフローが新しく落ちれば戻す
+    (`test_a_workflow_red_before_the_merge_does_not_hide_one_that_fails_later`)
 
 ## 10. テストの仕組み
 
