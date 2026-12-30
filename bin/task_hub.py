@@ -4160,26 +4160,42 @@ def hold_snapshot(t):
     return t["snap"].split()
 
 
-def release_snapshot(t, snap):
-    """restore, then forget the snapshot; True if the helper had changed the worktree."""
-    edited = restore(Path(t["worktree"]), snap)
+def release_snapshot(t, snap, say):
+    """restore, then forget the snapshot: (whether the helper had changed the worktree, where what was undone is kept,
+    "" when nothing was). A person may have worked in the worktree meanwhile, and git cannot tell that from what the
+    helper did: whatever changed stays on a branch of the clone first. When it cannot be kept, nothing is undone: it
+    raises, and the snapshot stays for undo_helper."""
+    wt = Path(t["worktree"])
+    edited, kept = changed_since(wt, snap), ""
+    if snapshot(t, wt) != tuple(snap):
+        name = keep_worktree(t, wt, "a read-only helper")
+        kept = f"branch {name} in {home(clone_dir(t['repo']))}"
+        said = f"undid what changed in {home(wt)} while an agent only read it; it is kept as {kept}"
+        say(f"== {said}")
+        if edited:  # new files alone are most often what its tests left: only the log says so
+            emit(t, "cleanup", action="kept", pr=t.get("pr", ""), branch=name, reason=said)
+    restore(wt, snap)
     t["snap"] = ""
     save_run(t)
-    return edited
+    return edited, kept
+
+
+def changed_since(wt, snap):
+    """Whether anything that reaches the PR's files changed since snap: edited, staged, deleted, a new staged file, or a
+    commit. New files nobody staged are leftovers of test runs, and no offence."""
+    tree, head = snap
+    return git_shared(wt, "rev-parse", "HEAD").stdout.strip() != head \
+        or git_shared(wt, "write-tree").stdout.strip() != tree \
+        or git_shared(wt, "diff", "--quiet").returncode != 0
 
 
 def restore(wt, snap):
-    """Put the worktree back to `snap`; True if a read-only helper had changed it (reviewer, replanner).
-
-    A change is anything that reached the PR's files: edited, staged, deleted, a new staged file, or a commit.
-    New files it never staged are leftovers of test runs: removed, but not an offence. Ignored files stay.
-    """
+    """Put the worktree back to `snap`; True if a read-only helper had changed it (changed_since). New files go too;
+    ignored files stay."""
     tree, head = snap
-    moved = git_shared(wt, "rev-parse", "HEAD").stdout.strip() != head
-    edited = moved or git_shared(wt, "write-tree").stdout.strip() != tree \
-        or git_shared(wt, "diff", "--quiet").returncode != 0
+    edited = changed_since(wt, snap)
     if edited:
-        if moved:
+        if git_shared(wt, "rev-parse", "HEAD").stdout.strip() != head:
             git_shared(wt, "reset", "-q", "--soft", head, check=True)  # its commit never reaches the PR
         git_shared(wt, "read-tree", tree, check=True)
         git_shared(wt, "checkout-index", "-a", "-f", check=True)
@@ -5397,7 +5413,7 @@ def run_review(t, report, say, usage=None, state=None):
         try:
             snap = hold_snapshot(t)
             code = run_agent_process(reviewer, prompt, wt, say, label, usage, t)
-            return review_result(label, code, release_snapshot(t, snap), agent_file(wt / REVIEW_FILE))
+            return review_result(label, code, *release_snapshot(t, snap, say), agent_file(wt / REVIEW_FILE))
         finally:
             unhide_report(t)
             unhide_notes(t)
@@ -5443,12 +5459,14 @@ def review_by(mode, launch, t, goal, report, diff, sent=(), comments="", readine
     return result
 
 
-def review_result(label, code, edited, text):
-    """One reviewer launch's ReviewResult: blocked when it changed files (edited) or wrote no REVIEW_FILE (text None)."""
+def review_result(label, code, edited, kept, text):
+    """One reviewer launch's ReviewResult: blocked when it changed files (edited; kept: where they are now) or wrote no
+    REVIEW_FILE (text None)."""
     who = label[:1].upper() + label[1:]
     if edited:
         return ReviewResult(f"## Verdict\n\nblocked\n\n## Review\n\n{who} changed files; its edits were undone. "
-                            "Reviewers must only inspect the worktree.")
+                            "Reviewers must only inspect the worktree."
+                            + (f" If you changed something there meanwhile, it is kept with them: {kept}." if kept else ""))
     if text is None:
         return ReviewResult(f"## Verdict\n\nblocked\n\n## Review\n\n{who} exited {code} without writing {REVIEW_FILE}.")
     return ReviewResult(text)
@@ -5693,7 +5711,7 @@ def run_replan(t, report, say, usage=None):
     set_stage(t, "replanning")
     snap = hold_snapshot(t)
     code = run_agent_process(name, build_replan_prompt(t, report), wt, say, "replanner", usage, t)
-    if release_snapshot(t, snap):
+    if release_snapshot(t, snap, say)[0]:
         say("== replanner changed files; its edits were undone and its result is ignored")
         return "ignored"
     text = agent_file(wt / REPLAN_FILE)
@@ -6229,7 +6247,7 @@ def cmd_review(a):
         shared_unlink(wt / REVIEW_FILE)
         snap = snapshot(t, wt)
         code = run_agent_process(reviewer, prompt, wt, say, label, usage)
-        return review_result(label, code, restore(wt, snap), agent_file(wt / REVIEW_FILE))
+        return review_result(label, code, restore(wt, snap), "", agent_file(wt / REVIEW_FILE))
     for s in INTERRUPTS:  # a closed pane or kill stops the reviewer too, as Ctrl-C does
         signal.signal(s, signal.default_int_handler)
     began, usage = time.time(), []
@@ -6456,7 +6474,7 @@ def run_task(t, say):
             except UsageLimit as e:  # the card is Blocked for the human already: only its new runs wait
                 record["replan"] = "limit"
                 if t.get("snap"):  # what it changed before it stopped
-                    release_snapshot(t, t["snap"].split())
+                    release_snapshot(t, t["snap"].split(), say)
                 say(f"== replanner: {e.agent}: {e.said}; not triaged")
                 if not isinstance(e, ChangeSpent):
                     until = max(e.reset, clock()) + datetime.timedelta(seconds=LIMIT_MARGIN)
