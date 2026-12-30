@@ -302,6 +302,7 @@ flowchart LR
   `cleanup` も、worktree を消す前に同じように止めます。差し込み口のないエージェント(codex、kiro)、Windows、
   `[sandbox] mode = user`(組み込みの pi のコマンドから `-e` を外す)では何も記録せず、今までどおりです
   ([durable-runs-comparison.md](../durable-runs-comparison.md) の「A でツールのコマンドを止める」)
+- Claude Code が 30 秒ごとに出す「道具がまだ動いている」の行(`is_heartbeat`)は、出力に数えません。道具が固まっていても出るためです。
 - `agent_process` はエージェントの出力を別のスレッドで読み、`task _run` の側で watchdog(`Watchdog`)を動かします。
   出力が `SILENT_SECONDS`(45 分)なく、かつエージェントの子孫(ppid をたどった先と、グループに残ったもの。エージェント自身と、
   `[sandbox] mode = user` の `sudo` は除く)が前の確認から CPU を使っていない(`ps -o time` の値もプロセスの顔ぶれも同じ)ときだけ、
@@ -402,9 +403,10 @@ sequenceDiagram
         else In progress で、プロセスが消えて、resumable でない
             S->>GH: コメント、Blocked(理由に、再開しなかったわけ)
         else In progress で、生きている
-            S->>L: check_slow(長引いたら slow を 1 回)
+            S->>L: check_slow(長引いたら slow。2 倍になるたびにもう一度)
         else In review、wait for merge
             S->>GH: PR がマージ済みか(REST)
+            S->>GH: tell_waiting(In review の PR が緑でない間だけ、5 分ごとに gh pr checks。reminder、checks failed)
             S->>GH: Issue を閉じる、Done、delete_merged_branch
         end
     end
@@ -680,7 +682,8 @@ sequenceDiagram
 `task show <番号>` も、カードをまずこの流れ(`max_age` は 90 秒)で探します。開いているカードにないとき(Done など)だけ、
 Done を含む全部のカードを GitHub から読みます。`get` を使うほかのコマンドは、いつも GitHub から全部を読みます。
 
-先頭の `decide today:` は `decide_lines` が作ります(`task` も同じ)。`events.jsonl` を読むだけで、GitHub は呼びません。
+先頭の `decide today:` は `decide_lines` が作ります(`task` も同じ)。`events.jsonl` と、長い実行(`long_line`)ではそのログの終わりを
+読むだけで、GitHub は呼びません。
 
 - 出すのは `StatusLifecycle.to_decide`(In review、Blocked)のカードです。`needs_user` と `needs_you:` は変えていません
 - 待ち時間は、カードのいちばん新しい Status の出来事(`newest_status_events`)が今の列と同じときだけ、その `time` から数えます。
@@ -1125,7 +1128,7 @@ sequenceDiagram
   そうなら `change_checks` はコマンドを動かさずに止めます。`task change allow` の印があるコミットは通します。
   `change_let_through` は、そのコミットの次の実行からエージェントを外し、`finishing` から始めます
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked や Ready のままマージ
-  された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
+  された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、開いている C の見直し(`change_removal`。10 分ごと)、断りと催促(`change_answers`)、上限の
   知らせ(`change_meter`)です。相手の返事をカードに書く `change_said` は `change_answers` の中です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
@@ -1146,6 +1149,7 @@ sequenceDiagram
 | `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging, error, only, cut}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`seen` は PR の先頭のコミットと、キューがそれを初めて見た時刻(`{sha, at}`)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`error` は同じ段の失敗が続いている間の、始まりと最後の時刻(`{since, last}`。4.8)、`only` はオートパイロットが入れた項目がマージしてよいコミットの一覧(なければ、空なら、どれでも。4.9)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
+| `state/tell.lock` | `file_lock`(中身は空) | 同じ | `tell_waiting` が `reminder`、`checks failed`、`checks passed` を出す直前に `events.jsonl` を読み直して書くあいだ持つ。2 つの task-hub が同じことを 2 回知らせないため |
 | `state/local-ci/<key>.json` | 起動の前は `local_ci_start`、あとは `task _local-ci` | `local_ci_result`、`local_ci_sweep`(読み終えたら消す) | `{key, mark, id, repo, pr, sha, base, command, seconds, worktree, log, started, pgid, leader}`、終わったら `result`(`passed` か `failed`)、`why`、`counts`、`tests`、`took` |
 | `state/local-ci.lock` | `local_ci_start`(動かす key を書く) | `local_ci_alive` | 1 台に 1 つの `task _local-ci` が、受け取った fd で終わるまで持つ |
 | `state/logs/local-ci-<id>.log` | `task _local-ci` | 人、`local_ci_read` | テストの出力。始めるたびに空にする |
@@ -1209,7 +1213,8 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
  "pr": "https://github.com/...", "reason": "...", "digest": {"verdict": "pass", "review": "...", "pr": "..."}}
 ```
 
-`event` は Status の名前(Backlog、Ready、In progress、In review、wait for merge、Blocked、Done)、`replan`、`slow`、
+`event` は Status の名前(Backlog、Ready、In progress、In review、wait for merge、Blocked、Done)、`replan`、`slow`(2 回目からは `again` に前の回数)、
+あなたを待っている `reminder`、レビュー待ちの PR の `checks failed`(`sha`、`checks`)と `checks passed`(既定の `[notify] events` には入れない)、
 予算を超えた `over budget`(`reason` に何がどの予算を超えたか)、
 再開の `resumed`(`stage` と `reason`。既定の `[notify] events` には入れない)、
 利用の上限で止まった `limit`(`agent`、`stage`、`until`、`reason` にエージェントの言った 1 行。カードの Blocked が通知されるので、
@@ -1945,6 +1950,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_an_edit_and_a_start_between_two_checks_stop_the_open_prs_all_the_same`、
     `test_7_silence_is_told_to_the_tie_break_person_and_is_no_yes`、
     `test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up`)
+80. `tests/fast.py` は、`tests/run.py` と同じテストを同じ条件で動かす。温めた Python で動かしたスクリプトの出力、終了コード、シグナル、
+    終わりの処理は `python3` と同じで、同じテストの続けて動かす `bin/task` は違う hash の種を持ち、`task_hub.py` が読まないサブモジュールは
+    読み込まれていない。後ろの実行と偽物のエージェントは、いつも本物の Python で起動する。失敗、時間切れ、途中で消えたテストは
+    失敗に数え、何台かに分けても 1 件も落とさない。1 件が書いた偽物は、ほかのテストに移らないか、実行ごと失敗になる(`test_fast.py`)
 
 ## 10. テストの仕組み
 
@@ -2011,6 +2020,17 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 - `python3 tests/run.py`: テストを 1 件ずつ別プロセスで 2 つずつ、低い優先度で動かす(約 8 分)。GitHub Actions の `macos` は
   `-j 4` で 4 つずつ(`windows` は `unittest` で 1 件ずつ)。全部のテストは 1 台に同時に 1 つ
   (一時ディレクトリの `task-hub-tests.lock`、持ち主の pid が死んでいれば取り直す)
+- `python3 tests/fast.py`: 同じテストを少ない CPU で動かす(試し中。必須のチェックは使わない)。`main` が温めた Python
+  (`fast_zygote.py`)をいくつか起動し、テストのファイルごとに `Nursery` を 1 つ fork する。`Nursery` はそのファイルだけを読み、
+  `run_all` が頼むテスト 1 件ごとに fork する。`serve_modules` が、`SERVED` の偽物の `#!` を `fast_stub.c` を cc でビルドしたものに替え、
+  `subprocess.run` で終わりまで待つ `bin/task` も温めた Python に渡す(`served_run`、`ask`)。通信は `/tmp/fast*/zygote<番号>` の
+  UNIX ソケットで、標準入出力の fd も渡し、`waitpid` の結果が返る。`Programs` は同じ中身の偽物を 1 つのファイルへの
+  ハードリンクにし(macOS の検査を 1 回にする)、終わりに中身を照合する。`git_first` はボードのテストだけに、xcrun を通さない git を
+  見せる。全部のテストのロックは `run.py` と同じものを取る。費用の内訳と届いていない所は [fast-tests.md](../fast-tests.md)
+- `.github/workflows/macos-fast.yml`: `fast.py` を Mac 4 台で動かす。`result` が `fast.py --check` で、全部のテストが 1 回ずつ動き、
+  決めた理由(Windows、Linux、Rex のない Mac)のほかで飛ばしたテストがないことを確かめる。必須ではない
+- `tests/faults.py`: `run.py` と `fast.py` の見つける力を比べる。`score` は種から作った隠した不具合、`past` は `tests/past_bugs.json` の
+  過去の不具合を、`/tmp` の使い捨ての clone に入れて動かす。macOS では `sandbox-exec` の中で動かす。テストではない
 - `tests/bench.py`: 弱い PC 向けの計測。使い捨ての HOME と偽物の `gh` で、1 度に 1 プロセスずつ動かす([benchmark.md](../benchmark.md))。テストではない
 - `tests/durable_bench.py`: 止まった実行の再開の A、B、C を、本物のエージェントとモデルで比べる実験。使い捨ての HOME、偽物の `gh`、手元の bare リポジトリで、
   同じ課題を同じ落とし方(T1〜T4 × K1〜K3)で 63 回動かし、1 回ごとに 1 行の JSON を残す([durable-runs-comparison.md](../durable-runs-comparison.md))。テストではない

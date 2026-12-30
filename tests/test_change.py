@@ -1608,11 +1608,36 @@ class DecideTest(ChangeCase):
             self.task()
         self.assertEqual(self.pr_of(c)["state"], "OPEN")
         self.assertIn("queue: empty", self.task("merge"))
-        self.assertEqual(self.status(c), "In review")
         self.assertIn("reverted since", self.task("merge", c, code=1))
         self.says(n, "tanaka", "confirmed: mate/pay")
         self.write_contract(n, self.body(n).replace("## Decide", "- mate/desk | yes | a.py:1 | @kei\n## Decide"))
         self.assertIn("mate/desk: yes, but it has no card", self.task("merge", c, code=1))
+
+    def test_an_open_removal_says_that_it_must_wait_when_somebody_needs_the_old_form_again(self):
+        """Without the merge queue a person merges it on GitHub, where task-hub is not asked."""
+        self.env["TASK_CHANGE_REMOVAL_SECONDS"] = "0.01"
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        c = cards["C"]
+        self.task("change", "clean", n, "--unused", "x")
+        self.assertEqual(self.wait(c), "In review")
+        self.wait_ended(c)
+        self.task()
+        self.assertEqual(self.status(c), "In review")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        said = lambda: [x["body"] for x in self.pr_of(c).get("comments", [])]
+        for _ in range(2):
+            self.edited_on_github()
+            self.task()
+            self.assertEqual(self.status(c), "Blocked")
+            self.assertEqual(len(said()), 1)
+        self.assertIn("Do not merge this now: the old form is still needed: mate/pay: the PR of #3 (B) was merged, and reverted since", said()[0])
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        for _ in range(2):
+            self.edited_on_github()
+            self.task()
+            self.assertEqual(self.status(c), "In review")
+            self.assertEqual(len(said()), 2)
+        self.assertIn("this may be merged", said()[1])
 
     def test_a_contract_that_cannot_be_read_for_a_moment_costs_no_place_in_the_queue(self):
         self.config(change=CONFIG + "[merge]\nqueue = on\n")

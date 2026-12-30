@@ -1995,8 +1995,9 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.st_status.read_text(), "ok ctrl,opt+s\n")
         self.assertIn("○ 11. Slackトリアージ: Slack のスレッドをコピーして ⌃⌥S で使えます", self.doctor(0))
 
-        # it never answers: after 30 seconds, the stop says what it waited for and how long
-        self.st_slow.unlink()
+    def test_slack_triage_key_that_never_answers_stops_after_30_seconds_and_says_what_it_waited_for(self):
+        # its own test, not the end of the one above: the two wait 11 and 30 real seconds, and can do so side by side
+        self.install()
         self.st_silent.touch()
         self.change_origin("slack-triage/hotkey/main.swift",
                            (REPO / "slack-triage/hotkey/main.swift").read_text() + "// changed\n")  # started again

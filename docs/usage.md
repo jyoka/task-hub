@@ -89,7 +89,7 @@ you/app.from = bob           ; このリポジトリのカードだけで聞く
 you/app = uv venv -q .venv && uv pip install -q -r requirements.txt --python .venv/bin/python
 
 [notify]
-events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback, change   ; 通知を出す出来事(これが既定)。空にすると出さない
+events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback, change   ; 通知を出す出来事(これが既定)。空にすると出さない
 ntfy =                    ; https://ntfy.sh/<トピック> を書くと、スマートフォンにも送る(既定は空)
 
 [digest]
@@ -399,8 +399,9 @@ C の PR がマージされると、約束の Issue は閉じます。
 
 A と全部の B がマージされるまで、`clean` は断ります。見るのは、今の Affects にある全部の相手です。あとから足した `yes` や
 `unchecked` の行も待ちます。同じことを、C が始まる直前、C の変更を push する前、`task merge` で C を入れるとき、マージキューが
-C をマージする直前にも確かめます。まだ古い形が要るなら、C はマージせずに In review へ戻します。GitHub の画面から手でマージする
-C は確かめられません。先に `task change show` を見てください。次の PR はマージ済みに数えません。
+C をマージする直前にも確かめます。C の PR が開いている間は 10 分ごとに見直し、また古い形が要るようになったら、カードを Blocked に
+して、PR に「まだマージしないで」と書きます。解決したら、それも書いて In review に戻します。GitHub の画面から手でマージする
+ときは、PR のコメントを先に見てください。task-hub はその操作を止められません。次の PR はマージ済みに数えません。
 
 - 今の版の前に確認したもの、確認を通っていないもの(途中で止まった A の draft など)、既定のブランチ以外にマージされたもの
 - マージのあとで取り消されたもの(revert)。見つけると約束の Issue に書き、ほかの相手のカードも始めません。
@@ -513,7 +514,7 @@ Ready のカードを自動で始めるには、herdr のペインで `task watc
 最後に確認した時刻も `task list` と `task` に出ます。止まっていそうなときは、そこと Kiro のステータスバーで分かります
 ([operations.md](operations.md#task-watch-が動いているかを見る))。
 
-In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)、予算を超えた実行(`over budget`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の
+In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)、あなたを 2 時間待っているカード(`reminder`)、レビュー待ちの間に落ちたチェック(`checks failed`)、予算を超えた実行(`over budget`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の
 通知、なければ macOS の通知。Rex のタブがあるタスクの Blocked と In review は [Rex の通知](rex.md#印と通知))。文面はタイトル、判定か理由、見てほしいこと、PR の URL で、LLM は使わないので
 費用はかかりません。知らせを受けるためだけに `/chief` を開いておく必要はなく、相談したいときに開けば足ります。
 
