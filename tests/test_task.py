@@ -10265,6 +10265,7 @@ esac""")
 
     def test_a_short_failure_of_github_at_the_end_of_a_run_does_not_block_the_finished_work(self):
         # each step of the end meets one failure that passes: the run does its end again, and nothing is there twice
+        self.env["TASK_FINISH_GIVE_UP_SECONDS"] = "60"  # on a busy machine one call alone can take the usual 2 seconds
         for match, said, after in (("pr create", "HTTP 502: Bad Gateway", False),
                                    ("issue comment", "read: connection reset by peer", True),
                                    (f"option-id O_{STATUS_OPTIONS.index('In review')}", "GraphQL: API rate limit exceeded for user ID 1.", True)):
