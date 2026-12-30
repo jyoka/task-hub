@@ -433,7 +433,7 @@ plist を書き換えたら、`bootout` してから `bootstrap` し直すと確
 「見え方と、手元に残るもの」と [operations.md](operations.md#実行の様子を見る) を参照)。通知は、実行が
 終わったプロセス自身が出します。herdr が動いていれば herdr の通知、動いていなければ macOS の通知
 (`osascript`)になるので、launchd から動かしていても In review や Blocked は届きます([operations.md](operations.md#通知llm-なし))。
-Rex で頼んだタスクの Blocked と In review は、Rex のアプリがつながっていれば Rex の通知になります([rex.md](rex.md#印と通知))。
+Rex のタブがあるタスクの Blocked と In review は、Rex のアプリがつながっていれば Rex の通知になります([rex.md](rex.md#印と通知))。
 
 **Rex のタブはどうなるか。** Rex のペインで登録したタスクは、launchd の `task watch` が始めても、登録した Rex のセッションに
 ログのタブが開きます。Rex が動いていなければ、`task watch` のログに warning が 1 行出て、バックグラウンドで動きます

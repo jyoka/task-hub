@@ -287,7 +287,7 @@ Ready のカードを自動で始めるには、herdr のペインで `task watc
 ([operations.md](operations.md#task-watch-が動いているかを見る))。
 
 In review、Blocked、replanner の仕分け、Done、長引いている実行(`slow`)、予算を超えた実行(`over budget`)は、task-hub 自身が通知で知らせます(herdr が動いていれば herdr の
-通知、なければ macOS の通知。Rex で頼んだタスクの Blocked と In review は [Rex の通知](rex.md#印と通知))。文面はタイトル、判定か理由、見てほしいこと、PR の URL で、LLM は使わないので
+通知、なければ macOS の通知。Rex のタブがあるタスクの Blocked と In review は [Rex の通知](rex.md#印と通知))。文面はタイトル、判定か理由、見てほしいこと、PR の URL で、LLM は使わないので
 費用はかかりません。知らせを受けるためだけに `/chief` を開いておく必要はなく、相談したいときに開けば足ります。
 
 ### In review の PR の読み方

@@ -17,7 +17,8 @@
   In review で終わったタブは自動で閉じます(出力は `task log <番号>` で読めます)。Blocked で終わったタブは、
   何が起きたかを見られるように残し、`task done <番号>` か PR のマージで閉じます。task-hub が閉じるのは、自分が
   作ったタブだけです(herdr が同じ id を別のタブに使い回していないか、名前で確かめてから閉じます)。
-- **Rex**: Rex のペインで頼んだタスクは、そのセッションにログを追うタブを開きます。タブは In review と Blocked でも残り、Done か次の開始で閉じます。
+- **Rex**: Rex のペインで頼んだタスクは、そのセッションにログを追うタブを開きます。頼んだ場所の記録がないタスク(スマートフォンや
+  ボードから作ったカードなど)も、Rex が動いていれば、herdr より先に Rex に開きます。タブは In review と Blocked でも残り、Done か次の開始で閉じます。
   実行はバックグラウンドなので、タブの Ctrl-C では止まりません。`task stop <番号>` で止めます([rex.md](rex.md))。
 - **herdr なしの場合**: `task log <番号>` で最後の 40 行を、`task log <番号> --full` ですべてを表示します。
 - **途中経過**: 組み込みのエージェント(claude、codex、pi、kiro)は、手順ごとに 1 行をログ(herdr のタブ、`task log`、
@@ -241,7 +242,7 @@ task-hub は出来事を書くその場で、同じ内容を通知として出�
 - 出し方: herdr が動いていれば `herdr notification show`(Blocked と replan は `--sound request`、ほかは
   `--sound done`)。herdr がなければ macOS の通知(`osascript` の `display notification`)、Windows のトースト、
   Linux の `notify-send`(Blocked と replan は `--urgency critical`)の順で、このマシンにあるもの。どれもなければ出しません。
-  Rex で頼んだタスクの Blocked と In review は、Rex のアプリが自分で通知します。そのときは、このマシンの通知を省きます([rex.md](rex.md#印と通知))
+  Rex のタブがあるタスクの Blocked と In review は、Rex のアプリが自分で通知します。そのときは、このマシンの通知を省きます([rex.md](rex.md#印と通知))
 - スマートフォンへ: `[notify] ntfy` を書くと、上のこのマシンの通知に**加えて**、同じ見出しと本文を
   [ntfy](https://ntfy.sh) のトピックにも送ります(下記)
 
