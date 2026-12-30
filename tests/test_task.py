@@ -3795,9 +3795,8 @@ wait
         self.assertEqual(self.agent_calls(), [])
         self.assertFalse((self.root / ".local/share/task-hub/worktrees" / tid).exists())
         why = self.comments(tid)[-1]
-        self.assertIn(f'agent "fake" is not ready: `{check} --quiet` exited 1', why)
-        self.assertIn("Not logged in: run login", why)
-        self.assertIn("token ***", why)  # the last lines, without the key's value
+        self.assertIn('agent "fake" is not ready: `[check] fake` exited 1: not logged in; run that command yourself', why)
+        self.assertNotIn("token", why)  # in task-hub's own words: nothing the check printed
         events = (self.root / ".local/state/task-hub/events.jsonl").read_text()
         self.assertIn("not ready", events)
         self.assertNotIn(secret, why + events)
@@ -3831,7 +3830,8 @@ wait
         said = [c for c in self.comments(tid) if c.startswith("<!-- task-hub agent -->")]
         self.assertEqual(len(said), 1)
         self.assertIn('fake is not ready, so other runs it ([runner] fallback): agent "fake" is not ready', said[0])
-        self.assertIn("OAuth session expired", said[0])
+        self.assertIn("`[check] fake` exited 1; run that command yourself to see why", said[0])
+        self.assertNotIn("OAuth session expired", said[0])
         self.assertEqual([e["event"] for e in self.events_of(tid) if e["event"] == "agent fallback"], ["agent fallback"])
         card = json.loads(self.task("show", tid, "--json"))["task"]
         self.assertIn(card["agent"], ("", "fake"))  # the next run tries the card's own agent first again
@@ -6923,14 +6923,14 @@ wait
         self.assertEqual(self.wait(tid), "Blocked")
         self.assertFalse(self.calls.exists())  # the agent never started
         reason = self.events_of(tid)[-1]["reason"]
-        self.assertEqual(reason, "not enough balance on openai ([balance] openai exited 3: insufficient_quota: "
-                                 "$0.00 left); add credit, then move the card to Ready again")
+        self.assertEqual(reason, f"not enough balance on openai ([balance] openai exited 3, see `task log {tid}`); "
+                                 "add credit, then move the card to Ready again")
         self.assertIn(reason, self.comments(tid)[-1])
         [record] = self.metrics(1)
         self.assertEqual((record["status"], record["blocked_by"]), ("Blocked", "balance"))
         log = self.task("log", tid, "--full")
         self.assertIn("== balance: openai: echo checking", log)
-        self.assertIn("\nchecking\n", log)
+        self.assertIn("\nchecking\ninsufficient_quota: $0.00 left\n", log)
 
     def test_a_paid_api_with_enough_balance_runs_as_usual(self):
         self.write_config("[balance]\nopenai = test -e .git && test -e README.md\n")
@@ -6945,6 +6945,82 @@ wait
         self.assertEqual(self.wait(tid), "Blocked")
         self.assertIn("[balance] has no openai command", self.events_of(tid)[-1]["reason"])
         self.assertFalse(self.calls.exists())
+
+    # what a provider's error, a request that failed and a script's own debug line look like with the key in them
+    LEAKY = """printf '%s\\n' "GET https://user:$K@api.example.com/v1/balance?key=$K failed" \\
+        "Authorization: Bearer $K" "{\\"error\\": {\\"message\\": \\"Incorrect API key provided: $K\\"}}"; exit 1"""
+
+    def everything_said(self, tid, *outs):
+        """All that task-hub wrote or printed about the card: its comments, the state files, the log, the screens."""
+        state = self.root / ".local/state/task-hub"
+        files = [f.read_text(errors="replace") for d in (state, self.root / ".local/share/task-hub/runs") if d.exists()
+                 for f in d.rglob("*") if f.is_file()]
+        return "\n".join([*self.comments(tid), *files, self.task("log", tid, "--full"),
+                          self.task("list"), self.task("show", tid), *outs])
+
+    def test_a_failed_balance_check_never_shows_the_key_it_used(self):
+        key = "fake" + "-key-from-the-repository-0123456789"  # the repository's own .env: task-hub never had it
+        script = self.root / "balance.sh"
+        script.write_text(f"#!/bin/sh\nK={key}\n{self.LEAKY}\n")
+        self.write_config(f"[balance]\nopenai = sh {script}\n")
+        tid = self.new_with_goal("Say hello. MODE:ok\n\n## Budget\n\n- paid api: openai\n")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        said = self.everything_said(tid, out)
+        self.assertIn(f"([balance] openai exited 1, see `task log {tid}`)", self.comments(tid)[-1])
+        self.assertNotIn(key, said)
+        self.assertNotIn("Incorrect API key", "\n".join(self.comments(tid)))  # none of it, a key or not
+        self.assertIn("Incorrect API key provided: ***", self.task("log", tid, "--full"))  # why, on this machine
+
+    def test_without_secrets_hides_keys_and_leaves_ordinary_lines_alone(self):
+        loader = importlib.machinery.SourceFileLoader("task_bin", str(TASK_HUB))
+        task = importlib.util.module_from_spec(importlib.util.spec_from_loader("task_bin", loader))
+        loader.exec_module(task)
+        task.pass_env = lambda: ["PLAIN_NAME", "SHORT"]
+        key = "fake" + "0123456789abcdef"
+        with unittest.mock.patch.dict(os.environ, {"PLAIN_NAME": key + "-exact", "SHORT": "on"}):
+            for line in (f"got {key}-exact back", f"https://me:{key}@example.com/x", f"GET /v1?api_key={key}&n=1",
+                         f"Authorization: Bearer {key}", f"curl -H 'authorization: {key}'", f"curl --token {key} x",
+                         f'{{"apiKey": "{key}"}}', f"OPENAI_API_KEY={key} python3 check.py", f"password = '{key}'",
+                         f"Incorrect API key provided: {key}.", f"left over: sk-proj-{key}", f"ghp_{key}"):
+                self.assertNotIn(key, task.without_secrets(line), line)
+                self.assertIn("***", task.without_secrets(line))
+            for line in ("insufficient_quota: $0.00 left", "turned on, 3M tokens left", "python3 scripts/check_key.py",
+                         "bearer authentication is missing", "! [rejected] HEAD -> task/1 (fetch first)",
+                         "error: failed to push some refs to 'https://github.com/jyoka/app'", "npm ci && npm test"):
+                self.assertEqual(task.without_secrets(line), line)
+
+    def test_a_failed_check_never_shows_a_key_from_its_output_or_its_command(self):
+        key = "fake" + "-key-from-a-login-file-0123456789"
+        script = self.root / "whoami.sh"
+        script.write_text(f"#!/bin/sh\nK={key}\n{self.LEAKY}\n")
+        self.write_config(f"\n[check]\nfake = sh {script} --api-key {key}\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertNotIn(key, self.everything_said(tid, out))
+        self.write_config(f"\n[check]\nfake = sh {script} --api-key {key}\n", fallback="other")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertNotIn(key, self.everything_said(tid, out))
+        self.write_config(f"\n[check]\nfake = {self.root}/gone-{key} whoami\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertIn("`[check] fake` could not run (No such file or directory)", self.comments(tid)[-1])
+        self.assertNotIn(key, self.everything_said(tid, out))
+
+    def test_a_hook_that_stops_the_commit_never_shows_the_key_it_found(self):
+        key = "sk-" + "fake-a-hook-found-0123456789"  # as a hook that looks for secrets prints it
+        hook = self.root / "pre-commit"
+        hook.write_text(f"#!/bin/sh\necho 'app.py:3: found {key}' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.write_config(f"\n[setup]\njyoka/app = cp {hook} \"$(git rev-parse --git-common-dir)/hooks/\"\n")
+        tid = self.new("ok")
+        out = self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.assertIn("app.py:3: found ***", self.comments(tid)[-1])  # what a person needs to fix it stays
+        self.assertNotIn(key, self.everything_said(tid, out))
 
     def test_a_balance_check_that_hangs_is_stopped_and_blocks_the_card(self):
         self.write_config("[balance]\nopenai = sleep 120 & sleep 120\n")
