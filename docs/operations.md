@@ -1090,3 +1090,9 @@ worktree と、clone の中のブランチ `task/<番号>` は、タスクが完
 
 worktree のフォルダを手で消してから始め直すと、GitHub のブランチから作り直します。push していなかったコミットは、clone の
 `kept/task/<番号>-<コミットの 7 文字>` のブランチに残ります(`cleanup` の出来事に名前が出ます)。要らなければ `git branch -D` で消せます。
+
+レビューの途中で実行が落ちたときも、`kept` の出来事が出ることがあります。
+
+- `undid what a review that died left ...`: reviewer の書き換えを戻しました。戻した分は、出来事にあるブランチで見られます
+- `... changed since a review of it died: kept as it is ...`: カードが Blocked になったあとに worktree が変わったので、何も
+  戻していません。reviewer の書き換えも残っているかもしれないので、PR の差分で確かめてください

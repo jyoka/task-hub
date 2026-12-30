@@ -203,6 +203,7 @@ classDiagram
 | `blockers`、`waits_for` | GitHub + 計算 | Blocked by のリンク、まだ始められない理由 |
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review で herdr のタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
+| `snap_left` | 手元(`runs/<id>.json`。`note_helper_edits` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
@@ -418,7 +419,7 @@ sequenceDiagram
     participant GH as GitHub
     participant H as 表示役(herdr、Rex)
     L->>L: check_sandbox([sandbox])、ready_agent(カードのエージェントの check_ready。失敗したら [runner] fallback を順に。<br/>t["agent"] を通ったものにする)、reviewer と replanner の check_ready
-    L->>G: ensure_clone、ensure_worktree(task/<id>。残った snap があれば restore で戻す)
+    L->>G: ensure_clone、ensure_worktree(task/<id>。残った snap があり、人が触っていなければ戻す)
     L->>L: copy_env_files([env])
     L->>GH: issue(本文、ラベル、前回のレポート)
     L->>L: write_rules(Goal の Rules → .claude/settings.local.json)
@@ -487,7 +488,7 @@ flowchart TB
 |---|---|
 | `preparing`、`setup` | 最初から(`[setup]` は何度動かしても同じ結果になる約束。プロンプトは作り直さない) |
 | `agent` | エージェントを再開のコマンドで起動。そのあとは今までどおり review、finish |
-| `review` | `snap` で worktree を戻し(`release_snapshot`)、`prompts/<id>-report.md` があればレポートを worktree に戻して(`unhide_report`)、reviewer を新しく起動。`review_attempt` が n なら n 回の差し戻しのあとのレビュー(差し戻しは増えない)。それまでの指摘と変更の行数は `prompts/<id>-review.json` から読む |
+| `review` | `snap` で worktree を戻し(`undo_helper`。戻した分は `kept/task/<id>-...` のブランチに残す)、`prompts/<id>-report.md` があればレポートを worktree に戻して(`unhide_report`)、reviewer を新しく起動。`review_attempt` が n なら n 回の差し戻しのあとのレビュー(差し戻しは増えない)。それまでの指摘と変更の行数は `prompts/<id>-review.json` から読む |
 | `retry` | 差し戻しのプロンプト(`prompts/<id>-retry.md`)で、エージェントを再開のコマンドで起動。`review_attempt` はその差し戻しの番号。そのあと次のレビュー |
 | `finishing` | `prompts/<id>-finish.json`(`review_loop` の結果とエージェントの終了コード)で `finish` をもう一度。commit、push、PR は同じ結果になる。Issue の最後のレポートが「Resumed once」の行のほかは同じ本文なら、コメントを書かない |
 
@@ -1553,7 +1554,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | 上限で止まったときに GitHub に届かなかった | カードは In progress のまま。次の同期が、時刻の前ならコメントと Blocked、時刻のあとなら再開 |
 | 再開のコマンドが何もせずに失敗した(会話が見つからないなど) | 同じ再開の中で 1 回だけ `[agents]` のコマンド(新しいセッション)で起動し直す |
 | 出来事 `resumed`、metrics の失敗 | 無視する(実行とコマンドを止めない) |
-| reviewer か replanner の途中で `task _run` が落ちた(kill -9、クラッシュ) | worktree に書き換えが残る。reviewer なら、再開が `snap` で戻してからレビューし直す。再開しないとき(replanner、2 回目)は、記録の `snap` が残っているので、次の `launch` が `ensure_worktree` で `restore` してから始める |
+| reviewer か replanner の途中で `task _run` が落ちた(kill -9、クラッシュ) | worktree に書き換えが残る。reviewer なら、再開が `snap` で戻してからレビューし直す。再開しないとき(replanner、2 回目)は、次の確認が `note_helper_edits` で今の worktree を `snap_left` に書いてから Blocked にする。次の `launch` は、worktree がそのままなら `undo_helper` で戻す。変わっていれば(人のファイルかコミットがある)、何も戻さずに続け、`cleanup`(`kept`)で知らせる |
 | トリガーの GitHub の失敗 | `trigger_errors` に出し、ほかのリポジトリとトリガーは続ける。次は 5 分後 |
 | Project の id が古い | 書き込みが失敗したら `forget_board` で捨て、次は読み直す |
 | 手元のテスト(`local_ci`)の失敗 | テストが落ちた、時間切れ、始められない、のどれでも、カードもキューも止めず GitHub の CI を待つ。PR に結果を書けなければ、5 回試して使わない |
@@ -1568,7 +1569,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 ## 9. 守る約束(テストで確かめているもの)
 
 1. エージェントが git と GitHub を操作しなくても、PR の形式はコードで決まる
-2. reviewer と replanner の書き換えは結果に残らない。その途中で `task _run` が落ちても、次の実行が始める前に戻す
+2. reviewer と replanner の書き換えは結果に残らない。その途中で `task _run` が落ちても、次の実行が始める前に戻す(人が
+   触った worktree は戻さない。63)
 3. task-hub が動かす Status の遷移は `StatusLifecycle.transitions` の表と、design.md の図と一致する
 4. 生きている実行のあるタスクで、2 つ目の実行は始まらない。2 つの task-hub が同じカードを同時に始めても、実行は 1 つで、カードは Blocked にならない
 5. 変更の前に読み始めたボードは、変更のあとに表示されない
@@ -1789,6 +1791,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 62. Base branch を変えて始め直しても、フォルダを手で消した worktree を作り直しても、このマシンにしかない変更は消えない。前者は
     Blocked にしてわけを書き、後者はコミットを別のブランチに残す(`test_another_base_branch_never_costs_work_that_is_only_here`、
     `test_commits_of_a_worktree_deleted_by_hand_stay_on_a_branch_when_the_task_starts_again`)
+63. レビューの途中で落ちた実行のあと、人が worktree に足したファイルとコミットは、次の開始で消えない。戻すのは、人が
+    触っていない worktree だけで、戻した分もブランチに残る
+    (`test_what_a_person_did_in_the_worktree_of_a_review_that_died_is_kept`、
+    `test_only_the_reviewers_edits_in_the_worktree_are_undone_at_the_next_start_and_kept_on_a_branch`)
 
 ## 10. テストの仕組み
 

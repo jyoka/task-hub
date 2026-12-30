@@ -256,17 +256,18 @@ TRIGGER_SECONDS = float(os.environ.get("TASK_TRIGGER_SECONDS") or 300)  # `task 
 INSTALL_MANIFEST = STATE / "install-manifest.json"  # kiro/install.sh's record of the copies it owns
 EXTENSION_SEEN = STATE / "kiro-extension-seen"  # Kiro has had the board extension: once gone, the person removed it
 RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "workspace", "tab", "worktree", "log", "pr",
-            "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "review_attempt",
-            "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session", "session_role", "budget",
-            "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits", "resume_why", "comments_since",
-            "undelivered", "drafts", "withheld", "display", "stopping", "cleanup"]
+            "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "snap_left",
+            "review_attempt", "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session",
+            "session_role", "budget", "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits",
+            "resume_why", "comments_since", "undelivered", "drafts", "withheld", "display", "stopping", "cleanup"]
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
 # link: the team's Issue (`task share`) as launch read it, so finish adds its Closes without asking GitHub again.
 # agent_pid, agent_started: the agent running now (its own process group, agent_process), so what is left of it can be
 # stopped. head: HEAD before the agent's launch. snap: `<tree> <HEAD>` while a reviewer or replanner runs, so a run
-# that dies before restore leaves the next launch something to restore. review_attempt: which review is running
+# that dies before restore leaves the next launch something to restore. snap_left: the worktree as that helper left it,
+# in the same form, noted when the card became the human's (note_helper_edits). review_attempt: which review is running
 # (0 to [runner] review_retries), and during a retry that retry's number (review_loop).
 # interrupted: why the run or its agent last stopped (SIGHUP, SIGTERM, SIGINT, "the agent was killed (SIGKILL)",
 # "silent" when the Watchdog stopped the agent, "the run process is gone"). resumes: how often this run was resumed
@@ -290,9 +291,9 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # did, so a second `task stop` does not cut that short. Empty again when another agent of the run (a replanner) or a
 # conflict fix starts
 # cleanup: why cleanup kept the task's worktree and branch (unsaved_work), or REMOVING once it began to remove them
-RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "review_attempt", "interrupted", "resumes", "resumed",
-             "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until", "limit_agent",
-             "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
+RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "snap_left", "review_attempt", "interrupted", "resumes",
+             "resumed", "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until",
+             "limit_agent", "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
 MAX_RESUMES = 1  # a run that stops unexpectedly is resumed this often, then Blocked (decision 7); no setting
 RESUME_STAGES = ("preparing", "setup", "agent", "review", "retry", "finishing")  # the stages a run can go on from
 LIMITS = STATE / "limits"  # <agent>.json: until when that agent's usage limit holds back its runs (note_limit)
@@ -3287,8 +3288,8 @@ def ensure_worktree(t):
             t["worktree"] = str(wt)
             save_run(t)
         if first.get("snap"):  # the last run died while a reviewer or replanner had the worktree: undo its edits
-            restore(wt, first["snap"].split())
-            save_run({**first, "snap": ""})
+            undo_helper({**t, "snap": first["snap"], "snap_left": first.get("snap_left") or "unknown"}, wt)
+            save_run({**first, "snap": "", "snap_left": ""})
     repo_dir = ensure_clone(t["repo"])
     if first.get("branch") and first.get("base", "") != t.get("base", ""):
         if git_shared(repo_dir, "rev-parse", "--verify", "-q", f"origin/task/{t['id']}").returncode == 0:
@@ -3997,6 +3998,51 @@ def restore(wt, snap):
         # and a tracked file whose name on disk is in the other Unicode form (stage_all left that name out): put back
         git_shared(wt, "checkout-index", "-a", "-f", check=True)
     return edited
+
+
+def worktree_state(t, wt):
+    """snapshot as one string, as the run record keeps it; "" when git cannot make one (a merge half done)."""
+    try:
+        return " ".join(snapshot(t, wt))
+    except RuntimeError:
+        return ""
+
+
+def undo_helper(t, wt):
+    """restore after a run that died while a reviewer or replanner had the worktree: what it did, or "" when nothing
+    had changed. A worktree that changed since the card became the human's (snap_left) is kept as it is: theirs cannot
+    be told from the helper's. What is undone stays on a branch of the clone: until the first check after the run
+    died, no one saw whether a person changed something there too."""
+    state, snap = worktree_state(t, wt), t["snap"].split()
+    if state == t["snap"]:
+        return ""
+    if not state or t.get("snap_left") and state != t["snap_left"]:
+        said = f"the worktree {home(wt)} changed since a review of it died: kept as it is, and the next run goes on " \
+               "from it. Look in the PR for changes the reviewer made"
+    else:
+        left = state.split()
+        commit = git_shared(wt, "commit-tree", left[0], "-p", left[1], "-m",
+                            f"task {t['id']}: undone by task-hub after a review that died", check=True).stdout.strip()
+        name = f"kept/task/{t['id']}-{commit[:7]}"
+        git_shared(wt, "branch", "-f", "--no-track", name, commit, check=True)
+        said = f"undid what a review that died left in {home(wt)}; it is kept as branch {name} in " \
+               f"{home(clone_dir(t['repo']))}"
+        restore(wt, snap)
+    emit(t, "cleanup", action="kept", pr=t.get("pr", ""), reason=said)
+    return said
+
+
+def note_helper_edits(t):
+    """The run died while a reviewer or replanner had the worktree, and the card is the human's now: note what that
+    helper left there (snap_left), so that the next launch undoes that and nothing done since (ensure_worktree)."""
+    with launch_lock(t["id"]) as mine:
+        run_ = {**t, **load_run(t["id"])}
+        wt = Path(run_.get("worktree") or "/nonexistent")
+        if not mine or not run_.get("snap") or run_.get("snap_left") or alive(run_) or not (wt / ".git").exists():
+            return
+        stop_left_agent(run_)
+        left = worktree_state(run_, wt)
+        save_run({**run_, **({"snap": ""} if left == run_["snap"] else {"snap_left": left or "unknown"})})
 
 
 def claude_projects():
@@ -6116,8 +6162,11 @@ def run_task(t, say):
     else:  # the agent's exit code is gone with the run that was cut short: its report is what counts
         code = 0
         if stage == "review" and t.get("snap"):  # the reviewer may have changed the worktree before it was cut short
-            if release_snapshot(t, t["snap"].split()):
-                say("== the reviewer had changed files; its edits were undone")
+            said = undo_helper(t, wt)
+            t["snap"] = t["snap_left"] = ""
+            save_run(t)
+            if said:
+                say(f"== {said}")
     report = agent_file(wt / REPORT_FILE) or ""
     review, review_blocked = "", ""
     try:
@@ -8462,6 +8511,7 @@ def sync(started_here=False):
                                 continue
                             except (RuntimeError, OSError, ValueError) as e:  # blocked below, as a failed start
                                 why = f"could not resume it: {str(e)[:300]}"
+                note_helper_edits(t)  # before the card is the human's to work on
                 # a report the run could not deliver (GitHub was unreachable) is posted now
                 kept, held = Path(t.get("worktree") or "/nonexistent") / REPORT_FILE, held_report_file(t)
                 report = agent_file(kept) or (held.read_text() if held.exists() else "")  # held: died in a review
@@ -8474,6 +8524,8 @@ def sync(started_here=False):
                 shared_unlink(kept)
                 held.unlink(missing_ok=True)
                 set_status(t, BLOCKED, reason=reason)
+            elif before == BLOCKED and t.get("snap") and not t.get("snap_left"):  # it died in its replanner
+                note_helper_edits(t)
             elif before == IN_PROGRESS:  # alive: tell once if it runs much longer than usual
                 slow = check_slow(t)
                 if slow:

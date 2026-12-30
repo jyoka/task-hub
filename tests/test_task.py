@@ -7903,6 +7903,39 @@ esac""")
                                 capture_output=True, text=True).stdout
         self.assertEqual(pushed, "hello from mode ok\n")
 
+    def review_died_twice(self, mode="ok REVIEW=edithang"):
+        """A card whose run died in its review with its one resume used: Blocked. Its number and its worktree."""
+        self.write_config(reviewer=True)
+        tid = self.new(mode)
+        self.task("start", tid)
+        self.kill_run_during_review(tid)
+        self.run_file(tid).write_text(json.dumps({**self.run_state(tid), "resumes": "1"}))
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        return tid, Path(self.run_state(tid)["worktree"])
+
+    def test_what_a_person_did_in_the_worktree_of_a_review_that_died_is_kept(self):
+        # the next start took it all for the reviewer's edits and undid it, a commit included
+        tid, wt = self.review_died_twice()
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        self.git(wt, "add", "by-hand.txt")
+        self.git(wt, "commit", "-qm", "by hand", "--", "by-hand.txt")
+        (wt / "more.txt").write_text("not committed yet\n")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertIn("by hand", self.on_origin(f"task/{tid}", "log", "--format=%s"))
+        self.assertLessEqual({"by-hand.txt", "more.txt"}, set(self.origin_files(f"task/{tid}")))
+        self.assertIn("changed since a review of it died", self.kept_events(tid)[-1]["reason"])
+
+    def test_only_the_reviewers_edits_in_the_worktree_are_undone_at_the_next_start_and_kept_on_a_branch(self):
+        tid, wt = self.review_died_twice()
+        self.assertTrue((wt / "sneaky.txt").exists())
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.assertNotIn("sneaky.txt", self.origin_files(f"task/{tid}"))
+        name = re.search(r"kept/task/\S+", self.kept_events(tid)[-1]["reason"])[0]
+        self.assertEqual(self.git(self.root / self.CLONE_GIT, "show", f"{name}:sneaky.txt"), "added by the reviewer")
+
     def kill_run_during_review(self, tid):
         """kill -9 the run, then its reviewer (REVIEW=edithang), while the reviewer's edits are in the worktree."""
         hanging = self.root / "reviewer-hanging"
@@ -7919,11 +7952,15 @@ esac""")
         tid = self.new("ok REVIEW=edithang")
         self.task("start", tid)
         self.kill_run_during_review(tid)
+        (Path(self.run_state(tid)["worktree"]) / "by-hand.txt").write_text("hours of work\n")  # before the next check
         self.task()
         self.assertEqual(self.status(tid), "In progress")
         self.assertEqual(self.wait(tid), "In review")
         self.assertEqual(len(self.reviewer_calls()), 2)
         self.assertEqual(len(self.agent_calls()), 1)  # the agent's work was done: only the review again
+        self.assertNotIn("by-hand.txt", self.origin_files(f"task/{tid}"))
+        name = re.search(r"kept/task/\S+", self.kept_events(tid)[-1]["reason"])[0]
+        self.assertEqual(self.git(self.root / self.CLONE_GIT, "show", f"{name}:by-hand.txt"), "hours of work")
         bare = self.root / "origins" / "jyoka/app.git"
         readme = subprocess.run(["git", "-C", str(bare), "show", f"task/{tid}:README.md"],
                                 capture_output=True, text=True).stdout
