@@ -871,10 +871,12 @@ wait for merge、Blocked のカードだけ)です。
 - `[sandbox] mode = user` では、キューの git(`merge_worktree`、`merge_update`、`push_failed`、`fix_conflicts`、`cmd_fix`)も
   `git_shared` で専用ユーザーから動かし、push はそのユーザーのログインで行います。レポートと競合の印は `shared_read` で読み、
   `task _fix` の作業フォルダは `launch` と同じく worktree の外です(約束 14)
+- `cmd_fix` は、始める前からある git の管理外のファイル(`untracked`)を覚えます。人のものなので、だめだったときも消さず、
+  うまくいってもマージコミットに入れません(エージェントが `git add -A` していても外します)
 - `cmd_fix`(`fix_conflicts`)は `git merge --no-ff --no-commit origin/<base>` で止まった競合をエージェントに渡し、
   レポートに `## Blocked` がない、`MERGE_HEAD` が残っている、`git add -A` のあとに未解決のファイルも
   `<<<<<<<`、`>>>>>>>` の行もない、を確かめてから `git commit --no-edit`(親が 2 つ)と push をします。どれかが
-  だめなら `git merge --abort`、`reset --hard`、`clean -fd` で元に戻し、カードを Blocked にします。push だけが
+  だめなら `git merge --abort`、`reset --hard` と、増えたファイルだけの `clean -fd` で元に戻し、カードを Blocked にします。push だけが
   失敗したときは、作ったマージコミットを戻さずに worktree に残して Blocked にします(`push_failed`。`merge_update` も同じ)
   理由に入れる git の出力は `git_said` で整えます。`\r` で描き直された行は最後の描画だけ、ANSI の消去コードと
   sideband の空白は消し、300 文字ほどに収まるよう行ごとに `remote:`(フックのことば)、`! [rejected]` の順に残します。
@@ -1795,6 +1797,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     触っていない worktree だけで、戻した分もブランチに残る
     (`test_what_a_person_did_in_the_worktree_of_a_review_that_died_is_kept`、
     `test_only_the_reviewers_edits_in_the_worktree_are_undone_at_the_next_start_and_kept_on_a_branch`)
+64. 競合の解消は、始める前から worktree にあった新しいファイルを、失敗しても消さず、うまくいっても PR に入れない
+    (`test_new_files_a_person_left_in_the_worktree_survive_a_conflict_fix_and_never_join_the_pr`)
 
 ## 10. テストの仕組み
 

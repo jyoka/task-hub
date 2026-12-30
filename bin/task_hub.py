@@ -2933,6 +2933,22 @@ def ensure_clone(repo):
     return d
 
 
+def untracked(wt):
+    """Every file git neither tracks nor ignores, by its path. Never a tracked file under its other Unicode name (macOS)."""
+    names = [p for p in git_shared(wt, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout.split("\0")
+             if p]
+    if sys.platform == "darwin" and any(not p.isascii() for p in names):
+        tracked = {unicodedata.normalize("NFC", p) for p in git_shared(wt, "ls-files", "-z").stdout.split("\0") if p}
+        names = [p for p in names if unicodedata.normalize("NFC", p) not in tracked]
+    return names
+
+
+def git_paths(wt, args, paths):
+    """git with these paths, as many calls as a command line of Windows needs; no path is read as a pattern."""
+    for n in range(0, len(paths), 50):
+        git_shared(wt, "--literal-pathspecs", *args, "--", *paths[n:n + 50], check=True)
+
+
 def stage_all(t, wt):
     """git add -A in a worktree; the paths left out again (lld.md, Unicode names on macOS). macOS takes a name in NFC
     and the same name in NFD as one file, so a new path that differs from one the index already has only in that
@@ -8338,8 +8354,9 @@ def cmd_fix(a):
     set_aside_report(t, "undelivered", say)
     say(f"== task {t['id']}: conflict fix of {t['branch']} with {base} | agent {t['agent']} | {now()}")
     start = git_out(wt, "rev-parse", "HEAD")
+    theirs = untracked(wt)  # a person's: neither undone nor part of the merge commit
     try:
-        reason, report, conflicted, keep = fix_conflicts(t, wt, base, say)
+        reason, report, conflicted, keep = fix_conflicts(t, wt, base, say, theirs)
     except RuntimeError as e:
         # the agent may have written its report before the merge commit failed (a hook of the repo)
         reason, report, conflicted, keep = f"the conflict fix failed: {e}", agent_file(wt / REPORT_FILE) or "", [], False
@@ -8348,9 +8365,10 @@ def cmd_fix(a):
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # a stop from here on must not cut short the undoing and the report
     if reason and not keep:  # nothing of it reaches the PR
         say(f"== {reason}")
+        git_paths(wt, ["update-index", "--force-remove"], theirs)  # the agent staged them: the abort would delete them
         git_shared(wt, "merge", "--abort")
         git_shared(wt, "reset", "-q", "--hard", start)
-        git_shared(wt, "clean", "-fdq")
+        git_paths(wt, ["clean", "-fdq"], sorted(set(untracked(wt)) - set(theirs)))
     parsed = AgentReport(report)
     render = lambda p: "\n\n".join([
         f"{MERGE_MARK}\n\n## Merge queue",
@@ -8384,9 +8402,9 @@ def cmd_fix(a):
     say(f"== task {t['id']}: conflict fix {'blocked' if reason else 'pushed'}.")
 
 
-def fix_conflicts(t, wt, base, say):
+def fix_conflicts(t, wt, base, say, theirs):
     """(why it cannot be merged or "", the agent's report, the conflicted files, whether the merge commit is kept:
-    made but not pushed, so it is never undone)."""
+    made but not pushed, so it is never undone). theirs: the untracked files that were there before it."""
     r = git_shared(wt, "merge", "--no-ff", "--no-commit", base)
     conflicted = unmerged(wt)
     merging = lambda: git_shared(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0
@@ -8409,6 +8427,7 @@ def fix_conflicts(t, wt, base, say):
             return "the conflict fixer ended the merge itself (a commit, an abort or a reset); task-hub makes the " \
                    "merge commit", report, conflicted, False
         stage_all(t, wt)
+        git_paths(wt, ["update-index", "--force-remove"], theirs)
         left = unmerged(wt) + [f for f in conflicted
                                if re.search(CONFLICT_MARKER, (shared_read(wt / f) or b"").decode(errors="replace"))]
         if left:

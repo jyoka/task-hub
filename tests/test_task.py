@@ -575,6 +575,9 @@ if "You resolve the merge conflicts of one task-hub PR" in prompt:  # the merge 
     if kind == "hang":  # until it is stopped
         print("fixing", flush=True)
         import time; time.sleep(60)
+    if "ADDALL" in prompt:  # stages everything, what was there before it too
+        Path("made-by-the-fixer.txt").write_text("notes\n")
+        subprocess.run(["git", "add", "-A"], check=True)
     if kind == "commit":  # breaks the rule: makes the merge commit itself
         subprocess.run(["git", "commit", "-qam", "my own merge"], check=True)
     Path(".task-report.md").write_text(report)
@@ -10996,6 +10999,29 @@ sys.exit(code)
                          "the failed fix pushed nothing")
         self.assertEqual(subprocess.run(["git", "-C", self.run_state(second)["worktree"], "status", "--porcelain"],
                                         capture_output=True, text=True).stdout, "", "the merge was undone")
+
+    def test_new_files_a_person_left_in_the_worktree_survive_a_conflict_fix_and_never_join_the_pr(self):
+        self.queue_on()  # a failed fix deleted them (git clean), and one that went well committed them
+        first, *others = self.in_review("first", "second FIX=giveup", "third FIX=giveup ADDALL", "fourth FIX=commit ADDALL",
+                                        "fifth ADDALL")
+        self.task("merge", first)
+        self.task()
+        for tid in others:
+            wt = Path(self.run_state(tid)["worktree"])
+            (wt / "mine").mkdir()
+            (wt / "mine/メモ [1].txt").write_text("hours of work\n")
+            self.task("merge", tid)
+            self.task()
+            self.fix_ended(tid)
+            with self.subTest(tid):
+                self.assertEqual((wt / "mine/メモ [1].txt").read_text(), "hours of work\n")
+                fixed = tid == others[-1]
+                self.assertEqual(self.status(tid) == "Blocked", not fixed)
+                self.assertEqual((wt / "made-by-the-fixer.txt").exists(), fixed)
+                files = self.origin_files(f"task/{tid}")
+                self.assertEqual("made-by-the-fixer.txt" in files, fixed)
+                self.assertFalse([f for f in files if "mine" in f], files)
+            self.task()  # it leaves the queue
 
     def test_the_conflict_fixers_report_is_kept_whole_even_when_github_refuses_the_comment(self):
         self.queue_on()
