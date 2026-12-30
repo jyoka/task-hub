@@ -754,6 +754,9 @@ stateDiagram-v2
   してから、最後にキューから外します(GitHub の失敗のときは残して、次に試し直す)
 - マージしたら、`sync` のマージの確認と同じ `close_merged`(Issue を閉じる、Done、`delete_merged_branch`、`cleanup`)を
   呼びます。キューは、マージした PR の `headRefName` と `headRefOid` を `delete_merged_branch` に渡します
+- チェックが 1 つも出ていないとき、`seen` の時刻から `CHECKS_GRACE`(2 分)は、まだ始まっていないだけと見て待ちます。
+  数えるのは、キューがそのコミットを初めて見たときからです。コミットの時刻は使いません。前に作ったコミットを今 push すると、
+  もう 2 分過ぎているように見えるためです。CI のないリポジトリでも、新しい先頭ごとに 2 分は待ちます
 - マージの返事が届かない、または返事のすぐあとに止まることがあります。そこで `merge_ci` は、`gh pr merge` の前に、頼むコミットを
   項目の `merging` に書きます。断られたら空に戻し、`GitHubAway` なら残します
   - 次の確認の `finish_merges` が、`merging` のある項目の PR を読みます。そのコミットで `MERGED` なら、キューのマージとして
@@ -1028,7 +1031,7 @@ sequenceDiagram
 | `state/runs/<id>.lock` | `launch_lock`(中身は空。ロックだけに使う)、`cleanup` が消す | `launch_lock` | 空のファイル |
 | `state/limits/<エージェント>.json` | `note_limit`(`limit_stop`、replanner の上限。もっと遅い時刻がすでにあれば書かない) | `agent_limits`(`tasks()`、`task list`、`task`) | JSON `{"until": "2026-10-28T07:42:00+09:00", "said": "<エージェントの言った 1 行>"}`。時刻を過ぎたものは読まないだけで、消さない。task-rs は読まない |
 | `state/runs/<id>.groups/<番号>` | `worker/group-shell`(エージェントのツールのコマンドを始めるとき。コマンドが終わっても残る)。`stop_left_commands` と `cleanup` がフォルダごと消す | `stop_left_commands`(エージェントを起動する前) | テキスト 1 行。ファイルの名前はコマンドのプロセスグループの番号、中身はグループの先頭の開始時刻(`LC_ALL=C ps -o lstart`)。task-rs は読まない(`runs/` の更新時刻を見るだけ) |
-| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, merging}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
+| `state/merge-queue.json` | `cmd_merge`、`merge_queue`(どちらも `change_merge_state` で `merge-queue.lock` を持って読み、変えて書く) | `cmd_merge`、`sync` | `{queue: [{id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging}], watch: [{id, title, repo, pr, base, sha, since, rerun_at, no_runner}], paused: {<owner/name の小文字>: {id, repo, base, sha, pr, revert, since, reason}}}`。`step` は `update` か `ci`、`fixed` は競合を解かせたときの base の sha、`ci_wait` は `ci-wait` を出したコミット、`rerun` は落ちたチェックを走らせ直したコミットとそのチェック、その結果(`{sha, checks: [{name, link}], result}`)、`no_runner` は runner が付かなかったチェック(`{read, rerun, runs}`)、`local_ci` は手元のテスト(`{sha, base, key, state, starts, started, why}`。4.8)、`seen` は PR の先頭のコミットと、キューがそれを初めて見た時刻(`{sha, at}`)、`merging` は GitHub にマージを頼んだコミット(`{sha, title}`。断られたら空。4.8)、`rerun_at` は base の CI を動かし直した時刻(`rerun` の `result` は `ci-rerun-result` を出したあとの `passed` か `failed again`)。`watch` は base の CI を見ているマージ(`sha` はマージコミット。まだ分からなければ空)、`paused` は revert でキューを止めたリポジトリ(`revert` は revert の PR、作れなかったら空)。`watch` と `paused` がない古いファイルは空として読む |
 | `state/repo-settings.json` | `repo_setting_lines`(読んだときだけ書く) | `repo_setting_lines` | `{repo: [delete_branch_on_merge, UNIX 時刻]}`。値は `true`、`false`、`null`(見えない、読めない)。1 日たったら読み直す |
 | `state/merge-queue.lock`、`state/merge-queue.work.lock` | `file_lock`(中身は空) | 同じ | `.lock` は 1 回の読み書きのあいだ、`.work.lock` はキューを進める 1 つの task-hub(`task watch` と `task`)が持つ |
 | `state/local-ci/<key>.json` | 起動の前は `local_ci_start`、あとは `task _local-ci` | `local_ci_result`、`local_ci_sweep`(読み終えたら消す) | `{key, mark, id, repo, pr, sha, base, command, seconds, worktree, log, started, pgid, leader}`、終わったら `result`(`passed` か `failed`)、`why`、`counts`、`tests`、`took` |
@@ -1743,6 +1746,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     (`test_a_merge_whose_answer_was_lost_is_finished_and_its_base_ci_watched`、
     `test_a_merge_killed_before_it_was_noted_is_finished_even_with_the_queue_paused`、
     `test_a_refused_merge_that_someone_makes_by_hand_later_is_not_the_queues`)
+59. 前に作ったコミットを今 push しても、チェックが出てくるのを待ってからマージする
+    (`test_a_commit_made_earlier_and_pushed_now_waits_for_its_checks_to_appear`)
 
 ## 10. テストの仕組み
 

@@ -6690,7 +6690,7 @@ def share_pr(t, ref):
 MERGE_QUEUE = STATE / "merge-queue.json"  # {"queue": [...]}: the approved PRs, oldest approval first
 MERGE_QUEUE_LOCK = STATE / "merge-queue.lock"  # held for each read-change-write of MERGE_QUEUE (`task merge`, sync)
 MERGE_WORK_LOCK = STATE / "merge-queue.work.lock"  # held by the one task-hub working the queue (`task watch`, `task`)
-# after a push, how long "no checks" may only mean GitHub has not started them yet (tests: 0)
+# from when the queue first saw a commit, how long "no checks" may only mean GitHub has not started them yet (tests: 0)
 CHECKS_GRACE = float(os.environ.get("TASK_CHECKS_GRACE_SECONDS") or 120)
 MERGE_READY = {"CLEAN", "HAS_HOOKS"}  # mergeStateStatus values GitHub merges at once
 MERGE_WAIT = {"BLOCKED", "UNKNOWN", ""}  # may still change by itself (GitHub recomputing): waited for up to ci_minutes
@@ -6759,8 +6759,8 @@ def local_ci_config(m):
 
 
 def read_queue():
-    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, merging}; none when the
-    file is missing. merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
+    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging}; none when
+    the file is missing. seen: {sha, at}, the PR's head and when the queue first saw it (CHECKS_GRACE). merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
     checks. no_runner: the cancelled checks that never got a runner (no_runner_of). local_ci: this machine's own test
     of a commit (local_ci)."""
     q = read_json(MERGE_QUEUE).get("queue")
@@ -7004,6 +7004,9 @@ def merge_step(t, e, column, settings):
         return merge_block(t, e, f"its PR was closed without merging: {e['pr']}")
     if pr.get("isDraft"):
         return merge_block(t, e, f"its PR is a draft: {e['pr']}")
+    seen = e.get("seen") if isinstance(e.get("seen"), dict) else {}
+    if seen.get("sha") != pr["headRefOid"] or not seen.get("at"):
+        queue_set(e, seen={"sha": pr["headRefOid"], "at": now()})
     t["pr"] = e["pr"]
     line = merge_ci(t, e, pr, settings) if e.get("step") == "ci" else merge_update(t, e, pr, settings)
     local = local_ci_of(e, pr["headRefOid"])
@@ -7107,9 +7110,8 @@ def merge_ci(t, e, pr, settings):
     pending = [c.get("name") or "?" for c in checks if c.get("bucket") == "pending"]
     if failed:
         return ci_failed(t, e, pr, settings, failed, checks, in_time)
-    pushed = git_shared(clone_dir(t["repo"]), "log", "-1", "--format=%ct", pr["headRefOid"]).stdout.strip()
-    if not checks and pushed.isdigit() and time.time() - int(pushed) < CHECKS_GRACE:
-        pending = ["(none reported yet)"]  # just pushed: GitHub may not have started them
+    if not checks and seconds_since(e["seen"]["at"]) < CHECKS_GRACE:
+        pending = ["(none reported yet)"]  # just pushed, whenever it was committed: GitHub may not have started them
     if pending:
         if not in_time:
             return merge_block(t, e, f"its checks did not finish in {limit // 60} min: {', '.join(pending)}"

@@ -10610,6 +10610,36 @@ sys.exit(code)
         self.assertIn("- hello.txt", fixes[0]["prompt"])
         self.assertIn("MODE:first", fixes[0]["prompt"])  # the task's Goal, so both features are kept
 
+    def test_a_commit_made_earlier_and_pushed_now_waits_for_its_checks_to_appear(self):
+        # GitHub starts the checks seconds after a push: "no checks" was believed at once when the commit was old
+        self.env["TASK_CHECKS_GRACE_SECONDS"] = "120"
+        self.queue_on()
+        tid, = self.in_review("first")
+        mine = self.root / "mine"
+        git = lambda *a, **env: subprocess.run(["git", "-C", str(mine), *a], check=True, capture_output=True,
+                                               env={**self.env, **env})
+        subprocess.run(["git", "clone", "-q", "-b", f"task/{tid}", str(self.root / "origins/jyoka/app.git"), str(mine)],
+                       check=True, capture_output=True)
+
+        def push(name):
+            (mine / name).write_text("mine\n")
+            git("add", ".")
+            git("commit", "-qm", name, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+            git("push", "-q")
+
+        def seen_two_minutes_ago():
+            q = self.merge_state()
+            q["queue"][0]["seen"]["at"] = "2026-01-01T00:00:00Z"
+            self.save_merge_state(q)
+        push("one.txt")
+        self.task("merge", tid)
+        self.assertIn("waiting for its checks: (none reported yet)", self.task())
+        seen_two_minutes_ago()
+        push("two.txt")  # another commit: its checks are to appear too
+        self.assertIn("waiting for its checks: (none reported yet)", self.task())
+        seen_two_minutes_ago()
+        self.assertIn("merged", self.task())  # a repo without CI
+
     def test_the_conflict_fix_goes_to_the_fallback_when_the_cards_agent_is_logged_out(self):
         self.queue_on()
         first, second = self.in_review("first", "second")
