@@ -1048,6 +1048,44 @@ class DecideTest(ChangeCase):
         self.edited_on_github()
         self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
 
+    def test_a_pr_that_cannot_be_read_stops_no_other_card_and_is_said_once(self):
+        n, cards = self.overlap()
+        pay, report = cards["B mate/pay"], cards["B mate/report"]
+        self.move(pay, "Blocked")
+        self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
+        self.write_contract(n, self.body(n).replace("1250", "1251"))
+        out = self.task()
+        self.assertIn(f'"{pay}"', out[out.index("github_errors"):])
+        self.assertEqual(self.status(report), "Blocked")
+        self.assertEqual(len(self.pr_marks(report, "changed")), 1)
+        self.assertEqual(len(self.marks(n, "changed")), 1)
+        self.assertNotIn("github_errors", self.task())
+        self.assertIn(f'B,"{pay}",mate/pay,Blocked', self.show(n))
+        self.edit_db(lambda db: db.update(broken_repos=[]))  # and once it can be read, its PR is told too
+        self.task()
+        self.assertEqual(len(self.pr_marks(pay, "changed")), 1)
+        self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
+        self.edited(n)
+        out = self.task("change", "start", n)
+        self.assertIn(f"#{pay} (B mate/pay) stays as it is: its PR could not be read", out)
+        self.assertRegex(out, rf"#{report} \(B mate/report\) is for @")
+        self.assertEqual(self.wait(report), "In review")
+
+    def test_a_merged_pr_that_cannot_be_read_counts_as_unknown(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
+        self.assertRegex(self.show(n), rf'B,"{cards["B mate/pay"]}",mate/pay,cannot be read')
+        out = self.task("change", "clean", n, "--unused", "x", code=1)
+        self.assertIn(f"mate/pay: the PR of #{cards['B mate/pay']} (B) cannot be read", out)
+        self.assertNotIn("mate/report: ", out)
+        self.assertIn("mate/pay", self.task("change", "stop", n, "--reason", "x"))
+
+    def test_one_partner_whose_pr_cannot_be_read_does_not_silence_the_reminder_to_another(self):
+        n, cards = self.overlap()
+        self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
+        self.later(5)
+        self.assertEqual(len(self.pr_marks(cards["B mate/report"], "reminder")), 1)
+
     def late(self, *merged):
         """A change with mate/pay only, those cards merged; then its owner finds out about mate/report too."""
         self.config(change=CONFIG.replace("mate/pay, mate/report", "mate/pay"))

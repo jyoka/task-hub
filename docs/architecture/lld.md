@@ -1111,7 +1111,7 @@ sequenceDiagram
   B は `change_checks`(テストを 3 回)が通ったときだけ、`change_deliver` が push と PR をします。B の draft の PR はありません
 - `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
-  知らせ(`change_meter`)です。`start` の印がない(別のアカウントが始めた)約束には、何もしません
+  知らせ(`change_meter`)です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
 - `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
@@ -1140,7 +1140,7 @@ sequenceDiagram
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
-| `state/change-told.json` | `change_answers` | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over"}`。GitHub を読む回数を減らすだけで、消えても催促は増えない(PR の印を見る) |
+| `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
 | `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` |
 | `state/logs/<約束の番号>-change.log` | `task change new`、`find` | 人 | テキスト。エージェントの出力 |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |

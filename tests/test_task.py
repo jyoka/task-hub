@@ -405,6 +405,8 @@ elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a bran
            and (p.get("base") or "main") == base][:1]
 elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?head=<owner>:<branch>&state=...
     repo = a[1].split("/", 1)[1].split("/pulls?")[0]
+    if repo in db.get("broken_repos", []):
+        fail("HTTP 404: Not Found")
     head = a[1].split("head=")[1].split("&")[0].split(":", 1)[1]
     state = a[1].split("state=")[1].split("&")[0]
     # newest first: the current PR, then the branch's older ones ("older_prs", newest first)
