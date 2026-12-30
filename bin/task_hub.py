@@ -259,7 +259,8 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "snap_left",
             "review_attempt", "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session",
             "session_role", "budget", "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits",
-            "resume_why", "comments_since", "undelivered", "drafts", "withheld", "display", "stopping", "cleanup"]
+            "resume_why", "comments_since", "undelivered", "drafts", "withheld", "display", "stopping", "cleanup",
+            "merges"]
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
@@ -291,6 +292,8 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # did, so a second `task stop` does not cut that short. Empty again when another agent of the run (a replanner) or a
 # conflict fix starts
 # cleanup: why cleanup kept the task's worktree and branch (unsaved_work), or REMOVING once it began to remove them
+# merges: the commits task-hub itself made on the PR's branch by merging its base (note_merge): with them alone the
+# merge queue may push a worktree that is ahead of GitHub (check_unseen). Kept from run to run
 RUN_FRESH = ("agent_pid", "agent_started", "head", "snap", "snap_left", "review_attempt", "interrupted", "resumes",
              "resumed", "resume_stage", "resumed_at", "session", "session_role", "over_budget", "limit_until",
              "limit_agent", "limit_waits", "resume_why", "undelivered", "drafts", "withheld", "stopping", "cleanup")
@@ -7009,6 +7012,23 @@ def merge_worktree(t, head):
     return wt
 
 
+def note_merge(t, wt):
+    """The worktree's HEAD is a merge of the base that task-hub made: the push may fail, and a later one sends it."""
+    t["merges"] = [*(t.get("merges") or []), git_out(wt, "rev-parse", "HEAD")][-20:]
+    save_run(t)
+
+
+def check_unseen(t, wt, head):
+    """A person approves what the PR shows on GitHub. Raises NeedsPerson when the worktree has commits it does not
+    show, other than task-hub's own merges of the base: the next push would send them, to be merged unseen."""
+    ahead = git_out(wt, "rev-list", "--first-parent", f"origin/{head}..HEAD").split()
+    unseen = [c for c in ahead if c not in (t.get("merges") or [])]
+    if unseen:
+        raise NeedsPerson(f"the worktree {home(wt)} has {plural(len(unseen), 'commit that is', 'commits that are')} "
+                          f"not on GitHub, so the PR does not show them; push (`git push origin HEAD:{head}` there) "
+                          "and look at the PR again, or drop them")
+
+
 def merge_block(t, e, reason):
     """The queue stops for this card: why, on the Issue and the card. The next PR of its repo goes on."""
     comment(t, f"{MERGE_MARK}\n\n## Merge queue\n\nBlocked: {reason}\n\nPR: {e['pr']}\n\n"
@@ -7202,9 +7222,13 @@ def merge_update(t, e, pr, settings):
     wt = merge_worktree(t, head)
     if e.get("only") and git_out(wt, "rev-parse", "HEAD") not in e["only"]:  # it would be pushed with the merge
         return hand_back(t, e, f"the worktree {home(wt)} has commits its review did not see")
+    check_unseen(t, wt, head)
     base_sha = git_out(wt, "rev-parse", f"origin/{base}")
+    before = git_out(wt, "rev-parse", "HEAD")
     r = git_shared(wt, "merge", "--no-edit", "-q", f"origin/{base}")
     if r.returncode == 0:
+        if git_out(wt, "rev-parse", "HEAD") != before:
+            note_merge(t, wt)
         if e.get("only"):  # nothing but the reviewed commit and the base; noted before the push
             merged = git_out(wt, "rev-parse", "HEAD")
             e["only"].append(merged)
@@ -8315,6 +8339,7 @@ def launch_fix(t, base, head):
     if passed_over:
         tell_fallback(t, wanted, passed_over)
     wt = merge_worktree(t, head)
+    check_unseen(t, wt, head)
     LOGS.mkdir(parents=True, exist_ok=True)
     # `started` stays the last run's: a re-run's prompt gets the comments since then, the review of the PR included
     t.update(worktree=str(wt), branch=head, log=str(LOGS / f"{t['id']}.log"), pid="", stage="conflict-fix",
@@ -8433,6 +8458,7 @@ def fix_conflicts(t, wt, base, say, theirs):
         if left:
             return f"conflict markers are left in {', '.join(dict.fromkeys(left))}", report, conflicted, False
     git_shared(wt, "commit", "-q", "--no-edit", check=True)  # MERGE_HEAD: a commit with both parents
+    note_merge(t, wt)
     failed = push_failed(wt, t["branch"])
     if failed:
         return failed, report, conflicted, True

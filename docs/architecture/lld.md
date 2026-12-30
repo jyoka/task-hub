@@ -203,6 +203,7 @@ classDiagram
 | `blockers`、`waits_for` | GitHub + 計算 | Blocked by のリンク、まだ始められない理由 |
 | `branch`、`worktree`、`pid`、`tab`、`workspace`、`log`、`pr`、`stage`、`started` | 手元(`runs/<id>.json`) | 実行の情報 |
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review で herdr のタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
+| `merges` | 手元(`runs/<id>.json`。`note_merge` が書く。実行をまたいで残る) | task-hub が base を PR のブランチにマージして作ったコミット(新しい 20 個)。キューは、これだけなら push してよい(`check_unseen`) |
 | `snap_left` | 手元(`runs/<id>.json`。`note_helper_edits` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
 | `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
@@ -871,6 +872,9 @@ wait for merge、Blocked のカードだけ)です。
 - `[sandbox] mode = user` では、キューの git(`merge_worktree`、`merge_update`、`push_failed`、`fix_conflicts`、`cmd_fix`)も
   `git_shared` で専用ユーザーから動かし、push はそのユーザーのログインで行います。レポートと競合の印は `shared_read` で読み、
   `task _fix` の作業フォルダは `launch` と同じく worktree の外です(約束 14)
+- 人が承認するのは、GitHub の PR に見えている中身です。worktree が GitHub より進んでいるとき、`check_unseen` は、進んだ
+  コミットがすべて記録の `merges`(task-hub が base をマージしたもの。push に失敗したものも)かを見ます。ほかのコミットが
+  あれば push せず、理由を付けて人に戻します(`NeedsPerson`)。コミットは worktree に残します。`merge_update` と `launch_fix` が見ます
 - `cmd_fix` は、始める前からある git の管理外のファイル(`untracked`)を覚えます。人のものなので、だめだったときも消さず、
   うまくいってもマージコミットに入れません(エージェントが `git add -A` していても外します)
 - `cmd_fix`(`fix_conflicts`)は `git merge --no-ff --no-commit origin/<base>` で止まった競合をエージェントに渡し、
@@ -1799,6 +1803,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_only_the_reviewers_edits_in_the_worktree_are_undone_at_the_next_start_and_kept_on_a_branch`)
 64. 競合の解消は、始める前から worktree にあった新しいファイルを、失敗しても消さず、うまくいっても PR に入れない
     (`test_new_files_a_person_left_in_the_worktree_survive_a_conflict_fix_and_never_join_the_pr`)
+65. PR に見えていないコミットは、承認された PR と一緒にマージされない。task-hub が base をマージしたコミットだけは、前の push が
+    失敗していても送る(`test_commits_the_pr_never_showed_are_not_merged_with_it`、
+    `test_a_conflict_fix_whose_push_failed_is_pushed_and_merged_when_queued_again`)
 
 ## 10. テストの仕組み
 

@@ -10851,6 +10851,31 @@ sys.exit(code)
         self.assertEqual(self.status(last), "Done")
         self.assertEqual((wt(dirty) / "README.md").read_text(), "mine\n")
 
+    def test_commits_the_pr_never_showed_are_not_merged_with_it(self):
+        # the person approved what GitHub showed; the queue pushed the worktree's newer commits along and merged them
+        self.queue_on()
+        moved, told, last = self.in_review("first", "ok", "ok")
+        seen = {}
+        for tid in (moved, told):
+            wt = Path(self.run_state(tid)["worktree"])
+            seen[tid] = self.on_origin(f"task/{tid}", "rev-parse")
+            (wt / f"unseen-{tid}.txt").write_text("no one looked at this\n")
+            self.git(wt, "add", "-A")
+            self.git(wt, "commit", "-qm", "not pushed")
+        self.push_to_main("other.txt", "someone else's feature\n")
+        for tid in (moved, told):
+            self.task("merge", tid)
+            self.task()
+            self.assertEqual(self.status(tid), "Blocked")
+            self.assertIn("one commit that is not on GitHub", self.events_of(tid)[-1]["reason"])
+            self.assertEqual(self.on_origin(f"task/{tid}", "rev-parse"), seen[tid])
+            self.assertEqual(self.git(self.run_state(tid)["worktree"], "log", "-1", "--format=%s"), "not pushed")
+        self.git(self.run_state(told)["worktree"], "push", "-q", "origin", f"HEAD:task/{told}")  # now the PR shows it
+        self.task("merge", told)
+        self.wait_for(lambda: self.task() and self.status(told) == "Done")
+        self.assertIn(f"unseen-{told}.txt", self.on_origin("main", "ls-tree", "--name-only"))
+        self.assertNotIn(f"unseen-{moved}.txt", self.on_origin("main", "ls-tree", "--name-only"))
+
     def test_an_error_of_the_first_pr_that_lasts_as_long_as_its_checks_may_blocks_it(self):
         self.queue_on()
         first, second = self.in_review("first", "ok")
@@ -11969,6 +11994,23 @@ sys.exit(code)
         self.assertIn("merged", self.task())
         self.assertEqual(self.gh()["merged_order"], [self.pr(tid)["url"]])
         self.assertEqual(self.status(tid), "Done")
+
+    def test_a_conflict_fix_whose_push_failed_is_pushed_and_merged_when_queued_again(self):
+        self.queue_on()
+        first, second = self.in_review("first", "second")
+        self.task("merge", first)
+        self.task("merge", second)
+        self.task()  # first merged: the second conflicts
+        hook = self.root / "origins/jyoka/app.git/hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\nrm {hook}\necho 'rejected once' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.task()
+        self.fix_ended(second)
+        self.assertEqual(self.status(second), "Blocked")
+        self.assertIn("left the queue (Blocked)", self.task())
+        self.task("merge", second)
+        self.wait_for(lambda: self.task() and self.status(second) == "Done")
+        self.assertEqual(self.on_origin("main:hello.txt", "show"), "hello from mode second\nhello from mode first\n")
 
     def test_a_commit_hook_that_fails_in_the_conflict_fix_blocks_with_its_message_whole(self):
         self.queue_on()

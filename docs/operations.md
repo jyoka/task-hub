@@ -689,6 +689,7 @@ local_ci_minutes = 60                                 ; 時間の上限(分)。�
 | `GitHub does not allow the merge (BLOCKED: ...)` | 必須のレビューやブランチのルールが足りません。満たしてから `task merge` |
 | `GitHub does not allow the merge (UNSTABLE: ...)` | チェックはどれも落ちていないのに、`ci_minutes` を過ぎても GitHub が `UNSTABLE` のままでした。PR の画面でチェックを確かめてから `task merge` |
 | `the worktree ... has changes nobody committed`、`the worktree ... is not on the PR's branch ...` | タスクの worktree に、あなたの変更か別のブランチが残っています。コミットするか戻し、PR のブランチにしてから `task merge` |
+| `the worktree ... has N commits that are not on GitHub ...` | worktree に、PR に見えていないコミットがあります(あなたのもの、または push に失敗した実行のもの)。push して PR を見直すか、そのコミットを捨ててから `task merge` |
 | `branch ... on GitHub and the worktree ... have both changed` | GitHub のブランチと worktree の両方にコミットがあります。その worktree で `origin/<ブランチ>` をマージしてから `task merge` |
 | `the same step failed for N min: ...` | 同じ失敗が `ci_minutes` のあいだ続きました。後ろに出ている失敗を直してから `task merge` |
 | `its PR was closed without merging`、`its PR is a draft` | PR を開き直す、または Ready for review にしてから `task merge` |
