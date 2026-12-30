@@ -1390,7 +1390,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | 片付けの前のコミットの確認(`unpushed`): `gh api repos/<repo>/commits/<sha>` | REST | 1〜2 回 | 片付けるカードに、手元のほかのどこにもないコミットがあるときだけ。残っている間は確認ごと |
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
-| `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
+| `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、実行の始まりに 1 回、エージェントの起動ごと、実行の終わりに 1〜2 回。カードがなければ 0 |
 | `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。相手の返事(`change_said`)は PR の `updated_at` が動いたときだけ、4 回と Issue 1 回。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
 | マージキューに入れるときの、カードのラベル(`never_merged`) | GraphQL(gh) | 1 回 | `task merge`、Merge ボタン、autopilot が PR をキューに入れるときだけ。A と C は、ラベルの代わりに約束を読む(マージまで同期ごとに 1 回) |
 | `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
