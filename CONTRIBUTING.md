@@ -62,11 +62,13 @@ assets/media/          README と LP の画像と動く画像。tests/media.py �
 site/                  LP(1 ページ)。https://jyoka.github.io/task-hub/ に .github/workflows/pages.yml が出す。手元では python3 -m http.server で開く(site/README.md)
 windows/               Windows 用のインストーラ(install.ps1)と、task watch を常駐させるスクリプト(task-watch.ps1)
 tests/test_task.py     テスト: 全部は GitHub Actions。手元では python3 tests/run.py <名前の一部>
+tests/fast.py          同じテストを少ない CPU で動かす(試し中。docs/fast-tests.md)。tests/fast_zygote.py と tests/fast_stub.c はその部品
+tests/faults.py        不具合をわざと入れて、run.py と fast.py が見つける数を比べる(テストではない。過去の不具合は tests/past_bugs.json)
 tests/test_windows.py  Windows だけで動くテスト(GitHub Actions の windows-latest で実行)
 tests/bench.py         弱い PC 向けの計測(テストではない。頼まれたときとリリースの前に動かす。docs/benchmark.md)
 tests/durable_bench.py 止まった実行の再開の A・B・C を本物のモデルで比べる実験(テストではない。頼まれたときだけ。docs/durable-runs-comparison.md)
 tests/media.py         README と LP の画像を、架空のカードを動かして撮る(テストではない。画面が変わったときに動かす。docs/media.md)
-tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か、rust だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)。local.py だけは手元で動かす(macos.yml と同じテスト。マージキューの `[merge] <repo>.local_ci` 用)
+tests/ci/              CI だけが使うスクリプト(scope.py: docs だけの PR か、rust だけの PR か決める。as-standard-user.ps1 など: Windows の標準のユーザー)。local.py だけは手元で動かす(macos.yml と同じテスト。マージキューの `[merge] <repo>.local_ci` 用)。probe.py はプログラムの起動の費用を測る
 .github/ISSUE_TEMPLATE/  Issue のフォーム(バグ報告、機能の要望)。task feedback が開く
 docs/                  セットアップ、エージェント、設計、形式、運用、リリース、教訓
 ```
@@ -111,6 +113,13 @@ GitHub Actions の `macos` は `-j 4` で動かします。手元の既定の 2 
   ロックは一時ディレクトリの `task-hub-tests.lock` で、持ち主のプロセスが死んでいれば取り直します
 - 名前を渡すと、その文字を含むテストだけを動かします(例: `python3 tests/run.py test_task`)。このときは待ちません
 
+同じテストを少ない CPU で動かす `python3 tests/fast.py` もあります(試し中)。指定のしかたは `run.py` と同じです。
+必須のチェックは、今も `run.py` を使う `macos / test` です。`fast.py` は `macos-fast` で動き、どのチェックも待ちません。
+仕組み、測った数字、まだ届いていない所は [docs/fast-tests.md](docs/fast-tests.md) にあります。
+
+- 新しい偽物を足すときは、`#!/usr/bin/env python3` で始めます。温めた Python で動かしてよいもの(すぐ終わり、テストが kill や `ps` で見ないもの)だけを、
+  `fast.py` の `SERVED` にも足します。足さなくても動きます
+
 1 件ずつ順に動かすときは `python3 -m unittest discover -s tests -v` です(全体で 13 分ほど)。
 手元で全部を動かす `python3 tests/run.py` は、人から頼まれたときだけ使います。
 PR を出す前に、手元の全部のテストを繰り返す必要はありません。
@@ -125,6 +134,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 | `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr、Rex はフェイクに置き換え、git は本物を使う |
 | `tests/test_install.py` | Kiro 用のインストーラ(`kiro/install.sh` など) |
 | `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示。Windows の GitHub Actions でも動く |
+| `tests/test_fast.py` | `tests/fast.py` そのもの。温めた Python で動かしたスクリプトの出力、終わり方、kill が、`python3` で動かしたときと同じ。`hash()` の種と先に読んだモジュールが、不具合を隠さない。失敗、時間切れ、途中で消えたプロセスを見逃さない。何台かに分けても、全部のテストが 1 回ずつ動く。1 件が偽物を書き換えても、ほかのテストに移らない |
 | `tests/test_windows.py` | Windows だけで動く(ほかでは skip)。GitHub Actions の `windows-latest` で、push のたびに動く |
 | `tests/test_brand.py` | 伝え方の土台([docs/brand.md](docs/brand.md)): 1 文が README の太字、brand.md、バナーで同じ。`tokens.css` の意味の色のコントラスト比が 4.5 以上(`python3 tests/test_brand.py --table` で表を出す)。README に運営者の私的な名前が出ない。README の構成(見出しの順がこの文書の「README の構成」の表と同じ、バナーと動く画像の置き方、特長の表の 4 枚とリンク先、alt、長さ) |
 | `tests/test_site.py` | LP([site/README.md](site/README.md)): ブラウザを使わずに読む。リンクと画像の先があり、外から読み込まず、`prefers-reduced-motion` で動かない作り。1 文、機能のカード 8 枚、8 つの層が brand.md と同じ。運営者の私的な名前が出ない |
@@ -153,7 +163,7 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 ### docs だけの PR
 
 docs だけの PR では、全部のテストを動かさず、docs を読むテストだけを動かします。
-全部のテストは 4 並びで約 19 分かかり、ほとんどは README の直しに関係しないためです。
+全部のテストは 4 並びで約 29 分かかり(緑の 54 回の中央値、2026-12-30)、ほとんどは README の直しに関係しないためです。
 docs を読むテストは、手元の Mac の 2 並びで 20 秒ほどです(2026-10-30)。
 
 「docs だけ」は、変わったファイルが全部、次のどれかに入るときです。

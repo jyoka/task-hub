@@ -28,6 +28,7 @@ task-hub を使いはじめるために、このリポジトリを開いて「�
 
 ```sh
 python3 tests/run.py <名前の一部>          # 一部だけ(待たない)
+python3 tests/fast.py <名前の一部>         # 同じテストを少ない CPU で(試し中。docs/fast-tests.md)
 claude plugin test claude/task-board       # Claude Code の mod
 (cd kiro/board-extension && npm test)      # Kiro の拡張
 (cd durable && npm test)                   # B の実行役(実験。先に npm ci --ignore-scripts)

@@ -1675,6 +1675,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     Project から外されても、片付けで消えない。worktree、ブランチ、記録が残り、わけが出る。push するか、人が捨てると、次の確認で
     片付く。カードを戻せば続きから動く。git が無視するファイルは数えない
     (`test_files_nobody_committed_stay_when_their_card_leaves_the_board`、`test_commits_nobody_pushed_stay_when_their_card_leaves_the_board`)
+55. `tests/fast.py` は、`tests/run.py` と同じテストを同じ条件で動かす。温めた Python で動かしたスクリプトの出力、終了コード、シグナル、
+    終わりの処理は `python3` と同じで、同じテストの続けて動かす `bin/task` は違う hash の種を持ち、`task_hub.py` が読まないサブモジュールは
+    読み込まれていない。後ろの実行と偽物のエージェントは、いつも本物の Python で起動する。失敗、時間切れ、途中で消えたテストは
+    失敗に数え、何台かに分けても 1 件も落とさない。1 件が書いた偽物は、ほかのテストに移らないか、実行ごと失敗になる(`test_fast.py`)
 
 ## 10. テストの仕組み
 
@@ -1739,6 +1743,17 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 - `python3 tests/run.py`: テストを 1 件ずつ別プロセスで 2 つずつ、低い優先度で動かす(約 8 分)。GitHub Actions の `macos` は
   `-j 4` で 4 つずつ(`windows` は `unittest` で 1 件ずつ)。全部のテストは 1 台に同時に 1 つ
   (一時ディレクトリの `task-hub-tests.lock`、持ち主の pid が死んでいれば取り直す)
+- `python3 tests/fast.py`: 同じテストを少ない CPU で動かす(試し中。必須のチェックは使わない)。`main` が温めた Python
+  (`fast_zygote.py`)をいくつか起動し、テストのファイルごとに `Nursery` を 1 つ fork する。`Nursery` はそのファイルだけを読み、
+  `run_all` が頼むテスト 1 件ごとに fork する。`serve_modules` が、`SERVED` の偽物の `#!` を `fast_stub.c` を cc でビルドしたものに替え、
+  `subprocess.run` で終わりまで待つ `bin/task` も温めた Python に渡す(`served_run`、`ask`)。通信は `/tmp/fast*/zygote<番号>` の
+  UNIX ソケットで、標準入出力の fd も渡し、`waitpid` の結果が返る。`Programs` は同じ中身の偽物を 1 つのファイルへの
+  ハードリンクにし(macOS の検査を 1 回にする)、終わりに中身を照合する。`git_first` はボードのテストだけに、xcrun を通さない git を
+  見せる。全部のテストのロックは `run.py` と同じものを取る。費用の内訳と届いていない所は [fast-tests.md](../fast-tests.md)
+- `.github/workflows/macos-fast.yml`: `fast.py` を Mac 4 台で動かす。`result` が `fast.py --check` で、全部のテストが 1 回ずつ動き、
+  skip が 74 件より増えていないことを確かめる。必須ではない
+- `tests/faults.py`: `run.py` と `fast.py` の見つける力を比べる。`score` は種から作った隠した不具合、`past` は `tests/past_bugs.json` の
+  過去の不具合を、`/tmp` の使い捨ての clone に入れて動かす。macOS では `sandbox-exec` の中で動かす。テストではない
 - `tests/bench.py`: 弱い PC 向けの計測。使い捨ての HOME と偽物の `gh` で、1 度に 1 プロセスずつ動かす([benchmark.md](../benchmark.md))。テストではない
 - `tests/durable_bench.py`: 止まった実行の再開の A、B、C を、本物のエージェントとモデルで比べる実験。使い捨ての HOME、偽物の `gh`、手元の bare リポジトリで、
   同じ課題を同じ落とし方(T1〜T4 × K1〜K3)で 63 回動かし、1 回ごとに 1 行の JSON を残す([durable-runs-comparison.md](../durable-runs-comparison.md))。テストではない

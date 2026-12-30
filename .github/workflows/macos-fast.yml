@@ -1,0 +1,179 @@
+# The tests of macos.yml through tests/fast.py on four Macs side by side (docs/fast-tests.md). Beside macos.yml, not
+# instead of it: nothing waits for this one, and the branch rules and the merge queue still wait for `macos / test`.
+# On a pull request it runs only when the fast runner itself changes: GitHub gives this account five Macs at a time.
+name: macos-fast
+on:
+  pull_request:
+    paths: ["tests/fast.py", "tests/fast_stub.c", "tests/fast_zygote.py", ".github/workflows/macos-fast.yml"]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "How many times each test runs (looking for tests that fail now and then)"
+        default: "1"
+      seed:
+        description: "Shuffle the order with this number (empty: the heavy tests first)"
+        default: ""
+      jobs:
+        description: "Tests at once on each Mac"
+        default: "8"
+      load:
+        description: "Busy processes beside the tests (a Mac with no CPU to spare)"
+        default: "0"
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash  # includes pipefail, so tee never hides a test failure
+concurrency:
+  group: macos-fast-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+env:
+  ROUNDS: ${{ inputs.rounds || '1' }}
+  SEED: ${{ inputs.seed }}
+  JOBS: ${{ inputs.jobs || '8' }}
+  LOAD: ${{ inputs.load || '0' }}
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # installer/update tests clone this checkout and compare release refs
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Python tests, part ${{ matrix.part }} of 3
+        run: |
+          mkdir -p evidence
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          for ((i = 0; i < LOAD; i++)); do (while :; do :; done) & done
+          python3 tests/fast.py -j "$JOBS" --shard ${{ matrix.part }}/3 --without test_task_rs. --without test_durable_runner_ \
+            --repeat "$ROUNDS" ${SEED:+--seed "$SEED"} --json evidence/part-${{ matrix.part }}.json 2>&1 | tee evidence/python-${{ matrix.part }}.log
+      - name: What starting programs costs on this Mac
+        if: always() && matrix.part == 1
+        run: python3 tests/ci/probe.py | tee evidence/probe.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-fast-${{ matrix.part }}
+          path: evidence/
+          retention-days: 14
+
+  # what needs a build first: task-rs, durable/ and the Kiro extension, with the Python tests that run them
+  rust-and-node:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-
+      - name: Rust, durable/ and the Kiro extension side by side, then the Python tests that run them
+        run: |
+          mkdir -p evidence
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          (rustup toolchain install stable --profile minimal && rustup default stable \
+            && cargo test --manifest-path rust/Cargo.toml --locked && cargo build --manifest-path rust/Cargo.toml --locked) > evidence/rust.log 2>&1 &
+          rust=$!
+          (cd durable && npm ci --ignore-scripts && npm test) > evidence/durable.log 2>&1 &
+          durable=$!
+          (cd kiro/board-extension && npm test) > evidence/extension.log 2>&1 &
+          extension=$!
+          (python3 -m pip install ruff && ruff check --select E9,F63,F7,F82 bin/task bin/task_hub.py tests) > evidence/lint.log 2>&1 &
+          lint=$!
+          bad=0
+          for job in "rust $rust" "durable $durable" "extension $extension" "lint $lint"; do
+            set -- $job
+            wait "$2" || { bad=1; echo "FAILED: $1"; cat "evidence/$1.log"; }
+          done
+          python3 tests/fast.py -j "$JOBS" test_task_rs. test_durable_runner_ --repeat "$ROUNDS" ${SEED:+--seed "$SEED"} \
+            --json evidence/part-4.json 2>&1 | tee evidence/python-4.log || bad=1
+          exit $bad
+      - name: Whitespace in the diff
+        env:
+          CI_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        run: git diff --check "${CI_DIFF_BASE:-$(git rev-parse HEAD^)}" HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-fast-4
+          path: evidence/
+          retention-days: 14
+
+  # Only a measurement, whatever its result: how long the board's tests take on one free Linux machine, and which of
+  # them need a Mac. For the choice of machines in docs/fast-tests.md; `result` does not count it
+  linux-trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          mkdir -p evidence
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          python3 tests/ci/probe.py | tee evidence/probe-linux.json
+          python3 tests/fast.py -j 8 test_task. --without test_durable_runner_ --json evidence/linux.json 2>&1 | tee evidence/python-linux.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-trial
+          path: evidence/
+          retention-days: 14
+
+  # one answer for the four Macs: every test ran, on exactly one of them, and no more were skipped than on macos.yml
+  result:
+    needs: [python, rust-and-node]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-fast-*
+          merge-multiple: true
+          path: evidence
+      - name: Every test ran once, and none was skipped that was not before
+        run: python3 tests/fast.py --check --skips 74 evidence/part-*.json
+      - name: Every job passed
+        if: always()
+        env:
+          PYTHON: ${{ needs.python.result }}
+          REST: ${{ needs.rust-and-node.result }}
+        run: |
+          echo "python: $PYTHON, rust-and-node: $REST"
+          [[ "$PYTHON" == success && "$REST" == success ]]
