@@ -11631,7 +11631,7 @@ def change_config():
             c["language"] = value
         else:
             bad(f"takes repos, <owner>/<repo>.check, .tests and .guard, language, remind_days and "
-                "escalate_days; got {key!r}")
+                f"escalate_days; got {key!r}")
     if c["escalate"] < c["remind"]:
         bad(f"escalate_days ({c['escalate']}) must not be smaller than remind_days ({c['remind']})")
     return c
@@ -12439,7 +12439,7 @@ def change_reverted(repo, pull):
 
 def change_open(change, open_, cfg, deep=False):
     """What still needs the old form, one line each: every repo of ## Affects as it is now, for the version as it is now.
-    Asked by `task change clean`, and again when C is about to start. open_: {id: card} of the open cards."""
+    Asked by `task change clean`, and again when C is about to start and to push. open_: {id: card} of the open cards."""
     found, older = change.impact_problems(cfg), change.decided("not needed", "tie-break")[1]
     parts = {p.partition(" ")[2].lower(): p for p in change.cards if p.startswith("B ")}
     for repo in dict.fromkeys([*(r["repo"].lower() for r in change.affected()), *parts]):
@@ -13215,7 +13215,7 @@ def change_finish(t, wt, done, parsed, say):
     change = read_change(t["contract"].partition("@")[0])
     if why := change_moved(t, change):
         return why, None, ""
-    if t.get("part") == "C" and (left := change_open(change, {x["id"]: x for x in tasks()}, change_config())):
+    if t.get("part") == "C" and (left := change_open(change, {x["id"]: x for x in tasks()}, change_config(), deep=True)):
         return f"the old form is still needed, so nothing was pushed: {left[0]}", None, ""
     if t.get("part") == "C" or not done:
         return "", None, ""

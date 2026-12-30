@@ -285,7 +285,7 @@ class ContractTest(ChangeCase):
     def test_a_config_that_does_not_read_stops(self):
         n = self.contract()
         for line, said in (("repos = mate", "owner/name"), ("remind_days = soon", "whole number"),
-                           ("mate/pay.chek = x", "it takes"[3:]), ("escalate_days = 1", "must not be smaller")):
+                           ("mate/pay.chek = x", "got 'mate/pay.chek'"), ("escalate_days = 1", "must not be smaller")):
             self.config(change=f"\n[change]\n{line}\n")
             self.assertIn(said, self.task("change", "show", n, code=1))
 
@@ -1474,6 +1474,18 @@ class DecideTest(ChangeCase):
         self.wait_ended(cards["C"])
         self.assertIsNone(self.pr_of(cards["C"]))
         self.assertIn("mate/desk: unchecked", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
+
+    def test_a_fix_reverted_while_the_old_form_is_being_removed_stops_the_push(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.script({**self.scripted, "C": {"wait": "go", **self.scripted["C"]}})
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait_for(lambda: "C" in self.keys())
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "Merge pull request"\n\nThis reverts commit {sha}, reversing\nchanges')
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["C"]), "Blocked")
+        self.wait_ended(cards["C"])
+        self.assertIsNone(self.pr_of(cards["C"]))
+        self.assertIn("reverted since", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
 
     def test_a_waived_card_that_cannot_be_closed_does_not_keep_the_others_open(self):
         n, cards = self.overlap()
