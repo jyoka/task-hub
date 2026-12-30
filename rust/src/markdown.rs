@@ -6,6 +6,7 @@
 //!   markdown_lines() - Blocks -> ratatui Lines, in the terminal's own 16 colors. tui.rs wraps them.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::layout::Alignment;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
@@ -160,8 +161,11 @@ fn options() -> Options {
 /// shorthand, so that no text has it.
 const HINT: char = '\u{1BC9F}';
 
+/// Taken as a letter, and as long as a HINT: next to a `_` in a URL, it keeps the `_` from being emphasis.
+const LETTER: char = '\u{10FFFD}';
+
 fn without_hints(t: &str) -> String {
-    t.replace(HINT, "")
+    t.replace([HINT, LETTER], "")
 }
 
 /// What may stand just inside emphasis: at its start, at its end, and at both.
@@ -204,6 +208,7 @@ fn needs_hint(run: &str, inner: char, outer: char, fits: &str, others: &str) -> 
 /// can both start and end emphasis, and pulldown-cmark pairs the runs as it always does.
 fn hinted(src: &str) -> (String, Vec<usize>) {
     let (mut out, mut hints, mut at) = (String::with_capacity(src.len()), vec![], 0);
+    let mut urls = urls(src).into_iter().peekable();
     while let Some(start) = src[at..].find(['*', '_']).map(|n| at + n) {
         let mark = src.as_bytes()[start] as char;
         let end = src[start..].find(|c| c != mark).map_or(src.len(), |n| start + n);
@@ -215,6 +220,16 @@ fn hinted(src: &str) -> (String, Vec<usize>) {
             out.push_str(run);
             continue;
         };
+        while urls.next_if(|url| url.end <= start).is_some() {}
+        if mark == '_' && urls.peek().is_some_and(|url| url.contains(&start)) {
+            for part in [LETTER.to_string().as_str(), run, LETTER.to_string().as_str()] {
+                if part != run {
+                    hints.push(out.len());
+                }
+                out.push_str(part);
+            }
+            continue;
+        }
         if needs_hint(run, after, before, OPENING, CLOSING) {
             hints.push(out.len());
             out.push(HINT);
@@ -403,24 +418,42 @@ fn parse(src: &str) -> Vec<(usize, Block)> {
     b.blocks.into_iter().map(|(at, block)| (in_src(at), block)).collect()
 }
 
-/// Makes links of the URLs written as they are, as GitHub does: not those in `code` or in a link. A URL ends before
-/// Japanese text, and before the punctuation of the sentence it is in.
-fn link_urls(i: &mut Inline) {
-    let mut from = 0;
-    while let Some(at) = ["https://", "http://"].iter().filter_map(|s| i.text[from..].find(s)).min() {
-        let start = from + at;
-        let rest = &i.text[start..];
+/// Where the URLs in a text are. One ends before Japanese text, and before the punctuation of the sentence it is in.
+fn urls(text: &str) -> Vec<Range<usize>> {
+    let (mut out, mut from) = (vec![], 0);
+    while let Some(start) = text[from..].find("http").map(|at| from + at) {
+        from = start + 4;
+        let rest = &text[start..];
+        let Some(scheme) = ["https://", "http://"].iter().find(|s| rest.starts_with(**s)) else { continue };
         let mut url = &rest[..rest.find(|c: char| !c.is_ascii_graphic() || "<>\"`|\\^{}[]".contains(c)).unwrap_or(rest.len())];
-        while url.ends_with(['.', ',', ':', ';', '!', '?', '\'', '*', '_', '~'])
-            || url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+        let mut unopened = url.matches(')').count().saturating_sub(url.matches('(').count());
+        while let Some(last) = url.chars().next_back() {
+            match last {
+                ')' if unopened > 0 => unopened -= 1,
+                '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_' | '~' => {}
+                _ => break,
+            }
             url = &url[..url.len() - 1];
         }
-        let (range, url) = (start..start + url.len(), url.to_string());
-        from = range.end.max(start + 1);
-        let taken = i.marks.iter().any(|(r, m)| matches!(m, Mark::Code | Mark::Link) && r.start < range.end && range.start < r.end);
-        if !taken && url.split_once("://").is_some_and(|(_, host)| !host.is_empty()) {
+        if url.len() > scheme.len() {
+            out.push(start..start + url.len());
+            from = start + url.len();
+        }
+    }
+    out
+}
+
+/// Makes links of the URLs written as they are, as GitHub does: not those in `code` or in a link. Nor one with emphasis
+/// inside: its `*` are gone from the text, so it would open another page.
+fn link_urls(i: &mut Inline) {
+    for range in urls(&i.text) {
+        let taken = i.marks.iter().any(|(r, m)| match m {
+            Mark::Code | Mark::Link => r.start < range.end && range.start < r.end,
+            _ => range.start < r.start && r.start < range.end,
+        });
+        if !taken {
             i.marks.insert(0, (range.clone(), Mark::Link)); // the inner mark comes first
-            i.links.push((range, url));
+            i.links.push((range.clone(), i.text[range].to_string()));
         }
     }
 }
@@ -539,6 +572,12 @@ pub fn heading_line(level: usize, title: &str, mark: &str) -> Line<'static> {
     heading(level, &title, 0..title.text.len(), mark)
 }
 
+/// Whether a line is of a table. How many lines a table takes depends on the width, so to keep a place in the text at
+/// another width, a table counts as one line. Only a table's lines say that they are aligned left, as all are.
+pub fn in_table(line: &Line) -> bool {
+    line.alignment == Some(Alignment::Left)
+}
+
 /// Columns a table's column keeps when the table is too wide, and the rows its cells may take side by side.
 const NARROWEST: usize = 8;
 const TALLEST: usize = 6;
@@ -583,7 +622,7 @@ fn table_lines(head: &[Inline], rows: &[Vec<Inline>], width: usize, lines: &mut 
             widths[i] += 1;
         }
         let tallest = cells.iter().flat_map(|r| r.iter().zip(&widths)).map(|(c, w)| wrap_line(c, *w).len()).max().unwrap_or(0);
-        if n > 1 && (widths.iter().sum::<usize>() > room || n > 2 && tallest > TALLEST) {
+        if n > 1 && (cells.is_empty() || widths.iter().sum::<usize>() > room || n > 2 && tallest > TALLEST) {
             return list_lines(head, rows, width, lines);
         }
     }
@@ -606,7 +645,11 @@ fn list_lines(head: &[Inline], rows: &[Vec<Inline>], width: usize, lines: &mut V
     let names: Vec<_> = head.iter().map(|c| Line::from(spans(c, 0..c.text.len(), Style::new().dim()))).collect();
     let name = names.iter().map(Line::width).max().unwrap_or(0).min(width / 3).max(1);
     let widths = [name, width.saturating_sub(name + 2).max(1)];
-    for (i, row) in rows.iter().enumerate() {
+    let rows: Vec<_> = rows.iter().filter(|row| row.iter().any(|c| !c.is_blank())).collect();
+    if rows.is_empty() {
+        lines.extend(head.iter().filter(|c| !c.is_blank()).map(|c| Line::from(spans(c, 0..c.text.len(), Style::new().bold()))));
+    }
+    for (i, row) in rows.into_iter().enumerate() {
         if i > 0 {
             lines.push(Line::from("─".repeat(width)).dim());
         }
@@ -734,7 +777,11 @@ pub fn markdown_lines(markdown: &str, width: usize, lines: &mut Vec<Line<'static
                 lines.extend(text.split('\n').map(|l| Line::from(vec!["│ ".dim(), Span::raw(l.to_string())])));
                 lines.push(Line::from("└─").dim());
             }
-            Block::Table { head, rows } => table_lines(&head, &rows, width, lines),
+            Block::Table { head, rows } => {
+                let start = lines.len();
+                table_lines(&head, &rows, width, lines);
+                lines[start..].iter_mut().for_each(|l| l.alignment = Some(Alignment::Left)); // see in_table
+            }
             Block::Rule => lines.push(Line::from("─".repeat(width)).dim()),
         }
     }
@@ -906,10 +953,14 @@ mod tests {
             ("(see https://a.b/c_(d)) and **https://e.f**, <https://g.h>", vec!["https://g.h", "https://a.b/c_(d)", "https://e.f"]),
             ("| A |\n|---|\n| https://a.b |", vec!["https://a.b"]),
             ("`https://a.b` and https:// and https", vec![]),
+            ("https://a.b/pkg/__init__.py と https://a.b/_foo_/x_y_", vec!["https://a.b/pkg/__init__.py", "https://a.b/_foo_/x_y"]),
+            ("__https://a.b__", vec!["https://a.b"]),
+            ("https://a.b/*c*/d", vec![]),
             ("```\nhttps://a.b\n```", vec![]),
         ] {
             assert_eq!(urls(md), want, "{md}");
         }
+        assert_eq!(text("[x](https://a.b/__c__/d) `https://a.b/__c__`"), ["x https://a.b/__c__/d https://a.b/__c__"]);
         assert_eq!(Screen::new("見る: https://a.b です").at("https://a.b"), (Color::Blue, Modifier::UNDERLINED));
     }
 
@@ -945,6 +996,20 @@ mod tests {
         let all: String = shown.concat().replace(' ', "");
         assert!(all.contains(&why) && !all.contains('…') && shown.iter().all(|l| cols(l) <= 40), "{shown:#?}");
         assert!(Screen::new(&format!("| A | B | C |\n|---|---|---|\n| first | {what} | {why} |")).at("first").1.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_table_without_rows_still_shows_its_columns() {
+        let head = "| Column-one | Column-two | Column-three | Column-four |\n|---|---|---|---|\n";
+        assert_eq!(text(head), ["Column-one", "Column-two", "Column-three", "Column-four"]);
+        assert_eq!(text(&format!("{head}| | | | |")), ["Column-one", "Column-two", "Column-three", "Column-four"]);
+    }
+
+    #[test]
+    fn a_url_of_only_brackets_takes_no_time() {
+        let start = std::time::Instant::now();
+        assert_eq!(urls(&format!("https://a.b/{}", ")".repeat(200_000))), vec![0..12]);
+        assert!(start.elapsed().as_secs() < 2);
     }
 
     #[test]
@@ -1070,7 +1135,7 @@ mod tests {
     /// A hint next to a mark that pulldown-cmark takes as a letter would stop emphasis that works without it.
     #[test]
     fn hints_are_only_next_to_what_pulldown_cmark_takes_as_punctuation() {
-        assert!(punctuation(HINT));
+        assert!(punctuation(HINT) && !punctuation(LETTER) && HINT.len_utf8() == LETTER.len_utf8());
         for c in ('\0'..=char::MAX).filter(|c| japanese_punctuation(*c)).chain([OPENING, CLOSING].concat().chars()) {
             assert!(punctuation(c), "{c} U+{:04X}", c as u32);
         }
