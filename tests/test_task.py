@@ -9433,6 +9433,35 @@ esac""")
         self.assertIn("== the report is on the Issue already", self.task("log", tid, "--full"))
         self.assertEqual(self.origin_files(f"task/{tid}"), ["README.md", "hello.txt"])
 
+    def test_a_run_that_died_as_its_review_began_is_resumed_unless_someone_committed_since(self):
+        # no reviewer had started, so there is nothing to undo; it was Blocked with the work done and no PR
+        self.write_config(reviewer=True)
+        mark = self.root / "died"
+        self.at_the_start_of_a_run(textwrap.dedent(f"""\
+            begin = subprocess.Popen.__init__
+            def init(self, argv, *a, **k):
+                record = {str(self.run_file("0"))!r}.replace("0.json", sys.orig_argv[-1] + ".json")
+                if "write-tree" in argv and '"stage": "review"' in open(record).read() and not os.path.exists({str(mark)!r}):
+                    open({str(mark)!r}, "w").close()
+                    os.kill(os.getpid(), 9)
+                begin(self, argv, *a, **k)
+            subprocess.Popen.__init__ = init
+            """))
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                mark.unlink(missing_ok=True)
+                tid = self.new("ok")
+                self.task("start", tid)
+                self.wait_for(mark.exists)
+                self.wait_for(lambda: process_gone(self.run_state(tid)["pid"]))
+                self.assertEqual((self.run_state(tid)["stage"], self.run_state(tid)["snap"]), ("review", ""))
+                if committed:
+                    self.git(self.run_state(tid)["worktree"], "commit", "-q", "--allow-empty", "-m", "by hand")
+                self.task()
+                self.assertEqual(self.wait(tid), "Blocked" if committed else "In review")
+                self.assertEqual("the worktree's HEAD moved" in self.comments(tid)[-1], committed)
+                self.assertEqual("Verdict: pass" in self.comments(tid)[-1], not committed)
+
     def test_a_run_whose_worktree_changed_is_not_resumed(self):
         for change, why in (("commit", "the worktree's HEAD moved"), ("remove", "is gone")):
             with self.subTest(change):

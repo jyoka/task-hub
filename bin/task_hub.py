@@ -267,7 +267,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
 # link: the team's Issue (`task share`) as launch read it, so finish adds its Closes without asking GitHub again.
 # agent_pid, agent_started: the agent running now (its own process group, agent_process), so what is left of it can be
-# stopped. head: HEAD before the agent's launch. snap: `<tree> <HEAD>` while a reviewer or replanner runs, so a run
+# stopped. head: HEAD before the agent's launch, or as its review began. snap: `<tree> <HEAD>` while a reviewer or replanner runs, so a run
 # that dies before restore leaves the next launch something to restore. snap_left: the worktree as that helper left it,
 # in the same form, noted when the card became the human's (settle_dead_run). review_attempt: which review is running
 # (0 to [runner] review_retries), and during a retry that retry's number (review_loop).
@@ -3478,12 +3478,12 @@ def resumable(t, counted=True):
         return f"it was resumed {MAX_RESUMES} time(s) already"
     if not (wt / ".git").exists():
         return f"its worktree {home(wt)} is gone"
-    # finishing commits itself; during review, a commit is the reviewer's, which its snapshot takes back
-    if t.get("head") and stage not in ("review", "finishing") and \
+    # finishing commits itself; while a reviewer works, a commit is the reviewer's, which its snapshot takes back (none
+    # yet: no reviewer had started, and there is nothing to undo). The agent is told never to commit, and nothing tells
+    # a commit of its own from a person's
+    if t.get("head") and stage != "finishing" and not (stage == "review" and t.get("snap")) and \
             git_shared(wt, "rev-parse", "HEAD").stdout.strip() != t["head"]:
-        return "the worktree's HEAD moved since its agent started (a commit by someone else)"
-    if stage == "review" and not t.get("snap"):  # nothing to undo the reviewer's edits with
-        return "it stopped during review with no snapshot of the worktree to go back to"
+        return f"the worktree's HEAD moved during {stage} (a commit by someone else, or by the agent against its rules)"
     if stage == "preparing" and not prompt_file(t).exists():
         return "its prompt is gone"
     if stage == "retry" and not retry_file(t).exists():
@@ -5230,6 +5230,7 @@ def run_review(t, report, say, usage=None, state=None):
         if not t.get("research"):
             return None  # finish() blocks it as "changed no files"
         diff = "(no file changes: this is a research task, and the agent's report above is the deliverable)"
+    t["head"] = git_shared(wt, "rev-parse", "HEAD").stdout.strip()  # for resumable, until the snapshot is made
     set_stage(t, "review")
     i = outlast(lambda _again: issue(t), say)  # the agent's work is done: it must not be blocked for one bad read
     comments = comments_file(t).read_text().strip() if comments_file(t).exists() else ""

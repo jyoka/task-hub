@@ -911,7 +911,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | `automated review did not pass after ...`、`automated review stopped after ...: <止まった条件>` | 自動レビューの `needs changes` が、差し戻しのあとも残りました([task-format.md](task-format.md#自動レビューの差し戻し))。Issue のレポートの最後の `## Suggested instructions` を読み、よければそのまま Ready に戻します。指摘が誤りなら、そのコメントを直すか、理由をコメントに書いてから戻します |
 | `automated review: blocked: ...` | reviewer が、人にしか出せない情報が要ると判断しました。求められたものを Issue に書いてから Ready に戻します |
 | `the run stopped unexpectedly again, after resuming once at <段階>` | `task _run` プロセスが予期せず止まり(クラッシュ、kill、Mac の再起動、herdr のペインを閉じた)、task-hub が 1 回だけ再開しましたが、再開した実行もまた止まりました。`task log <番号>` で止まったところを見てから Ready に戻します |
-| `the run stopped unexpectedly; not resumed: <わけ>` | `task _run` プロセスが止まりましたが、再開しませんでした。わけは、Ctrl-C で止めた(`it was stopped with Ctrl-C`)、worktree が消えた、worktree で誰かがコミットした(`HEAD moved`)、続けるのに要る記録やプロンプトがない、などです。直してから Ready に戻します |
+| `the run stopped unexpectedly; not resumed: <わけ>` | `task _run` プロセスが止まりましたが、再開しませんでした。わけは、Ctrl-C で止めた(`it was stopped with Ctrl-C`)、worktree が消えた、worktree で誰かがコミットした(`HEAD moved`。エージェントが決まりを破ってコミットしたときも。人のコミットと見分けられないので、続けてよいかはあなたが決めます。よければ Ready に戻すと、そのコミットから続きます)、続けるのに要る記録やプロンプトがない、などです。直してから Ready に戻します |
 | `the run stopped unexpectedly; could not resume it: <わけ>` | 再開しようとしましたが、起動できませんでした(残ったエージェントが止まらない、herdr のタブが開かない、など)。わけを直してから Ready に戻します |
 | `usage limit of <エージェント>; task-hub resumes it at <時刻>` | エージェントが利用の上限に当たりました。何もしなくてかまいません。時刻を過ぎると task-hub が止まった段階から続けます([利用の上限で止まった](#利用の上限で止まった)) |
 | `the usage limit of <エージェント> reset, but the run does not go on: <わけ>`、`usage limit of <エージェント> (until <時刻>), after waiting for it 3 times: not resumed` | 上限は戻りましたが、続けられませんでした(worktree が消えた、誰かがコミットした、1 つの実行で 3 回より多く上限に当たった、など)。`task log <番号>` を見てから Ready に戻します |

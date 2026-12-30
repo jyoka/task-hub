@@ -205,7 +205,7 @@ classDiagram
 | `display` | 手元(`runs/<id>.json`。`start_run` が書き、In review で herdr のタブを閉じるときに `task _run` が空に戻す) | `tab` と `workspace` がどの表示役の id か(`herdr` か `rex`)。Rex では `tab` が block の id、`workspace` がセッションの id。タブのないバックグラウンドなら空。空で `tab` か `workspace` があれば herdr(この欄がないころの記録) |
 | `merges` | 手元(`runs/<id>.json`。`note_merge` が書く。実行をまたいで残る) | task-hub が base を PR のブランチにマージして作ったコミット(新しい 20 個)。キューは、これだけなら push してよい(`check_unseen`) |
 | `snap_left` | 手元(`runs/<id>.json`。`settle_dead_run` が書き、`launch` が空に戻す) | レビュー中に落ちた実行のカードを Blocked にしたときの worktree(`snap` と同じ形)。次の開始は、worktree がこのままのときだけ `snap` まで戻す |
-| `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
+| `agent_pid`、`agent_started`、`head`、`snap`、`review_attempt`、`interrupted`、`stopping` | 手元(`runs/<id>.json`。`task _run` が書き、`launch` が空に戻す) | 今のエージェントのプロセス(グループ)と開始時刻、エージェントを起動する前(レビューの段階ではその始め)の HEAD、reviewer か replanner の間の `snapshot`(`<tree> <HEAD>`)、レビューか差し戻しの何回目か(`0` から `[runner] review_retries` まで)、実行かエージェントが最後に止まった理由(`SIGHUP`、`SIGTERM`、`SIGINT`、`the agent was killed (SIGKILL)`、watchdog がエージェントを止めたときの `silent`、`the run process is gone`)。5 章 |
 | `resumes`、`resumed`、`resume_stage`、`resumed_at` | 手元(`runs/<id>.json`。`relaunch` と `task _run` が書き、`launch` が空に戻す) | この実行を再開した回数(`MAX_RESUMES` まで)、再開した段階(空白で区切る)、次の `task _run` が続ける段階(読んだら空にする)、`relaunch` が起動し直した時刻。4.3 |
 | `limit_until`、`limit_agent`、`limit_waits`、`resume_why` | 手元(`runs/<id>.json`。`limit_stop`、`limit_relaunch`、`relaunch`、`task _run` が書き、`launch` が空に戻す) | 利用の上限で止まった実行が段階から続ける時刻(エージェントの言った時刻の 2 分後。ISO の時刻とオフセット。続けたら空)、上限に当たったエージェント、この実行が上限を待った回数(`MAX_LIMIT_WAITS` の 3 まで)、数えない再開(`limit_relaunch` と、`relaunch(counted=False)`)が次の `task _run` に伝える再開のわけ(読んだら空にする)。空なら数えた再開。4.3 の「利用の上限」 |
 | `undelivered`、`drafts` | 手元(`runs/<id>.json`。`set_aside_report` が書き、`launch` と `cmd_fix` が空に戻す) | `share/reports/` によけた、Issue に出ていないレポートのファイル名(空白で区切る)。`undelivered` は前の実行のもの、`drafts` はこの実行のエージェントが書き直す前のもの。Issue のコメントが置き場所を書く(`undelivered_line`。`drafts` は、コメントにレポートがないときだけ) |
@@ -499,7 +499,7 @@ flowchart TB
 |---|---|
 | `preparing`、`setup` | 最初から(`[setup]` は何度動かしても同じ結果になる約束。プロンプトは作り直さない) |
 | `agent` | エージェントを再開のコマンドで起動。そのあとは今までどおり review、finish |
-| `review` | `snap` で worktree を戻し(`undo_helper`。戻した分は `kept/task/<id>-...` のブランチに残す)、`prompts/<id>-report.md` があればレポートを worktree に戻して(`unhide_report`)、reviewer を新しく起動。`review_attempt` が n なら n 回の差し戻しのあとのレビュー(差し戻しは増えない)。それまでの指摘と変更の行数は `prompts/<id>-review.json` から読む |
+| `review` | `snap` で worktree を戻し(`undo_helper`。戻した分は `kept/task/<id>-...` のブランチに残す。空なら reviewer はまだ始まっていないので、何も戻さない)、`prompts/<id>-report.md` があればレポートを worktree に戻して(`unhide_report`)、reviewer を新しく起動。`review_attempt` が n なら n 回の差し戻しのあとのレビュー(差し戻しは増えない)。それまでの指摘と変更の行数は `prompts/<id>-review.json` から読む |
 | `retry` | 差し戻しのプロンプト(`prompts/<id>-retry.md`)で、エージェントを再開のコマンドで起動。`review_attempt` はその差し戻しの番号。そのあと次のレビュー |
 | `finishing` | `prompts/<id>-finish.json`(`review_loop` の結果とエージェントの終了コード)で `finish` をもう一度。commit、push、PR は同じ結果になる。Issue の最後のレポートが「Resumed once」の行のほかは同じ本文なら、コメントを書かない |
 
@@ -1564,7 +1564,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | `task _run` が落ちた(kill -9、クラッシュ、再起動) | 次の同期が `resumable` を確かめ、通れば `relaunch` で段階から 1 回だけ再開する。カードは In progress のまま。`task _run` が始まらなかった開始(`never_ran`)の始め直しは、この 1 回に数えない |
 | エージェントだけが外から kill された | 同じ `task _run` がその場で 1 回だけ起動し直す(POSIX) |
 | 再開も止まった(2 回目) | Blocked。理由は `the run stopped unexpectedly again, after resuming once at <段階>`。残ったレポートはコメントに載せる |
-| `resumable` でない(段階、Ctrl-C、worktree がない、HEAD が動いた、`snap` や再開に要るプロンプトがない) | Blocked。理由は `the run stopped unexpectedly; not resumed: <わけ>` |
+| `resumable` でない(段階、Ctrl-C、worktree がない、HEAD が動いた、再開に要るプロンプトがない) | Blocked。理由は `the run stopped unexpectedly; not resumed: <わけ>` |
 | `relaunch` の失敗(残ったエージェントが止まらない、herdr のタブが開かない、ファイルが書けない) | Blocked。理由は `the run stopped unexpectedly; could not resume it: <わけ>`。同期の残りは止めない |
 | エージェントが利用の上限に当たった(読める形の文で、失敗で終わった) | 段階を残して Blocked(`usage limit of <エージェント>; task-hub resumes it at <時刻>`)。時刻のあとの同期が段階から再開する。上限の間は同じエージェントの Ready のカードを始めない。読めない形なら今までどおり |
 | 上限のあとの再開ができない(`resumable` でない、起動の失敗) | Blocked のまま。理由は `the usage limit of <エージェント> reset, but the run does not go on: <わけ>` |
@@ -1824,6 +1824,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_an_agent_left_behind_is_stopped_before_a_person_starts_the_card_again`、
     `test_the_agent_of_a_conflict_fix_that_died_is_stopped_before_the_queue_goes_on`、
     `test_a_process_that_got_the_pid_of_an_old_agent_is_never_stopped`)
+67. レビューの段階に入ってから `snap` を書くまでの間に落ちた実行も再開する。その間に誰かがコミットしていれば再開しない
+    (`test_a_run_that_died_as_its_review_began_is_resumed_unless_someone_committed_since`)
 
 ## 10. テストの仕組み
 
