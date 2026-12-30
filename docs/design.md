@@ -676,6 +676,9 @@ stateDiagram-v2
     Ready --> Done: task done
     InProgress --> Done: task done
     Blocked --> Done: task done
+    Done --> Backlog: task change start
+    Ready --> Backlog: task change start
+    Blocked --> Backlog: task change start
 ```
 
 ### In progress の段階と、生きている実行のガード

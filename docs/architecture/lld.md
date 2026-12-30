@@ -1102,12 +1102,16 @@ sequenceDiagram
   いれば何も書きません
 - `change_start`: `change_cards`(Project と、ラベル `task-hub-change` の Issue)で前のカードを探し、ない部分だけ `create_task`、
   Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。`change_renew` は、古い版のカードのうち
-  マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします。最後に `start` の印を書き、
+  マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします(`change_regoal`。人が直していれば前の文をコメントに残し、Backlog で止めます)。閉じたカードが
+  また要るなら `change_reopen` が開き直します。最後に `start` の印を書き、
   `sync` を呼びます
 - `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark`、マージ先は REST の
-  `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます。数えられない PR は、
+  `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます(PR が既定のブランチの
+  どこから始まるかは `merged_from`)。数えられない PR は、
   そのあとに `confirmed:` があるときだけ数えます(`Change.decided`)
-- `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、C の実行の終わりが見ます
+- `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、`removal_held` が見ます
+- `removal_held`: C を push やマージしてはいけない理由。C の実行の終わり(`change_finish`)と、マージの前(`never_merged` の
+  `sure`)が見ます
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
@@ -1116,14 +1120,14 @@ sequenceDiagram
 - `decides_tests`: 修正が変えたファイルが、テストの動かし方を決めるものか(`CHANGE_GUARD`、確認のコマンドに出てくる名前)。
   そうなら `change_checks` はコマンドを動かさずに止めます。`task change allow` の印があるコミットは通します。
   `change_let_through` は、そのコミットの次の実行からエージェントを外し、`finishing` から始めます
-- `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked のままマージ
+- `change_watch`: `[merge]` と `[autopilot]` より前に動きます。順に、wait for merge の B を戻す、Blocked や Ready のままマージ
   された PR を Done にする(`change_late_merges`)、版の変更と停止(`change_halt`)、断りと催促(`change_answers`)、上限の
   知らせ(`change_meter`)です。相手の返事をカードに書く `change_said` は `change_answers` の中です。1 枚の失敗は `failed` が 1 回だけ出し、ほかのカードは続けます。`start` の印がない(別のアカウントが始めた)約束には、何もしません
 - `change_guard`: 約束のカードのエージェントを起動するたびに、約束を読んで上限を確かめます。使い切っていれば
   `ChangeSpent` で、`limit_stop` がカードを Blocked にします
 - `never_merged`: `enqueue`、`cmd_merge`、`merge_step`、`autopilot_merge`、`review_actions`、`action_message` が見ます。
   `enqueue` と、変更の PR を見つけた `merge_step` は `sure` で呼びます。カードの本文を信じず、ラベルと約束の `start` の目印で、
-  A か C と分かるものだけを通します。読めなければマージしません。実行の記録の `contract` と `part` も見ます
+  A か C と分かるものだけを通し、C は `removal_held` も確かめます。読めなければマージせず、順番を残して次の確認で見直します。実行の記録の `contract` と `part` も見ます
 
 ## 5. 手元のファイル
 

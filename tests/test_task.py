@@ -281,6 +281,8 @@ elif cmd == ["label", "create"]:
 elif cmd == ["issue", "close"]:
     db["issues"][a[2]]["state"] = "CLOSED"
     db["issues"][a[2]]["reason"] = "NOT_PLANNED" if opt("--reason") == "not planned" else "COMPLETED"
+elif cmd == ["issue", "reopen"]:
+    db["issues"][a[2]]["state"] = "OPEN"
 elif cmd == ["pr", "list"]:
     if opt("--repo") in db.get("broken_repos", []):
         fail("HTTP 404: Could not resolve to a Repository")
@@ -415,6 +417,7 @@ elif a[0] == "api" and "/pulls?" in a[1]:  # REST: repos/<owner>/<name>/pulls?he
     prs = [p for p in [db["prs"].get(f"{repo} {head}"), *db.get("older_prs", {}).get(f"{repo} {head}", [])] if p]
     out = [{"merged_at": p.get("merged_at") or ("2026-09-23T00:00:00Z" if p.get("merged") else None),
             "body": p.get("body", ""), "head": {"ref": head, "sha": head_sha(f"{repo} {head}", p)}, "html_url": p.get("url"),
+            "user": {"login": p.get("author") or "jyoka"}, "number": int(p["url"].rsplit("/", 1)[1]) if p.get("url") else 0,
             "base": {"ref": p.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": p.get("merge_sha")}
            for p in prs if state == "all" or p["state"] != "OPEN"][:1]
 elif a[0] == "api" and "/compare/" in a[1]:  # REST: repos/<owner>/<name>/compare/<base>...<head>, from the origin

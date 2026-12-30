@@ -456,7 +456,7 @@ class FindTest(ChangeCase):
         self.assertNotIn("to_fix", self.show("1"))
         self.write_contract("1", CONTRACT.replace("99h", "10M tokens, 2h (proposed; change it)"))
         self.assertIn("leaves no record of tokens", self.task("change", "start", "1", code=1))
-        for text in ("", "budget:", "budget: <!-- for all of it together -->", "budget: (proposed)", "budget: enough"):
+        for text in ("", "budget:", "budget: <!-- for all of it together -->", "budget: (proposed)", "budget: enough", "budget: 2h, 3h"):
             self.write_contract("1", CONTRACT.replace("budget: 99h", text))
             self.assertRegex(self.task("change", "start", "1", code=1), "to_fix.1.:\n.*budget")
         self.assertEqual(self.gh()["items"], {})
@@ -481,6 +481,41 @@ class FindTest(ChangeCase):
         self.assertEqual(words("GET /orders/list", "GET /orders/all"), ["list"])
         self.assertEqual(words(OLD, NEW, "search: price, amount"), ["price", "amount"])
         self.assertEqual(hub.word_spellings("total_yen"), ["total_yen", "total-yen", "totalyen"])
+
+
+class FindAgainTest(ChangeCase):
+    """What a person wrote for an older version, when `find` looks again."""
+
+    def test_the_word_about_a_repo_the_config_does_not_list_is_for_its_version_too(self):
+        n = self.contract(CONTRACT.replace("- mate/report |", "- else/where | no | asked @kei: they never read amount\n- mate/report |"))
+        self.script({**self.scripted, **{f"find {r}": answer("yes", "refund.py:2") for r in ("mate/pay", "mate/report")}})
+        self.task("change", "find", n)
+        self.assertIn("- else/where | no | asked @kei", self.body(n))
+        self.write_contract(n, self.body(n).replace(OLD, '{"amount": 12.50, "currency": "JPY"}'))
+        self.assertIn("else/where: its `no` is for @", self.task("change", "start", n, code=1))
+        for _ in range(2):  # and another run of it gives nothing up
+            self.assertRegex(self.task("change", "find", n), r"(?s)to_fix.*else/where: unchecked")
+            self.assertRegex(self.body(n), r"- else/where \| unchecked \| confirm for @\w+: `no, asked @?kei: they never read amount` was written for @\w+")
+
+    def test_a_contact_written_during_the_search_does_not_keep_an_old_word(self):
+        n = self.contract()
+        self.task("change", "start", n)
+        self.write_contract(n, self.body(n).replace("| refund.py:2 | @sato", "| refund.py:2 | @sato").replace(OLD, '{"amount": 12.50, "tax": 1}'))
+        self.script({**self.scripted, "find mate/pay": {**answer("yes", "refund.py:2"), "wait": "go"}, "find mate/report": answer("yes", "refund.py:2")})
+        search = subprocess.Popen([sys.executable, str(ROOT / "bin/task"), "change", "find", n], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.wait_for(lambda: "find mate/pay" in self.keys())
+        self.write_contract(n, self.body(n).replace("@sato", "@sato @kei"))
+        (self.root / "go").write_text("")
+        search.communicate(timeout=60)
+        self.assertRegex(self.body(n), r"- mate/pay \| unchecked \| confirm for .* \| @sato @kei")
+
+    def test_a_comment_of_the_owner_in_affects_stays(self):
+        n = self.contract(UNSEARCHED.replace("## Affects\n", "## Affects\n<!-- ask Kei about mate/mobile, they fork this -->\n"))
+        self.script({**self.scripted, **{f"find {r}": answer("yes", "refund.py:2") for r in ("mate/pay", "mate/report")}})
+        for _ in range(2):
+            self.task("change", "find", n)
+            self.assertEqual(self.body(n).count("<!-- ask Kei about mate/mobile, they fork this -->"), 1)
+        self.assertNotIn("mate/mobile |", self.body(n))
 
 
 class StartTest(ChangeCase):
@@ -823,13 +858,70 @@ class CheckTest(ChangeCase):
         hub = self.hub_module()
         named = lambda command, path: hub.decides_tests(path, command)
         for path in ("package.json", "web/package.json", "Makefile", "pyproject.toml", "test/conftest.py", ".github/workflows/x.yml",
-                     "jest.config.ts", "sub/ci/deps.txt", "scripts/check.sh", "tools/check.py"):
+                     "jest.config.ts", "sub/ci/deps.txt", "scripts/check.sh", "tools/check.py", ".npmrc", ".pytest.ini", ".cargo/config.toml",
+                     ".yarnrc.yml", "Taskfile.yml"):
             self.assertTrue(named("cd scripts && ./check.sh --out=x; python3 -m tools.check", path), path)
         for path in ("src/refund.ts", "README.md", "docs/ci.md", "src/check.sh.txt", "test/test_x.py"):
             self.assertFalse(named("cd scripts && ./check.sh --out=x; python3 -m tools.check", path), path)
         self.config(change=CONFIG + "mate/pay.guard = tools/**, *.lock\n")
         self.assertEqual(hub.pathspecs({"guard": {"mate/pay": "tools/**, *.lock"}}, "Mate/Pay", "guard"),
                          [":(top,glob)tools/**", ":(top,glob)*.lock"])
+
+    def test_what_a_check_that_hangs_printed_has_no_key_in_the_next_prompt(self):
+        self.env["TASK_CHANGE_CHECK_SECONDS"] = "2"
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", "mate/pay.check = echo SHOP_API_KEY=wxyz5678wxyz5678 began; sleep 600"))
+        n, cards = self.overlap()
+        tid = cards["B mate/pay"]
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertIn(" began", (self.root / f".local/state/task-hub/logs/{tid}.log").read_text())
+        self.move(tid, "Ready")
+        self.task()
+        self.wait_for(lambda: self.keys().count("B mate/pay") == 2)
+        prompt = [c["prompt"] for c in self.agent_calls() if c["key"] == "B mate/pay"][-1]
+        self.assertIn(" began", prompt)
+        self.assertNotIn("wxyz5678", prompt)
+        self.wait(tid)
+        self.wait_ended(tid)
+
+    def test_a_commit_let_through_twice_runs_no_agent_the_second_time_either(self):
+        self.script({**self.scripted, "B mate/pay": {"files": {**FIX["files"], "package.json": "{}\n"}}})
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        commit = re.search(r"--commit (\w+)`", self.gh()["issues"][tid]["comments"][-1]["body"])[1]
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", "mate/pay.check = false"))  # nothing works today
+        self.task("change", "allow", n, "--commit", commit)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.config()
+        self.task("change", "allow", n, "--commit", commit)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.keys().count("B mate/pay"), 1)
+
+    def test_a_new_file_the_runner_reads_cannot_leave_the_old_tests_out(self):
+        """The repo's runner leaves out what test/skip names; the fix breaks the old form and adds that file. Its new test
+        uses both examples and passes only with the fix, but does not ask for the old form."""
+        runner = "import os, sys, unittest\nskip = open('test/skip').read().split() if os.path.exists('test/skip') else []\n" \
+                 "sys.path[:0] = ['.', 'test']\nnames = [f[:-3] for f in sorted(os.listdir('test')) if f.startswith('test_') and f[:-3] not in skip]\n" \
+                 "sys.exit(not unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(names)).wasSuccessful())\n"
+        self.commit("mate/pay", {"run.py": runner})
+        self.config(change=CONFIG.replace(f"mate/pay.check = {CHECK}", "mate/pay.check = python3 run.py"))
+        self.script({**self.scripted, "B mate/pay": {"files": {**FIX["files"], "refund.py": READS_NEW, "test/skip": "test_old\n",
+                                                               "test/test_new.py": NEW_TEST + f"        self.assertNotEqual({OLD}, {NEW})\n"}}})
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.assertIsNone(self.pr_of(tid))
+        self.assertIn("check 3 failed", self.gh()["issues"][tid]["comments"][-1]["body"])
+
+    def test_allow_does_not_send_what_its_agent_stopped_in_the_middle_of(self):
+        self.script({**self.scripted, "B mate/pay": {**FIX, "report": "## Blocked\n\nHalf done: which rounding?\n\n## Report\n\nHalf.\n"}})
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.assertEqual(self.status(tid), "Blocked")
+        commit = subprocess.run(["git", "-C", str(self.root / f".local/share/task-hub/worktrees/{tid}"), "rev-parse", "HEAD"],
+                                capture_output=True, text=True).stdout.strip()
+        self.assertIn("no check asked for a look at", self.task("change", "allow", n, "--commit", commit, code=1))
+        self.assertIsNone(self.pr_of(tid))
 
     def test_a_guard_of_the_config_holds_a_fix_too(self):
         self.config(change=CONFIG + "mate/pay.guard = refund.*\n")
@@ -1413,7 +1505,9 @@ class DecideTest(ChangeCase):
         self.assertEqual(len(self.marks(n, "refused")), 1)
         self.move(cards["B mate/report"], "Ready")
         self.assertIn("mate/pay closed its PR without merging: change the contract, or @yamada writes", self.task())
-        self.says(n, "yamada", "`not needed: mate/pay` they have their own way")
+        self.says(n, "yamada", "I think `not needed: mate/pay` is right")
+        self.assertIn("@yamada wrote it with other words on the line", self.task())
+        self.says(n, "yamada", "`not needed: mate/pay` (they have their own way)")
         self.assertIn("started[1]", self.task())
         self.wait(cards["B mate/report"])
 
@@ -1486,6 +1580,264 @@ class DecideTest(ChangeCase):
         self.wait_ended(cards["C"])
         self.assertIsNone(self.pr_of(cards["C"]))
         self.assertIn("reverted since", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
+
+    def test_the_removal_that_runs_is_not_pushed_once_the_clean_was_taken_back(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.script({**self.scripted, "C": {"wait": "go", **self.scripted["C"]}})
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait_for(lambda: "C" in self.keys())
+        self.task("change", "stop", n, "--reason", "the logs show a reader of the old form")
+        self.task("change", "start", n)
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["C"]), "Blocked")
+        self.wait_ended(cards["C"])
+        self.assertIsNone(self.pr_of(cards["C"]))
+        self.assertIn("nobody said yet that the old form is unused", self.gh()["issues"][cards["C"]]["comments"][-1]["body"])
+
+    def test_the_queue_does_not_merge_the_removal_while_somebody_needs_the_old_form(self):
+        self.config(change=CONFIG + "[merge]\nqueue = on\n")
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        c = cards["C"]
+        self.task("change", "clean", n, "--unused", "x")
+        self.assertEqual(self.wait(c), "In review")
+        self.wait_ended(c)
+        self.task("merge", c)
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        for _ in range(3):
+            self.edited_on_github()
+            self.task()
+        self.assertEqual(self.pr_of(c)["state"], "OPEN")
+        self.assertIn("queue: empty", self.task("merge"))
+        self.assertEqual(self.status(c), "In review")
+        self.assertIn("reverted since", self.task("merge", c, code=1))
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.write_contract(n, self.body(n).replace("## Decide", "- mate/desk | yes | a.py:1 | @kei\n## Decide"))
+        self.assertIn("mate/desk: yes, but it has no card", self.task("merge", c, code=1))
+
+    def test_a_contract_that_cannot_be_read_for_a_moment_costs_no_place_in_the_queue(self):
+        self.config(change=CONFIG + "[merge]\nqueue = on\n")
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        self.task("merge", cards["A"])
+        gh, real = self.root / "gh", self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "issue view {n}" ] && {{ echo "HTTP 502: Bad Gateway" >&2; exit 1; }}\nexec "{real}" "$@"\n')
+        gh.chmod(0o755)
+        self.edited_on_github()
+        self.assertIn("cannot be read", self.task())
+        self.assertEqual(self.pr_of(cards["A"])["state"], "OPEN")
+        gh.unlink()
+        real.rename(gh)
+        def merged():
+            self.edited_on_github()
+            self.task()
+            return self.pr_of(cards["A"])["state"] == "MERGED"
+        self.wait_for(merged)
+
+    def test_a_fix_merged_while_its_card_is_held_in_ready_counts(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        for _ in range(2):
+            self.move(tid, "Ready")
+            self.task()
+            self.wait(tid)
+            self.wait_ended(tid)
+        self.move(tid, "Ready")
+        self.assertIn("fixed 2 times already", self.task())
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(tid)["url"], "--merge"], env=self.env, check=True)
+        self.edited_on_github()
+        self.task()
+        self.assertEqual(self.status(tid), "Done")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_a_draft_no_check_ran_for_does_not_count_when_it_is_merged(self):
+        self.script({**self.scripted, "A": {"files": {"order.py": GIVES_NEW}, "report": "## Blocked\n\nWhich currency?\n\n## Report\n\nhalf\n"}})
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        self.assertNotIn("change: checked", self.pr_of(cards["A"])["body"])
+        self.edit_db(lambda db: next(p for k, p in db["prs"].items() if k.endswith(f" task/{cards['A']}")).update(isDraft=False))
+        self.merge(cards["A"])
+        self.assertIn("merged without task-hub's checks", self.show(n))
+        self.assertIn("state: overlap", self.show(n))
+        self.assertNotIn("B mate/pay", self.keys())
+
+    def test_a_card_that_was_closed_is_opened_again_when_its_team_is_affected_after_all(self):
+        n, cards = self.overlap("B mate/report")
+        tid, body = cards["B mate/pay"], self.body(n)
+        self.write_contract(n, body.replace("- mate/pay | yes", "- mate/pay | no"))
+        self.task("change", "start", n)
+        self.task("done", tid)
+        self.write_contract(n, body)
+        self.assertIn(f"#{tid} (B mate/pay) was closed without a merged PR: it is open again", self.task("change", "start", n))
+        self.assertEqual(self.wait(tid), "In review", self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.wait_ended(tid)
+        self.assertEqual(self.gh()["issues"][tid]["state"], "OPEN")
+        self.merge(tid)
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait(cards["C"])
+        self.wait_ended(cards["C"])
+
+    def test_a_card_closed_as_not_needed_is_opened_again_for_a_new_version(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.says(n, "yamada", "not needed: mate/pay")
+        self.script({**self.scripted, "C": {"report": False}})
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait(cards["C"])
+        self.wait_ended(cards["C"])
+        self.assertEqual(self.status(tid), "Done")
+        self.task("change", "start", n)
+        self.assertEqual(self.status(tid), "Done")  # still not needed
+        self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app\nconfirmed: mate/report")
+        self.script({**self.scripted, "B mate/pay": {"files": {"refund.py": READS_BOTH, "test/test_both.py": BOTH_TEST.replace("1250", "1251").replace("12.50", "12.51")}}})
+        self.task("change", "start", n)
+        self.assertEqual(self.wait(tid), "In review", self.gh()["issues"][tid]["comments"][-1]["body"])
+
+    def test_a_repo_written_in_other_letters_is_the_same_team(self):
+        n, cards = self.overlap()
+        (self.root / "origins/Mate").mkdir()  # GitHub takes a name in any letters
+        (self.root / "origins/Mate/Pay.git").symlink_to(self.root / "origins/mate/pay.git")
+        self.write_contract(n, self.body(n).replace("- mate/pay |", "- Mate/Pay |"))
+        self.assertIn("made: no new card", self.task("change", "start", n))
+        self.assertNotIn("has no card", self.show(n))
+        self.assertEqual(len([k for k in self.gh()["prs"] if "ay" in k.lower()]), 1)
+        self.merge(cards["B mate/pay"])
+        self.merge(cards["B mate/report"])
+        self.task("change", "clean", n, "--unused", "x")
+        self.wait(cards["C"])
+        self.wait_ended(cards["C"])
+
+    def test_what_a_person_added_to_a_goal_is_not_lost_with_a_new_version(self):
+        n, cards = self.overlap()
+        tid, other = cards["B mate/pay"], cards["B mate/report"]
+        self.edit_db(lambda db: db["issues"][tid].update(body=db["issues"][tid]["body"].replace("\n", "\r\n") + "\r\n\r\nKeep the CSV export working.\r\n"))
+        self.edit_db(lambda db: db["issues"][other].update(body=db["issues"][other]["body"].replace("- [ ]", "- [x]").replace("\n", "\r\n")))
+        self.edited(n)
+        self.says(n, "tanaka", "confirmed: jyoka/app")
+        out = self.task("change", "start", n)
+        self.assertIn(f"#{tid} (B mate/pay) does not start yet: somebody had changed its Goal", out)
+        self.assertEqual(self.status(tid), "Backlog")
+        self.assertIn("> Keep the CSV export working.", self.gh()["issues"][tid]["comments"][-1]["body"])
+        self.assertNotIn(f"#{other} (B mate/report) does not start yet", out)
+        self.edit_db(lambda db: db["issues"][tid].update(body=db["issues"][tid]["body"] + "\n\nKeep the CSV export working.\n"))
+        self.task("change", "start", n)
+        self.wait(tid)
+        self.assertIn("Keep the CSV export working.", [c["prompt"] for c in self.agent_calls() if c["key"] == "B mate/pay"][-1])
+
+    def test_a_decision_reads_the_way_people_write_it(self):
+        n, cards = self.overlap("B mate/report")
+        for text in ("- not needed: mate/pay", "Not needed: mate/pay.", "not needed: @mate/pay",
+                     "**not needed**: [mate/pay](https://github.com/mate/pay)", "not needed: https://github.com/mate/pay"):
+            self.edit_db(lambda db: db["issues"][n].update(comments=[c for c in db["issues"][n]["comments"] if c["author"]["login"] != "yamada"]))
+            self.assertIn("state: migrating", self.show(n))
+            self.says(n, "yamada", text)
+            self.assertIn("state: waiting to clean", self.show(n), text)
+
+    def test_a_decision_is_not_taken_from_an_example_or_a_question(self):
+        n, cards = self.overlap("B mate/report")
+        for text in ("Should I write this?\n\n```\nnot needed: mate/pay\n```\n", "Do not let me write\n\n    not needed: mate/pay\n\nyet",
+                     "not needed: mate/pay? No, not yet", "not needed: mate/pay is wrong"):
+            self.says(n, "yamada", text)
+            self.assertIn("state: migrating", self.show(n), text)
+        self.says(n, "yamada", "not needed: mate/pay (they closed that service)")
+        self.assertIn("state: waiting to clean", self.show(n))
+
+    def test_not_needed_on_a_draft_does_not_count_for_what_is_written_later(self):
+        n = self.contract()
+        self.says(n, "yamada", "not needed: mate/pay")
+        self.edited(n)
+        n, cards = self.start(number=n)
+        self.assertIn("B mate/pay", cards)
+        self.wait(cards["A"])
+        self.merge(cards["A"])
+        for part in ("B mate/pay", "B mate/report"):
+            self.wait(cards[part])
+        self.merge(cards["B mate/report"])
+        self.assertIn("state: migrating", self.show(n))
+
+    def test_a_repo_named_in_a_sentence_is_said_at_the_start(self):
+        n = self.contract(CONTRACT.replace("## Affects\n", "## Affects\n- also other/team, says Aoki (see src/a.py)\n\n### more/teams\n\n"))
+        out = self.task("change", "start", n)
+        self.assertIn("other/team, more/teams", out)
+        self.assertNotIn("mate/pay, ", re.search(r".*other/team, more/teams.*", out)[0])
+
+    def rebased(self, n, tid):
+        """The PR of two commits was merged with GitHub's `Rebase and merge`: their copies on main, oldest first."""
+        repo, seed = "mate/pay", self.root / "seed-rebase"
+        subprocess.run(["git", "clone", "-q", str(self.root / f"origins/{repo}.git"), str(seed)], check=True, capture_output=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(seed), *a], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
+        git("checkout", "-q", f"task/{tid}")
+        (seed / "refund.py").write_text(READS_BOTH + "# as asked\n")
+        git("add", "-A")
+        git("commit", "-qm", "as asked")
+        git("push", "-q", "origin", f"task/{tid}")
+        head = git("rev-parse", "HEAD")
+        number = self.pr_of(tid)["url"].rsplit("/", 1)[1]
+        git("push", "-q", "origin", f"HEAD:refs/pull/{number}/head")  # as GitHub keeps it, whatever happens to the branch
+        git("checkout", "-q", "main")
+        (seed / "moved.txt").write_text("main moved on\n")
+        git("add", "-A")
+        git("commit", "-qm", "other work")
+        for commit in git("rev-list", "--reverse", f"main..{head}").split():
+            git("cherry-pick", commit)
+        git("push", "-q", "origin", "main")
+        made = git("rev-list", "--reverse", "-2", "main").split()
+        self.edit_db(lambda db: next(p for k, p in db["prs"].items() if k.endswith(f" task/{tid}")).update(
+            state="MERGED", merged=True, merge_sha=made[-1], head_sha=head))
+        self.edit_db(lambda db: db["issues"][tid].update(state="CLOSED"))
+        self.edited_on_github()
+        self.task()
+        return made
+
+    def test_a_revert_after_a_rebase_merge_is_seen(self):
+        n, cards = self.overlap("B mate/report")
+        made = self.rebased(n, cards["B mate/pay"])
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.commit("mate/pay", {"refund.py": READS_OLD}, f'Revert "fix"\n\nThis reverts commit {made[0]}.')
+        self.assertIn("was merged, and reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_rebase_merge_whose_files_are_all_back_is_seen(self):
+        n, cards = self.overlap("B mate/report")
+        self.rebased(n, cards["B mate/pay"])
+        self.commit("mate/pay", {"refund.py": READS_OLD, "test/test_both.py": None}, "back to how it was")
+        self.assertIn("was merged, and reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_second_revert_after_a_confirmation_is_seen(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        seed = self.root / "seed-2"
+        subprocess.run(["git", "clone", "-q", str(self.root / "origins/mate/pay.git"), str(seed)], check=True, capture_output=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(seed), *a], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
+        git("revert", "--no-edit", "-m", "1", self.pr_of(cards["B mate/pay"])["merge_sha"])
+        git("push", "-q", "origin", "main")
+        self.task("change", "clean", n, "--unused", "x", code=1)
+        git("revert", "--no-edit", "HEAD")
+        git("push", "-q", "origin", "main")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        git("revert", "--no-edit", "HEAD")
+        git("push", "-q", "origin", "main")
+        self.assertIn("was merged, and reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.says(n, "tanaka", "confirmed: mate/pay")  # seen, and right this way
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_a_revert_that_was_reverted_with_merge_commits_counts_for_nothing(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        seed = self.root / "seed-r"
+        subprocess.run(["git", "clone", "-q", str(self.root / "origins/mate/pay.git"), str(seed)], check=True, capture_output=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(seed), *a], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
+        sha = self.pr_of(cards["B mate/pay"])["merge_sha"]
+        for branch in ("one", "two"):
+            git("checkout", "-qb", branch)
+            git("revert", "--no-edit", "-m", "1", sha)
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", f"Merge pull request from mate/{branch}", branch)
+            sha = git("rev-parse", "HEAD")
+            git("push", "-q", "origin", "main")
+            if branch == "two":
+                self.task("change", "clean", n, "--unused", "x")
+        self.assertEqual(self.marks(n, "reverted"), [])
 
     def test_a_waived_card_that_cannot_be_closed_does_not_keep_the_others_open(self):
         n, cards = self.overlap()
