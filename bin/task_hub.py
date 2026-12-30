@@ -12967,7 +12967,8 @@ def change_deliver(t, wt, partner, base, say):
     try:  # the partner was told not to merge it, and must learn that this is over
         comments = pr_comments(t)
         halts = pr_marks(comments, CHANGE_MARK + "changed ") + pr_marks(comments, CHANGE_MARK + "stopped ")
-        if halts:
+        # read again: an edit since the checks was told on this PR already, and it is for an older version once more
+        if halts and not change_moved(t, read_change(t["contract"].partition("@")[0])):
             pr_say(t, ["renewed", partner["version"], str(len(halts))], partner["renewed"], comments)
     except GitHubAway:
         raise

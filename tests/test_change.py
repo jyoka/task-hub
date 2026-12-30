@@ -1089,6 +1089,58 @@ class DecideTest(ChangeCase):
         self.edited_on_github()
         self.assertIn("state: waiting to clean", self.show(n))  # the same account, by hand
 
+    def held_at(self, *words):
+        """gh waits just before its first call that has these words, until the returned function is called: what happens
+        meanwhile falls between two steps of a run."""
+        gh, real = self.root / "gh", self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'''#!/bin/sh
+case "$*" in *{"*".join(w.replace(" ", "\\ ") for w in words)}*)
+  if mkdir "{self.root}/held" 2>/dev/null; then while [ ! -e "{self.root}/let-go" ]; do sleep 0.05; done; fi;;
+esac
+exec "{real}" "$@"
+''')
+        gh.chmod(0o755)
+        self.wait_for(lambda: self.edited_on_github() or self.task() and (self.root / "held").exists(), 30)
+        return lambda: (self.root / "let-go").write_text("")
+
+    def test_a_pr_opened_just_after_the_edit_is_told_too(self):
+        """The contract is edited, and a check tells everyone, between a run's last look at it and its PR."""
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(cards["A"])["url"]], env=self.env, check=True)
+        go = self.held_at("pr create", "mate/pay")
+        self.write_contract(n, self.body(n).replace("1250", "1251"))
+        self.task()
+        self.assertEqual(len(self.marks(n, "changed")), 1)
+        go()
+        tid = cards["B mate/pay"]
+        self.wait_for(lambda: self.status(tid) in ("Blocked", "In review"))
+        self.wait_ended(tid)
+        self.edited_on_github()
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertEqual([len(self.pr_marks(tid, k)) for k in ("changed", "renewed")], [1, 0])
+        self.assertEqual(len(self.marks(n, "changed")), 1)
+
+    def test_a_pr_updated_just_after_another_edit_is_not_called_ready(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        self.edited(n)
+        self.task("change", "start", n)
+        go = self.held_at("pr edit", "mate/pay")
+        self.write_contract(n, self.body(n).replace("1251", "1252"))
+        self.task()
+        go()
+        self.wait_for(lambda: self.status(tid) in ("Blocked", "In review"))
+        self.wait_ended(tid)
+        self.edited_on_github()
+        self.task()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertEqual([len(self.pr_marks(tid, k)) for k in ("changed", "renewed")], [2, 0])
+        self.assertIn("Please do not merge this now", self.pr_of(tid)["comments"][-1]["body"])
+
     def test_a_mark_somebody_else_wrote_on_the_pr_hides_nothing(self):
         n, cards = self.overlap()
         tid = cards["B mate/pay"]
