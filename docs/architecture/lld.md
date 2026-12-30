@@ -1100,7 +1100,11 @@ sequenceDiagram
   `place_there`(書かれた行が本当にあるか)。どこで失敗しても `unchecked` です。書く直前に Issue を読み直し、版が変わって
   いれば何も書きません
 - `change_start`: `change_cards`(Project と、ラベル `change-card` の Issue)で前のカードを探し、ない部分だけ `create_task`、
-  Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。最後に `start` の印を書き、`sync` を呼びます
+  Project に載っていなければ `add_card`、Blocked by の足りない分だけ足します。`change_renew` は、古い版のカードのうち
+  マージ済みを閉じ、開いている PR を止めてから(`change_halt`)、本文を新しい版にします。最後に `start` の印を書き、
+  `sync` を呼びます
+- `change_merge`: 部分の PR がマージされ、約束の今の版に数えられるか。版は PR の本文の `checked_mark` にあります。別の版の PR は、
+  最後の `start` の印に `taken:<カード>` があるときだけ数えます
 - `change_gate`: `change_hold` の理由を `waits_for` に足します。約束が読めないカードは始めません。`task list` は
   `change-held.json` を読むだけです
 - `finish`: 約束のカードなら、push の前に `change_finish` を呼びます。版が変わったか止まっていれば、A と C も push しません。
@@ -1917,8 +1921,9 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 78. `task change start` と B の実行は、途中で kill してやり直しても、カードも PR も増えない
     (`test_9_start_again_or_after_a_kill_makes_nothing_twice`、
     `test_9_a_run_killed_after_it_opened_its_pr_opens_no_second_one`)
-79. 版が変わると古い版の PR は止まり、催促と知らせは 1 回ずつで、上限を超えると新しい AI は始まらない
+79. 版が変わると古い版の PR は止まり、新しい版の分には数えず、催促と知らせは 1 回ずつで、上限を超えると新しい AI は始まらない
     (`test_6_a_contract_changed_midway_stops_the_prs_of_the_old_version`、
+    `test_an_edit_and_a_start_between_two_checks_stop_the_open_prs_all_the_same`、
     `test_7_silence_is_told_to_the_tie_break_person_and_is_no_yes`、
     `test_8_no_ai_starts_once_the_budget_of_the_change_is_used_up`)
 

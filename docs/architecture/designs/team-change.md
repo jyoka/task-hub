@@ -82,7 +82,7 @@ sequenceDiagram
 3. B と C: A の PR がマージされていない。Issue が閉じただけでは足りない
 4. B: ほかの相手が PR を断った(約束を直すか、決める人が `not needed: owner/name` と書くまで)
 5. B: 同じ PR をもう 2 回直した
-6. C: マージされていない B がある。`task change clean` の記録が今の版にない
+6. C: マージされていないか、別の版でマージされた B がある。`task change clean` の記録が今の版にない
 7. 使用量が上限に着いた
 
 ### 4 つの確認(change_checks)
@@ -108,7 +108,7 @@ B では draft の PR を作りません。
 - 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
   `stop`、`stopped`、`changed`、`refused`、`escalated`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
-  確認し直したことを知らせる `renewed` を書く。
+  確認し直したことを知らせる `renewed` を書く。PR の本文には、確認した版の `checked` を書く。
   gh にサインインしている人が書いたものだけを数える
 - 実行の記録(`runs/<id>.json`)に `contract`、`part`、`change_used` を足す。カードの本文から行を消しても、B だと分かる
 - 出来事 `change` を足す。約束の Issue の番号か、B のカードの番号を持つ
@@ -192,6 +192,11 @@ B では draft の PR を作りません。
   信じるため。ほかの人の task-hub では、カードは「カードがない」という理由で始まらない
 - 版が変わる前にマージされた A や B は、やり直さない。`start` が並べ、残すか戻すかは人が決める。A が新しい版に合わないときは、
   新しい約束を作る
+- PR が数えられるのは、確認した版だけ。どの版かは、PR の本文の最後の行 `<!-- task-hub change: checked <版> -->` に書く。
+  カードの本文は `start` で新しい版に変わるので、PR の中身がどちらの版かは分からないため。別の版でマージされた PR は、
+  人が見てから `start` すると数える。`start` の目印に `taken:<カード>` と残す
+- `start` は、古い版のカードを書き直す前に、開いている PR を止める(`change_halt`)。書き換えと `start` の間に、確認が
+  1 回も動かないことがあるため
 - Merge と違い、通知の Reject ボタンは B にも付く。自分が出した PR を自分で取り下げるため。相手の「断り」には数えない
 - 使った量は `metrics.jsonl` と、動いている実行や途中で落ちた実行の `change_used` を足す。どちらもこのマシンの記録だけ
 - `find` と `new` の使用量は上限に入らない。カードがまだないため

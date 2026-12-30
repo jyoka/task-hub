@@ -6532,7 +6532,7 @@ def finish(t, report, code, say, auto_review="", blocked_override="", again=Fals
         if sandbox_mode() == "off":
             push_branch(wt, t["branch"], say)
         head = git_shared(wt, "rev-parse", "HEAD").stdout.strip()
-        body, kept_pr = fit_report(t, parsed, lambda p: p.pr_body(t))
+        body, kept_pr = fit_report(t, parsed, lambda p: p.pr_body(t) + checked_mark(t))
         if kept_pr:
             say(f"== the report is too long for the PR: cut there, the whole of it is in {home(kept_pr)}")
         t["pr"] = upsert_pr(t, body, bool(parsed.blocked), base.split("/", 1)[-1])
@@ -11698,6 +11698,12 @@ class Change:
         return {part.replace(":", " "): number for part, _, number in found if number.isdigit()}
 
     @property
+    def taken(self):
+        """The cards whose PR was merged for another version, and which the last start, for this one, took as it is."""
+        m = self.last("start")
+        return {w.partition(":")[2] for w in m[1] if w.startswith("taken:")} if m and m[1][:1] == [self.version] else set()
+
+    @property
     def waived(self):
         """The repos the tie-break person wrote `not needed: owner/name` about: lower case."""
         who = self.person("tie-break").lower()
@@ -12180,13 +12186,31 @@ def change_repo(change, part):
     return part.partition(" ")[2] or change.repo
 
 
-def change_merged(change, part):
-    """Whether the PR of a part's card was merged. Its Issue being closed says nothing: anyone can close one."""
+def checked_mark(t):
+    """The last line of the PR of a change's card, "" for any other: the version it was checked for. In the PR itself,
+    because the card's Goal moves on to the next version while its PR is still the old one."""
+    return f"\n\n{CHANGE_MARK}checked {t['contract'].partition('@')[2]} -->" if t.get("contract") else ""
+
+
+def checked_for(pull):
+    """The version the PR was checked for (checked_mark), "" when it does not say."""
+    return (re.findall(rf"(?m)^{re.escape(CHANGE_MARK)}checked (\w+) -->", pull.get("body") or "") or [""])[-1]
+
+
+def change_merge(change, part):
+    """(whether the PR of a part's card was merged and counts, why not). Its Issue being closed says nothing: anyone can
+    close one. A PR merged for another version than the contract's was never checked for this one: it counts once its
+    owner read that and ran `task change start` (Change.taken)."""
     number = change.cards.get(part)
     if not number:
-        return False
+        return False, "has no card"
     pull = merged_pull({"id": number, "repo": change_repo(change, part), "pr": load_run(number).get("pr", "")})
-    return bool(pull and (pull.get("merged") or pull.get("merged_at")))
+    if not pull or not (pull.get("merged") or pull.get("merged_at")):
+        return False, "was closed without a merged PR"
+    if (old := checked_for(pull)) == change.version or number in change.taken:
+        return True, ""
+    return False, (f"was merged for @{old}" if old else "was merged without task-hub's checks") + \
+        f", not for @{change.version}: look at it yourself, then `task change start {change.id}` takes it as it is"
 
 
 def change_used(change, of=None):
@@ -12285,7 +12309,8 @@ def change_hold(t, change, open_):
             return f"part {p} of change #{change.id} has no card ({again})"
         if number in open_:
             return f"the PR of part {p} (#{number}) is not merged ({open_[number]['status']})"
-        return "" if change_merged(change, p) else f"#{number} (part {p}) was closed without a merged PR"
+        merged, why = change_merge(change, p)
+        return "" if merged else f"#{number} (part {p}) {why}"
     if part != "A" and (why := unmerged("A")):
         return why
     if part == "C":
@@ -12479,14 +12504,16 @@ def change_start(a):
                         set_status(t, BACKLOG)
                     set_text(t, "Target repo", repo)
             cards[part] = t
-        lines += change_renew(change, cards, parts, cfg)
+        with file_lock(RUNS / "change-watch.lock", wait=True):  # a check may be at the same PRs
+            said, taken, renewed = change_renew(change, cards, parts, cfg)
+        lines += said
         for part, t in cards.items():
             if part == "C" or part not in parts or t.get("running"):
                 continue
-            if t["status"] == BACKLOG or again and t["status"] == BLOCKED:
+            if t["status"] == BACKLOG or (again or part in renewed) and t["status"] == BLOCKED:
                 set_status(t, READY)
-        if again:
-            mark = [f"{p.replace(' ', ':')}={cards[p]['id']}" for p in parts]
+        mark = [*(f"{p.replace(' ', ':')}={cards[p]['id']}" for p in parts), *(f"taken:{n}" for n in taken)]
+        if again or set(mark) != set(change.last("start")[1][1:]):
             text = "\n".join([
                 f"Started for version {change.version}.", "",
                 *(f"- {p}: #{cards[p]['id']}, {change_repo(change, p)}" + (f", waits for {', '.join(w)}" if w else "")
@@ -12507,22 +12534,34 @@ def change_start(a):
 
 
 def change_renew(change, cards, parts, cfg):
-    """The cards made for an older version get the Goal of this one; what was merged for an older one is said, for the
-    owner to judge."""
-    lines = []
+    """The cards made for an older version get the Goal of this one, after their open PRs were stopped as change_halt
+    does: what was checked for the old version counts for nothing now. What was merged for an older one is said, for the
+    owner to judge. Returns (lines, the numbers of those merged cards, the parts that are for this version now)."""
+    lines, taken, renewed = [], [], []
+    old = lambda t: (t.get("contract") or "").partition("@")[2]
+    stale = [t for p, t in cards.items() if p in parts and old(t) not in ("", change.version) and not t.get("off")]
+    change_late_merges(stale, (BLOCKED, IN_REVIEW, WAIT_FOR_MERGE))  # merged since the last check: over, not to be done again
+    change_halt(change, [t for t in stale if t["status"] != DONE])
     for part, t in cards.items():
-        old = (t.get("contract") or "").partition("@")[2]
-        if part not in parts or not old or old == change.version:
+        if part not in parts:
             continue
         if t["status"] == DONE:
-            lines.append(f"already merged for @{old}, look at it yourself: #{t['id']} ({part})")
+            pull = merged_pull({"id": t["id"], "repo": change_repo(change, part), "pr": load_run(t["id"]).get("pr", "")})
+            if pull and (pull.get("merged") or pull.get("merged_at")) and (was := checked_for(pull)) != change.version:
+                taken.append(t["id"])
+                lines.append(f"already merged {f'for @{was}' if was else 'without the checks'}, look at it yourself: "
+                             f"#{t['id']} ({part})")
+        elif t not in stale:
+            continue
         elif t.get("running"):
-            lines.append(f"#{t['id']} ({part}) still runs for @{old}: run `task change start {change.id}` again once it ends")
+            lines.append(f"#{t['id']} ({part}) still runs for @{old(t)}: run `task change start {change.id}` again once it ends")
         else:
+            was = old(t)
             change_edit(t["id"], change_goal(change, part, cfg))
             t["contract"] = f"{change.id}@{change.version}"
-            lines.append(f"#{t['id']} ({part}) is for @{change.version} now (was @{old})")
-    return lines
+            renewed.append(part)
+            lines.append(f"#{t['id']} ({part}) is for @{change.version} now (was @{was})")
+    return lines, taken, renewed
 
 
 CHANGE_STATES = {"draft": "write the contract", "impact search": "find out who it affects",
@@ -12533,20 +12572,22 @@ CHANGE_STATES = {"draft": "write the contract", "impact search": "find out who i
 
 
 def change_state(change, open_):
-    """(where the change is, the parts whose PR is merged), worked out from GitHub. open_: the numbers of the open cards."""
+    """(where the change is, {part whose card is Done: change_merge}), worked out from GitHub. open_: the numbers of the
+    open cards."""
     if not change.cards:
-        return ("draft" if change.draft_problems() else "impact search"), set()
-    merged = {p for p, n in change.cards.items() if n not in open_ and change_merged(change, p)}
+        return ("draft" if change.draft_problems() else "impact search"), {}
+    ended = {p: change_merge(change, p) for p, n in change.cards.items() if n not in open_}
+    merged = {p for p, (counts, _) in ended.items() if counts}
     partners = [p for p in change.cards if p.startswith("B ") and p.partition(" ")[2].lower() not in change.waived]
     state = ("complete" if "C" in merged else "overlap" if "A" not in merged else
              "migrating" if not merged >= set(partners) else "cleaning" if change.cleaned else "waiting to clean")
-    return state, merged
+    return state, ended
 
 
 def change_show(a):
     change, cfg = read_change(a["id"]), change_config()
     board_ = {t["id"]: t for t in tasks()} if change.cards else {}
-    state, merged = change_state(change, board_)
+    state, ended = change_state(change, board_)
     problems = [] if change.cards else change.draft_problems() or change.impact_problems(cfg)
     rows = []
     for part, number in change.cards.items():
@@ -12554,9 +12595,10 @@ def change_show(a):
         if t["status"] in (READY, BACKLOG) and t.get("contract"):
             change_waits(t, change_hold(t, change, board_))
         used = change_used(change, [number])
+        counts, why = ended.get(part, (False, ""))
         rows.append({"part": part.partition(" ")[0], "id": number, "repo": change_repo(change, part),
-                     "status": "merged" if part in merged else "not needed" if part.partition(" ")[2].lower() in change.waived
-                     else "closed, not merged" if t["status"] == DONE else t["status"],
+                     "status": "merged" if counts else "not needed" if part.partition(" ")[2].lower() in change.waived
+                     else why.partition(":")[0].removeprefix("was ") if why else t["status"],
                      "ask": change_contact(change, part), "pr": t.get("pr", ""), "waits_for": t["waits_for"],
                      "used": ", ".join([budget_text("seconds", used["seconds"])]
                                        + [budget_text("tokens", used["tokens"])] * bool(used["tokens"]))})
@@ -12835,7 +12877,7 @@ def change_finish(t, wt, done, parsed, say):
     if why:
         say(f"== change checks: {why}; no pull request")
         return why + "; no pull request was opened or updated", None
-    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"]),
+    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"]) + checked_mark(t),
                 "version": change.version,
                 "renewed": PARTNER_TEXT[cfg["language"]]["renewed"].format(version=change.version, ref=change.ref())}
 
@@ -12989,10 +13031,10 @@ def change_watch(open_, contracts, lines, changed, errors):
                         if t["status"] != before[t["id"]]]
 
 
-def change_late_merges(cards):
+def change_late_merges(cards, which=(BLOCKED,)):
     """A Blocked card whose PR was merged all the same: the merge watch does not look at Blocked cards."""
     for t in cards:
-        if t["status"] == BLOCKED and t.get("pr") and not t["running"]:
+        if t["status"] in which and t.get("pr") and not t["running"]:
             merged, pull = pr_merged(t)
             if merged:
                 close_merged(t, pull)
@@ -13016,8 +13058,10 @@ def change_halt(change, cards):
     halted = [t for t in cards if change.closed or change.stopped or t["contract"].partition("@")[2] != change.version]
     if not halted:
         return []
-    lines, starts = [], sum(kind == "start" for kind, _, _ in change.marks)
     stop = change.stopped or ("the contract was closed" if change.closed else "")
+    # how often it was started before, so that a second stop, or an edit back to an older text, is told again. Not a
+    # start for this version: a run it found still going for the older one is no news
+    lines, starts = [], sum(kind == "start" and (bool(stop) or w[:1] != [change.version]) for kind, w, _ in change.marks)
     words = ["stopped", str(starts)] if stop else ["changed", change.version, str(starts)]
     told = any(kind == words[0] and w == words[1:] for kind, w, _ in change.marks)
     failed = None
@@ -13148,10 +13192,9 @@ def change_clean(a):
                 continue
             if part == "C" or part.partition(" ")[2].lower() in change.waived:
                 continue
-            if n in board_ or not change_merged(change, part):
-                t = board_.get(n) or {"status": "closed without a merged PR"}
-                left.append(f"{change_repo(change, part)}: the PR of #{n} ({part.partition(' ')[0]}) is not merged "
-                            f"({t['status']})")
+            counts, not_so = (False, f"is not merged ({board_[n]['status']})") if n in board_ else change_merge(change, part)
+            if not counts:
+                left.append(f"{change_repo(change, part)}: the PR of #{n} ({part.partition(' ')[0]}) {not_so}")
         if left:
             out("change:", f"  id: {change.id}", *change_todo(left))
             fail("the old form is still needed; nothing was changed",

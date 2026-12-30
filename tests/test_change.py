@@ -796,6 +796,88 @@ class DecideTest(ChangeCase):
         self.assertIn(f"(version {new})", self.pr_of(tid)["body"])
         self.assertEqual(len(self.pr_marks(tid, "renewed")), 1)
 
+    def edited(self, number):
+        """Its owner changes New, runs `find` and answers for the partners again: all that `start` needs."""
+        self.write_contract(number, self.body(number).replace("1250", "1251"))
+        self.script({**self.scripted, "find mate/pay": answer("yes", "refund.py:2"), "find mate/report": answer("yes", "refund.py:2")})
+        self.task("change", "find", number)
+        self.write_contract(number, re.sub(r"(?m)^- (mate/\w+) \| unchecked .*\| (@\w+)$", r"- \1 | yes | refund.py:2 | \2",
+                                           self.body(number)))
+        return re.search(r"version: \"?(\w+)", self.show(number))[1]
+
+    def test_an_edit_and_a_start_between_two_checks_stop_the_open_prs_all_the_same(self):
+        """The PRs in review were checked for the old version: they are told, run again and checked again."""
+        n, cards = self.overlap()
+        both = BOTH_TEST.replace("1250", "1251").replace("12.50", "12.51")
+        new = self.edited(n)
+        self.write_contract(n, self.body(n).replace("12.50", "12.51"))
+        new = self.edited(n)
+        fix = {"files": {**FIX["files"], "test/test_both.py": both}}
+        self.script({**self.scripted, "B mate/pay": fix, "B mate/report": fix})
+        self.task("change", "start", n)
+        for part in ("B mate/pay", "B mate/report"):
+            self.assertEqual(self.wait(cards[part]), "In review")
+            self.wait_ended(cards[part])
+            self.assertEqual(len([k for k in self.keys() if k == part]), 2)
+            self.assertEqual([len(self.pr_marks(cards[part], k)) for k in ("changed", "renewed")], [1, 1])
+            self.assertIn(f"(version {new})", self.pr_of(cards[part])["body"])
+        self.assertEqual(len(self.marks(n, "changed")), 1)
+
+    def test_the_own_pr_of_an_older_version_is_done_again_too(self):
+        n, cards = self.start()
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.wait_ended(cards["A"])
+        self.edited(n)
+        self.task("change", "start", n)
+        self.assertEqual(self.wait(cards["A"]), "In review")
+        self.assertEqual(len([k for k in self.keys() if k == "A"]), 2)
+        self.assertEqual(len(self.pr_marks(cards["A"], "changed")), 1)
+
+    def test_a_card_that_ran_during_the_start_begins_again_at_the_next_one(self):
+        self.script({**self.scripted, "A": {"wait": "go", **self.scripted["A"]}})
+        n, cards = self.start()
+        self.wait_for(lambda: "A" in self.keys())
+        self.edited(n)
+        self.assertIn(f"run `task change start {n}` again once it ends", self.task("change", "start", n))
+        (self.root / "go").write_text("")
+        self.assertEqual(self.wait(cards["A"]), "Blocked")
+        self.wait_ended(cards["A"])
+        self.task()
+        self.assertNotIn("changed: the contract was edited", self.show(n))  # it is started for this version
+        self.task("change", "start", n)
+        self.assertEqual(self.wait(cards["A"]), "In review")
+
+    def test_a_pr_merged_unchecked_for_this_version_counts_only_once_its_owner_said_so(self):
+        """A partner merges the PR of the old version, whatever it was told: before or after the next `start`."""
+        n, cards = self.overlap("B mate/report")
+        tid, old = cards["B mate/pay"], re.search(r"version: \"?(\w+)", self.show(n))[1]
+        self.edited(n)
+        self.script({**self.scripted, "B mate/pay": {"files": {}, "report": "## Blocked\n\nno\n"}})
+        out = self.task("change", "start", n)
+        self.assertIn(f"already merged for @{old}, look at it yourself: #{cards['B mate/report']}", out)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.merge(tid)
+        self.assertIn(f"merged for @{old}", self.show(n))
+        self.assertIn("state: migrating", self.show(n))
+        out = self.task("change", "clean", n, "--unused", "0 hits", code=1)
+        self.assertIn(f"mate/pay: the PR of #{tid} (B) was merged for @{old}", out)
+        self.assertIn(f"`task change start {n}` takes it as it is", out)
+        self.assertNotIn("mate/report: ", out)
+        self.assertIn(f"already merged for @{old}, look at it yourself: #{tid}", self.task("change", "start", n))
+        self.assertIn("state: waiting to clean", self.show(n))
+        self.task("change", "clean", n, "--unused", "0 hits")
+        self.assertEqual(self.wait(cards["C"]), "In review")
+
+    def test_a_pr_merged_just_before_the_start_is_not_done_again(self):
+        n, cards = self.overlap()
+        tid = cards["B mate/pay"]
+        self.edited(n)
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(tid)["url"], "--merge"], env=self.env, check=True)
+        self.assertIn("already merged for @", self.task("change", "start", n))
+        self.assertEqual(self.status(tid), "Done")
+        self.assertEqual(self.pr_marks(tid, "changed"), [])
+        self.wait(cards["B mate/report"])
+
     def killed_run_opens_one_pr(self, match):
         n, cards = self.start()
         self.assertEqual(self.wait(cards["A"]), "In review")
