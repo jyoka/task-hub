@@ -85,9 +85,10 @@ REVIEW_FILE = ".task-review.md"
 # (it reached a PR in jyoka/tasks#43)
 REPLAN_FILE = ".task-replan.md"
 READINESS_FILE = ".task-readiness.md"  # what each Goldfish of `task check` writes, in a worktree of its own
+CHANGE_FILE = ".task-change.md"  # what the reader of `task change new` and `find` writes, in a worktree of its own
 NOTES_FILE = ".task-notes.md"  # the agent's working notes for a resume: never committed, never shown to a reviewer
 NOTES_LIMIT = 6000  # characters of them that go into a prompt
-NEVER_COMMIT = [REPORT_FILE, NOTES_FILE, REVIEW_FILE, REPLAN_FILE, READINESS_FILE, "__pycache__/", "*.pyc"]
+NEVER_COMMIT = [REPORT_FILE, NOTES_FILE, REVIEW_FILE, REPLAN_FILE, READINESS_FILE, CHANGE_FILE, "__pycache__/", "*.pyc"]
 REPORT_MARK = "<!-- task-hub report -->"
 REPLAN_MARK = "<!-- task-hub replan -->"
 READINESS_MARK = "<!-- task-hub readiness -->"  # `task check`'s verdict on the Goal; the last one counts
@@ -208,6 +209,7 @@ WORKER_REVIEW = BIN.parent.parent / "worker" / "REVIEW.md"
 WORKER_REPLAN = BIN.parent.parent / "worker" / "REPLAN.md"
 WORKER_CONFLICT = BIN.parent.parent / "worker" / "CONFLICT.md"
 WORKER_READINESS = BIN.parent.parent / "worker" / "READINESS.md"
+WORKER_CHANGE = BIN.parent.parent / "worker" / "CHANGE.md"
 WORKER_DRIFT = BIN.parent.parent / "worker" / "DRIFT.md"
 GROUP_SHELL = BIN.parent.parent / "worker" / "group-shell"  # what the agents' tool commands run in (command_groups_env)
 CONFIG = Path.home() / ".config" / "task-hub" / "config.ini"
@@ -1076,7 +1078,7 @@ def config():
                            "rerun": str(MERGE_RERUNS)},
                  "ide": {"open": ""}, "notify": {"events": NOTIFY_EVENTS, "ntfy": "", "ntfy_token": ""},
                  "sandbox": {"mode": "off", "user": ""}, "autopilot": {"repos": ""}, "digest": {"at": ""},
-                 "comments": {}})
+                 "comments": {}, "change": {}})
     try:
         c.read(CONFIG, encoding="utf-8-sig")  # Windows: Notepad may save it with a BOM
     except UnicodeDecodeError:
@@ -5912,10 +5914,10 @@ def goldfish_prompt(rules, part, t, goal, extra=()):
                       "", "## Goal", "", goal.strip(), *extra, ""])
 
 
-def goldfish(agent, role, prompt, repo_dir, ref, t, say, usage):
+def goldfish(agent, role, prompt, repo_dir, ref, t, say, usage, answer=READINESS_FILE):
     """One Goldfish, in a detached worktree of ref of its own, made for it and removed after: its role's own
     worktree tells its usage apart from the others' running at the same time. (its file's text, or None and why the
-    check is blocked.) An edit is undone (restore) before the worktree goes."""
+    check is blocked.) An edit is undone (restore) before the worktree goes. answer: the file it writes."""
     wt = DATA / "worktrees" / f"{t['id']}-check-{re.sub(r'[^a-z0-9]+', '-', role.lower()).strip('-')}"
     with GOLDFISH_WORKTREES:
         if wt.exists():  # left by a check that was killed
@@ -5930,9 +5932,9 @@ def goldfish(agent, role, prompt, repo_dir, ref, t, say, usage):
         code = run_agent_process(agent, prompt, wt, say, role, usage)
         if restore(wt, snap):
             return None, f"the {role} changed files; its edits were undone. A Goldfish must only read the code"
-        text = agent_file(wt / READINESS_FILE)
+        text = agent_file(wt / answer)
         if not (text or "").strip():
-            return None, f"the {role} exited {code} without writing {READINESS_FILE}"
+            return None, f"the {role} exited {code} without writing {answer}"
         return text, ""
     finally:
         with GOLDFISH_WORKTREES:
@@ -11114,6 +11116,13 @@ def create_task(title, repo, goal, base="", agent="", labels=(), blocker_ids=Non
         f.unlink(missing_ok=True)
     if created:
         created(url)
+    return add_card(title, url, repo, base, agent, blocker_ids, asked), url
+
+
+def add_card(title, url, repo, base="", agent="", blocker_ids=None, asked=None):
+    """The card of an Issue that exists: on the Project in Backlog, with its fields and what it is blocked by. The
+    second half of create_task, on its own for an Issue whose process was killed before its card was made."""
+    b = board()
     item = gh_json("project", "item-add", b["number"], "--owner", b["owner"], "--url", url, "--format", "json")
     t = {"id": url.rstrip("/").rsplit("/", 1)[-1], "item": item["id"], "title": title, "repo": repo, "status": None}
     if asked:
@@ -11128,7 +11137,7 @@ def create_task(title, repo, goal, base="", agent="", labels=(), blocker_ids=Non
         set_text(t, "Base branch", base)
     if agent:
         set_text(t, "Agent", agent)
-    return t, url
+    return t
 
 
 def pick(candidates):
@@ -11423,6 +11432,381 @@ def cmd_share(a):
           if team.card and not column else []))
 
 
+# ---------- team changes: one contract, a card per repo (docs/architecture/designs/team-change.md) ----------
+
+CHANGE_LABEL, CHANGE_CARD_LABEL = "change", "change-card"  # the contract's Issue; the Issues of its cards
+CHANGE_MARK = "<!-- task-hub change: "  # what task-hub notes on a contract or a PR: `<!-- task-hub change: start 3fa9c1d2 -->`
+CHANGE_VERSIONED = ("Change", "Old", "New", "Overlap")  # the sections its version is made from
+CHANGE_SECTIONS = (*CHANGE_VERSIONED, "Affects", "Decide")
+CHANGE_WEEKS = 8  # the overlap a draft proposes; the owner decides
+CHANGE_REPO = r"[\w.-]+/[\w.-]+"
+CHANGE_PLACE = r"([^\s`|,:]+):(\d+)"  # path:line in an Affects row
+REMIND_DAYS, ESCALATE_DAYS = 3, 5  # [change] remind_days and escalate_days by default, in weekdays
+
+
+def change_config():
+    """[change] as {repos, check, tests, remind, escalate}: the repos searched for who a change affects, each one's
+    check command and test files (by lower-case owner/name), and after how many weekdays without an answer to a PR it is
+    asked about once and then handed to the tie-break person. A name or a value that does not read stops."""
+    c = {"repos": [], "check": {}, "tests": {}, "remind": REMIND_DAYS, "escalate": ESCALATE_DAYS}
+
+    def bad(why):
+        fail(f"[change] {why}", f"fix it in {home(CONFIG)} (see docs/usage.md)")
+    for key, value in config()["change"].items():  # configparser gives the names in lower case
+        value = value.strip()
+        if m := re.fullmatch(rf"({CHANGE_REPO})\.(check|tests)", key):
+            c[m[2]][m[1]] = value
+        elif key == "repos":
+            c["repos"] = list(dict.fromkeys(filter(None, re.split(r"[,\s]+", value))))
+            if wrong := [r for r in c["repos"] if not re.fullmatch(CHANGE_REPO, r)]:
+                bad(f"repos takes repos written owner/name; got {wrong[0]!r}")
+        elif key in ("remind_days", "escalate_days"):
+            if not re.fullmatch(r"\d+", value) or int(value) < 1:
+                bad(f"{key} must be a whole number of weekdays, 1 or more; got {value!r}")
+            c[key.removesuffix("_days")] = int(value)
+        else:
+            bad(f"takes repos, <owner>/<repo>.check, <owner>/<repo>.tests, remind_days and escalate_days; got {key!r}")
+    if c["escalate"] < c["remind"]:
+        bad(f"escalate_days ({c['escalate']}) must not be smaller than remind_days ({c['remind']})")
+    return c
+
+
+def change_sections(body):
+    """(the contract's sections by name, the names it has twice). A `## ` line in a code block is no heading; one with
+    another name ends the section before it."""
+    lines, found, twice, name = body.split("\n"), {}, [], None
+    code = {n for first, last in fences(lines) if last is not None for n in range(first, last + 1)}
+    for n, line in enumerate(lines):
+        m = re.match(r" {0,3}##[ \t]+(.+?)[ \t#]*$", line) if n not in code else None
+        if m:
+            name = next((s for s in CHANGE_SECTIONS if s.lower() == m[1].lower()), None)
+            if name in found:
+                twice.append(name)
+            elif name:
+                found[name] = []
+        elif name:
+            found[name].append(line.rstrip())
+    return {k: "\n".join(v).strip() for k, v in found.items()}, twice
+
+
+def change_version(sections):
+    """The first 8 hex digits of what the contract promises. Who decides and who is affected are not in it, nor the
+    white space at the ends of lines and around a section."""
+    import hashlib
+    text = "\n".join(f"## {name}\n{sections.get(name, '')}" for name in CHANGE_VERSIONED)
+    return hashlib.sha256(text.encode()).hexdigest()[:8]
+
+
+def without_comments(text):
+    """text without its HTML comments: what a draft still asks its owner to fill in is not filled in."""
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
+
+
+def one_line(text, limit=200):
+    """Text of an agent or another repo as one harmless line of a contract: no row separator, no comment mark, and no
+    @name that would notify someone."""
+    text = re.sub(r"(?<!\w)@(?=\w)", "", text.replace("|", "/").replace("<!--", "").replace("-->", ""))
+    return clip(text, limit)
+
+
+def quoted(text):
+    """text as a Markdown quote: data in a prompt or a Goal, where none of its lines is a heading or a setting."""
+    return "\n".join(f"> {line}".rstrip() for line in text.splitlines())
+
+
+def change_budget(text):
+    """(limits, why it does not read) of the contract's `budget:` line, for all its cards together: tokens and time.
+    Not money, nor credits: an agent's record of those does not cover every agent (docs/usage.md)."""
+    limits = {}
+    for item in filter(None, (i.strip().strip("`") for i in re.split(rf"{LIST_COMMA}|\band\b|\+", text))):
+        m = re.fullmatch(BUDGET_ITEM, item)
+        if not m or m["cost"] or m["credits"]:
+            money = "$" in item or (m and (m["cost"] or m["credits"]))
+            return {}, (f"budget: {item!r} " + ("is money, which not every agent records" if money else "does not read")
+                        + "; write tokens and/or time, like `10M tokens` or `10M tokens, 2h`")
+        if m["time"]:
+            limits["seconds"] = round(float(m["time"]) * {"h": 3600, "m": 60, "s": 1}[m["unit"][0].lower()])
+        else:
+            limits["tokens"] = round(float(m["tokens"]) * {"": 1, "k": 1e3, "m": 1e6}[m["scale"].lower()])
+    if any(v <= 0 for v in limits.values()):
+        return {}, "budget: must be more than 0"
+    return limits, ""
+
+
+class Change:
+    """A contract: an Issue labelled `change` in [board] issues, as GitHub has it now. Nothing of it is kept on this
+    machine: its body, the comments the signed-in account marked (marks), and its cards say where the change is."""
+
+    def __init__(self, number, data):
+        self.id, self.data = str(number), data
+        self.body = (data.get("body") or "").replace("\r\n", "\n")
+        self.closed = data.get("state") == "CLOSED"
+        self.sections, self.twice = change_sections(self.body)
+        self.version = change_version(self.sections)
+        self.comments = [{"author": (c.get("author") or {}).get("login") or "", "at": c.get("createdAt") or "",
+                          "own": c.get("viewerDidAuthor") is True, "body": (c.get("body") or "").replace("\r\n", "\n")}
+                         for c in data.get("comments") or []]
+        self.marks = []  # (kind, its words, the comment): only this account's, so nobody else can forge one
+        for c in self.comments:
+            m = re.match(rf"{re.escape(CHANGE_MARK)}(\w+)((?: [^\s>]+)*) -->", c["body"])
+            if m and c["own"]:
+                self.marks.append((m[1], m[2].split(), c))
+        self.decide = {}
+        for line in without_comments(self.sections.get("Decide", "")).splitlines():
+            if m := re.match(r"\s*(?:[-*+]\s+)?[*_`]*([\w -]+?)[*_`]*\s*[:：]\s*(.*?)\s*$", line):
+                self.decide.setdefault(m[1].lower().replace(" ", "-"), m[2])
+        self.limits, self.budget_error = change_budget(self.decide.get("budget", ""))
+        self.rows, self.row_twice = {}, []  # lower-case repo -> its Affects row
+        for row in change_rows(self.sections.get("Affects", "")):
+            key = row["repo"].lower()
+            if key in self.rows:
+                self.row_twice.append(row["repo"])
+            self.rows[key] = row
+
+    def ref(self):
+        return f"{board_config()[2]}#{self.id}"
+
+    def person(self, key):
+        """The login on the owner: or tie-break: line, "" for none."""
+        m = re.match(r"[`*_]*@?([A-Za-z0-9](?:[\w-]*[A-Za-z0-9_])?)[`*_]*(?:\s|,|\(|$)", self.decide.get(key, ""))
+        return m[1] if m else ""
+
+    @property
+    def repo(self):
+        """The repo that makes the change (A and C): `repo:` under Decide, else what `task change new` noted."""
+        said = self.decide.get("repo", "").strip("`* ")
+        if re.fullmatch(CHANGE_REPO, said):
+            return said
+        return next((words[0] for kind, words, _ in self.marks if kind == "repo" and words), "")
+
+    @property
+    def goal(self):
+        """The first line of Change: what the cards and the PRs are called."""
+        return clip(first_line(without_comments(self.sections.get("Change", ""))), 80)
+
+    @property
+    def until(self):
+        m = re.search(r"(?mi)^\s*(?:[-*+]\s+)?[*_`]*until[*_`]*\s*[:：]\s*[*_`]*(\d{4}-\d{2}-\d{2})",
+                      without_comments(self.sections.get("Overlap", "")))
+        try:
+            return datetime.date.fromisoformat(m[1]) if m else None
+        except ValueError:
+            return None
+
+    def example(self, name):
+        """The Old or New example, without the code fence around it."""
+        text = without_comments(self.sections.get(name, ""))
+        m = re.fullmatch(r"(`{3,}|~{3,})[^\n]*\n(.*?)\n?\1", text, re.S)
+        return (m[2] if m else text).strip()
+
+    def draft_problems(self):
+        """What the owner still has to write before anyone else is asked: everything but Affects."""
+        found = [f"## {name} is there twice" for name in dict.fromkeys(self.twice)]
+        if not self.goal:
+            found.append("## Change is empty")
+        for name in ("Old", "New"):
+            text = self.example(name)
+            if not text:
+                found.append(f"## {name} is empty: give one example of the data, as a test could use it")
+            elif text[0] in "{[":
+                try:
+                    json.loads(text)
+                except ValueError as e:
+                    found.append(f"## {name} looks like JSON but does not read: {e}")
+        if self.example("Old") and self.example("Old") == self.example("New"):
+            found.append("## Old and ## New are the same")
+        if not self.until:
+            found.append("## Overlap has no `until: YYYY-MM-DD`: until when both forms are there")
+        elif self.until <= clock().astimezone().date():
+            found.append(f"## Overlap: until {self.until} is not in the future")
+        owner, other = self.person("owner"), self.person("tie-break")
+        found += [f"## Decide has no `{name}: @login`" for name, who in (("owner", owner), ("tie-break", other)) if not who]
+        if owner and owner.lower() == other.lower():
+            found.append(f"## Decide: owner and tie-break are both @{owner}; two people must decide")
+        if self.budget_error:
+            found.append(f"## Decide: {self.budget_error}")
+        return found
+
+    def affected(self):
+        """The rows of the other repos that need a fix."""
+        return [r for k, r in self.rows.items() if r["verdict"] == "yes" and k != self.repo.lower()]
+
+    def impact_problems(self, cfg):
+        """The repos nobody can say yet whether the change affects: never taken for `no`."""
+        found = [f"## Affects has {repo} twice" for repo in dict.fromkeys(self.row_twice)]
+        if not cfg["repos"]:
+            found.append(f"[change] repos is empty in {home(CONFIG)}: which repos to search")
+        if not self.repo:
+            found.append("it does not say which repo makes the change: add `repo: owner/name` under ## Decide")
+        named = [r for r in cfg["repos"] if r.lower() not in self.rows and r.lower() != self.repo.lower()]
+        found += [f"{repo}: not in ## Affects (`task change find {self.id}` searches it)" for repo in named]
+        for k, r in self.rows.items():
+            if k == self.repo.lower():
+                continue
+            if r["verdict"] == "unchecked":
+                found.append(f"{r['repo']}: unchecked" + (f" ({r['evidence']})" if r["evidence"] else "")
+                             + "; find out, then write yes with a file:line, or no, in its row")
+            elif r["verdict"] not in ("yes", "no"):
+                found.append(f"{r['repo']}: {r['verdict'] or 'nothing'!r} is not yes, no or unchecked")
+            elif r["verdict"] == "yes" and not re.search(CHANGE_PLACE, r["evidence"]):
+                found.append(f"{r['repo']}: yes needs a place, like src/refund.ts:41")
+        return found
+
+
+def change_rows(text):
+    """The rows of ## Affects: `- owner/name | yes | src/refund.ts:41 | @login`. A line whose first cell is no repo is
+    prose; its repo then counts as missing, never as `no`."""
+    rows = []
+    for line in without_comments(text).splitlines():
+        cells = [c.strip() for c in re.sub(r"^\s*(?:[-*+]\s+)?\|?", "", line).split("|")]
+        repo = cells[0].strip("`* ")
+        if re.fullmatch(CHANGE_REPO, repo):
+            cells += [""] * 3
+            rows.append({"repo": repo, "verdict": cells[1].strip("`* ").lower(), "evidence": cells[2],
+                         "contact": cells[3]})
+    return rows
+
+
+def read_change(number):
+    """The contract as GitHub has it now. An Issue without the label is none: a card, or anyone's Issue."""
+    number = str(number or "").lstrip("#")
+    if not number.isdigit():
+        fail(f"give the number of the contract's Issue, got {number!r}", f"usage: {COMMANDS['change'][3]}", 2)
+    data = gh_json("issue", "view", number, "--repo", board_config()[2], "--json", "body,state,comments,labels")
+    if not any((label.get("name") or "").lower() == CHANGE_LABEL for label in data.get("labels") or []):
+        raise RuntimeError(f"#{number} is not a change contract: it has no {CHANGE_LABEL!r} label "
+                           "(`task change new` makes one)")
+    return Change(number, data)
+
+
+def change_comment(change, kind, words, text):
+    """Note something on the contract, marked: read back as the record of it (Change.marks)."""
+    comment({"id": change.id}, f"{CHANGE_MARK}{' '.join([kind, *words])} -->\n\n{text}")
+
+
+def change_write(change, body):
+    f = DATA / f"change-{change.id}-{os.getpid()}.md"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(body.rstrip("\n") + "\n")
+    try:
+        gh("issue", "edit", change.id, "--repo", board_config()[2], "--body-file", f)
+    finally:
+        f.unlink(missing_ok=True)
+
+
+def change_log(number, what):
+    """say for the agents of `task change`: all of it in a log, the steps on stderr too."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log, lock = LOGS / f"{number}-change.log", threading.Lock()
+
+    def say(line):
+        with lock, log.open("a") as f:
+            f.write(line + "\n")
+            if line.startswith("== "):
+                print(line, file=sys.stderr, flush=True)
+    say(f"== task change {what} {number} | {now()}")
+    return say, log
+
+
+def change_reader():
+    """The agent that reads a repo for `task change`: the reviewer, else the one that does the work."""
+    own = config()["runner"]["agent"]
+    name = helper_agent({"agent": own}, "reviewer") or own
+    if not config().has_option("agents", name):
+        raise RuntimeError(f'unknown agent "{name}" ([runner] reviewer) in {home(CONFIG)}')
+    return name
+
+
+def change_draft(repo, goal, say):
+    """An agent's draft of (Change, Old, New), read from the repo that makes the change; empty ones, and why, when it
+    gave none: the owner then writes them."""
+    try:
+        agent = change_reader()
+        check_ready(agent)
+        repo_dir = ensure_clone(repo)
+        rules, part, _ = instruction_parts(WORKER_CHANGE)
+        prompt = "\n".join([rules, "", part, "", "# The change", "", "Task 0: draft a change contract",
+                            f"Repository: {repo}", "", quoted(goal), ""])
+        text, why = goldfish(agent, "contract draft", prompt, repo_dir, base_ref({}, repo_dir),
+                             {"id": f"change-{os.getpid()}"}, say, [], CHANGE_FILE)
+    except (RuntimeError, OSError, ValueError) as e:
+        text, why = None, str(e)
+    found, _ = change_sections(without_comments((text or "").replace("\r\n", "\n")))
+    return {name: found.get(name, "") for name in ("Change", "Old", "New")}, why
+
+
+def change_new(a):
+    repo = a["repo"] or ""
+    try:
+        goal = (read_agent_file(Path(a["goal_file"])) if a["goal_file"] else a["goal"] or "").strip()
+    except OSError as e:
+        fail(f"cannot read --goal-file {a['goal_file']}: {e.strerror or e}", code=2)
+    if not re.fullmatch(CHANGE_REPO, repo) or not goal:
+        fail("task change new needs --repo owner/name and --goal \"...\"", f"usage: {COMMANDS['change'][3]}", 2)
+    cfg, issues = change_config(), board_config()[2]
+    say, log = change_log(f"new-{os.getpid()}", "new")
+    drafted, why = change_draft(repo, goal, say)
+    until = clock().astimezone().date() + datetime.timedelta(weeks=CHANGE_WEEKS)
+    affects = "\n".join(f"- {r} | unchecked | not searched yet |" for r in cfg["repos"] if r.lower() != repo.lower())
+    ask = lambda name, what: drafted[name] or f"<!-- {what} -->"
+    body = "\n".join([
+        "## Change", "", drafted["Change"] or goal, "",
+        "## Old", "", ask("Old", "one example of the data as it is now, as a test could use it"), "",
+        "## New", "", ask("New", "the same example in the new form"), "",
+        "## Overlap", "", f"until: {until}", "",
+        "## Affects", "", affects or "<!-- `task change find` writes one line per repo -->", "",
+        "## Decide", "", f"owner: @{signed_in()}", "tie-break: <!-- @login: another person, who decides when nobody "
+        "answers -->", f"repo: {repo}", "budget: <!-- for all of it together, like 10M tokens, 2h -->"])
+    gh("label", "create", CHANGE_LABEL, "--repo", issues, "--force",
+       "--description", "task-hub: the contract of a change across repos (never a card)", "--color", "5319E7")
+    f = DATA / f"change-new-{os.getpid()}.md"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(body + "\n")
+    try:
+        url = gh("issue", "create", "--repo", issues, "--title", f"Change: {clip(first_line(goal), 80)}",
+                 "--body-file", f, "--label", CHANGE_LABEL).strip().splitlines()[-1]
+    finally:
+        f.unlink(missing_ok=True)
+    change = read_change(url.rstrip("/").rsplit("/", 1)[-1])
+    change_comment(change, "repo", [repo], f"This Issue is a contract: `task change` reads it. {repo} makes the change. "
+                   "It is not a card, so nothing runs it; edit its text here.")
+    out("change:", f"  id: {change.id}", f"  url: {url}", f"  version: {change.version}", "  state: draft",
+        "  draft: " + (q(f"no agent's draft ({one_line(why, 160)}); fill in Old and New yourself") if why else
+                       "an agent read the repo and wrote Change, Old and New; check them"), f"  log: {home(log)}",
+        *change_todo(change.draft_problems()),
+        "help[1]:", f"  Correct the Issue on GitHub (Old, New, until, tie-break, budget), then `task change find {change.id}`")
+
+
+def change_todo(problems):
+    return [f"to_fix[{len(problems)}]:", *(f"  - {p}" for p in problems)] if problems else []
+
+
+def change_show(a):
+    change = read_change(a["id"])
+    cfg = change_config()
+    draft = change.draft_problems()
+    problems = draft or change.impact_problems(cfg)
+    state = "draft" if draft else "impact search"
+    out("change:", f"  id: {change.id}", f"  goal: {q(change.goal)}", f"  version: {change.version}",
+        f"  repo: {change.repo or '(not said)'}", f"  state: {state}",
+        *(table("affects", list(change.rows.values()), ["repo", "verdict", "evidence", "contact"]) if change.rows else
+          ["affects: none written yet"]),
+        *change_todo(problems))
+
+
+CHANGE_ACTIONS = {"new": change_new, "show": change_show}
+
+
+def cmd_change(a):
+    """`task change <action>`: a change of data several teams read, from its contract to the last merged PR."""
+    action = a.get("action")
+    if action not in CHANGE_ACTIONS:
+        fail(f"unknown action {action!r}: {', '.join(CHANGE_ACTIONS)}", f"usage: {COMMANDS['change'][3]}", 2)
+    if action != "new" and a.get("id") is None:
+        fail(f"task change {action} needs the number of the contract's Issue", f"usage: {COMMANDS['change'][3]}", 2)
+    CHANGE_ACTIONS[action](a)
+
+
 COMMANDS = {
     # name: (handler, positional args (optional ones end with ?), flags(name -> takes_value), help)
     "start": (cmd_start, ["id?"], {"agent": True},
@@ -11462,6 +11846,9 @@ COMMANDS = {
               "task share <id> --to owner/name [--project owner/number]  # copy a task to a team's GitHub: an Issue "
               "with its Goal and task-hub's reports, and a card on the team's Project ([share] in the config); "
               "its PR then closes both"),
+    "change": (cmd_change, ["action", "id?"], {"repo": True, "goal": True, "goal-file": True, "unused": True, "reason": True},
+               'task change new --repo owner/name (--goal "..." | --goal-file path) | show <id>  # a change of data that '
+               "other repos read: one Issue is its contract"),
     "check": (cmd_check, ["id"], {"no-write": False, "ref": True, "goal-file": True},
               "task check <id> [--no-write [--ref commit] [--goal-file path]]  # Goldfish agents read only the card's "
               "Goal and its repo's base branch and say GO or NO-GO: on the Issue and in the Project's Pre-start check field "

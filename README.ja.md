@@ -194,6 +194,7 @@ Kiro や Claude Code なら、チャットで言えば済みます(「これを�
 | `task send-back <番号> ("文" \| --file パス \| - \| --choice 番号 ["補足"])` | 同じようにコメントしてから、そのコメントでカードをもう一度動かす(In review、wait for merge、Blocked から)。同じブランチと PR で続ける。Blocked の質問に選択肢があれば `--choice 2` で番号だけで答えられる。マージキューにある PR は先にキューから出す([usage.md](docs/usage.md#差し戻すtask-commenttask-send-back)) |
 | `task watch` | Ready のカードを自動で始める(1 分ごと) |
 | `task intake` | スマートフォンから [ntfy](https://ntfy.sh) で送った文を Backlog のカードにする。In review の通知の Merge と Reject のボタンも受ける([operations.md](docs/operations.md#スマートフォンからカードを作るtask-intake)) |
+| `task change new --repo <owner/name> --goal "..."`、`task change show <番号>` | ほかのチームのリポジトリが読んでいるデータの形を変える。約束を 1 つの Issue に書く([詳しく](docs/usage.md#チームをまたぐ変更)) |
 | `task check <番号> [--no-write]` | 着手前チェック。書いた人が気づきにくい Goal の書き漏れを、Goal とコードだけを渡されたエージェントが探し、GO か、書き足す文言つきの NO-GO を Issue と Project の Pre-start check 欄に書く(`[runner] pre_start_check` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
 | `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
 | `task show <番号> [--full \| --digest \| --json [--files]]` | Issue と最新のレポート(`--json` は Kiro の拡張などのプログラム向け。`--files` は PR の大きさと変えたファイルも出す) |

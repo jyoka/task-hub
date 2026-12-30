@@ -203,6 +203,47 @@ org/app.status.In review = Review    ; この共有先だけの対応
 `[share]` に書いた列、欄、値がチームの Project になければ、何も作らずに `error:` で止まります。チームのリポジトリに
 書けないとき(権限、別のアカウント)も、`error:` と `help:` を出して終わり、個人のカードと PR は変えません。
 
+## チームをまたぐ変更(task change)
+
+データの形(API の項目など)を変えると、それを読んでいるほかのチームのリポジトリも直すことになります。`task change` は、
+変更の約束を 1 つの Issue に書き、その Issue を読んで動きます
+(設計は [team-change.md](architecture/designs/team-change.md))。
+
+約束の Issue は `[board] issues` のリポジトリにでき、ラベル `change` が付きます。Project には載らないので、カードとして
+実行されることはありません。
+
+```sh
+task change new --repo shop/orders --goal "金額をセントにする"   # AI がコードを読んで下書きを作る。コードは変えない
+task change show 120                                          # 何が足りないか、今どこか
+```
+
+本文は次の形です。GitHub の画面で直します。
+
+```
+## Change
+注文の金額を整数のセントにする
+## Old
+{"amount": 12.50}
+## New
+{"amount_cents": 1250}
+## Overlap
+until: 2027-02-26
+## Affects
+- shop/payments | yes | src/refund.ts:41 | @sato
+- shop/admin | no | amount で検索した
+- shop/legacy | unchecked | 読む権限がない
+## Decide
+owner: @tanaka
+tie-break: @yamada
+budget: 10M tokens
+```
+
+- Old と New は、テストでそのまま使えるデータの例です。1 つずつ書きます
+- `owner` と `tie-break` は別の人にします。`tie-break` は、相手の返事がないときに決める人です
+- `budget` は、この変更のカード全部を合わせた上限です。`10M tokens`、`2h`、または両方を書きます。お金では書けません。
+  使ったお金を記録しないエージェントがあるためです
+- 版は Change、Old、New、Overlap から決まります。担当者や Affects を直しても変わりません
+
 ## 役割と分担
 
 ### 役割
