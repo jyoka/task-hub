@@ -501,7 +501,8 @@ GitHub の Mac が付かないときだけ、このマシンでテストして�
 - カードを wait for merge の列に動かす(GitHub の画面やスマートフォンで): 次の確認でキューの最後に入ります(動かした順)
 - In review の通知の Merge ボタンを押す(`task intake` が要ります。[スマートフォンから PR を承認する](#スマートフォンから-pr-を承認するボタン))
 - `[autopilot]` に書いたリポジトリでは、自動レビューが `pass` の In review の PR を、task-hub があなたの代わりに入れます
-  ([autopilot.md](autopilot.md))
+  ([autopilot.md](autopilot.md))。レビューのあとで中身が変わったら(競合を解いた、push した)、マージせずに In review に戻します。
+  キューにある間に `task merge <番号>` をすると、あなたの承認に替わります
 
 `task merge` は今のキューを、`task merge <番号> --cancel` はキューから外します(wait for merge のカードは In review に
 戻します)。カードを wait for merge(列がなければ In review)から別の列に動かしても外れます。

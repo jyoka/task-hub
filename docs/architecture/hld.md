@@ -389,7 +389,8 @@ sequenceDiagram
 
 `[autopilot] repos` に書いたリポジトリでは、`sync` が人の 2 つの判断をします。一度も Backlog から出ていないカードは
 待ち先が終わったら Ready に移し(同じ確認で始まる)、最後の実行の自動レビューが `pass` で、そのあと変わっていない
-In review の PR はマージキュー(4.5)に入れます。どちらも `autopilot` の出来事と通知を出します。判断に使うのは、
+In review の PR はマージキュー(4.5)に入れます。キューで競合を解いたり push が入ったりして、レビューしたものと変わった PR は、
+マージせずに人に戻します。どちらも `autopilot` の出来事と通知を出します。判断に使うのは、
 ボードの読み取り、`events.jsonl`、キューに入れる前の `gh pr view` の 1 回です。
 
 ```mermaid
@@ -399,6 +400,7 @@ flowchart LR
     run -- "pass" --> review["In review"]
     review -- "autopilot_merge(enqueue)" --> queue["マージキュー → merged、Done"]
     review -- "PR が変わった、draft(skip)" --> you
+    queue -- "競合を解いた、push が入った(skip)" --> you
     run -- "Blocked、needs changes" --> you(["あなた"])
 ```
 
@@ -449,7 +451,7 @@ flowchart LR
   `[triggers] issues` のカードは Issue とコメントを読む指示なので、この設定では防げません
 - マージキューに入るのは、あなたが承認した PR(`task merge`、wait for merge の列)と、`[autopilot]` に書いたリポジトリで
   自動レビューが `pass`(指摘が minor の `Known issues` だけのものを含む)の PR だけです。競合を解くエージェントもファイルを直すだけで、マージコミット、push、マージは
-  task-hub が行います。`[autopilot]` のリポジトリにチェックもブランチの保護もなければ、マージを止めるのはレビューの判定だけです
+  task-hub が行います。`[autopilot]` が入れた PR では、競合を解いた変更はあなたが見るまでマージしません。`[autopilot]` のリポジトリにチェックもブランチの保護もなければ、マージを止めるのはレビューの判定だけです
 - `[merge] <repo>.local_ci` を書いたリポジトリでは、PR のコードをこのマシンであなたの権限で動かします。動かすのは、
   あなたが作った PR で、同じリポジトリの `task/<番号>` のブランチだけです。コマンドは設定ファイルからだけ読み、
   トークンなどの環境変数は渡しません。`HOME` のファイルは読めるので、隔離ではありません

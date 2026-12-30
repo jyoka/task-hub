@@ -6760,11 +6760,12 @@ def local_ci_config(m):
 
 def read_queue():
     """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, seen, merging,
-    error}; none when the file is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the
+    error, only}; none when the file is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the
     queue ran again, and those checks. no_runner: the cancelled checks that never got a runner (no_runner_of).
     local_ci: this machine's own test of a commit (local_ci). seen: {sha, at}, the PR's head and when the queue first
     saw it (CHECKS_GRACE). merging: {sha, title}, the commit GitHub was asked to merge (finish_merges). error: {since,
-    last}, while its step fails at every check (step_failed)."""
+    last}, while its step fails at every check (step_failed). only: the commits an entry of autopilot may merge
+    (the reviewed one, and task-hub's clean merges of the base on top of it); without it, any (hand_back)."""
     q = read_json(MERGE_QUEUE).get("queue")
     return [e for e in q if isinstance(e, dict) and e.get("id") and e.get("pr")] if isinstance(q, list) else []
 
@@ -6960,6 +6961,26 @@ def merge_queue(open_, settings, lines, changed, errors):
                 changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
 
 
+def hand_back(t, e, why):
+    """A PR autopilot queued is no longer what the review passed: out of the queue, and its card waits for a person,
+    told once."""
+    if t["status"] != IN_REVIEW:  # first: a card in wait for merge outside the queue joins it, approved
+        set_status(t, IN_REVIEW, reason=why)
+    queue_drop(t["id"])
+    emit(t, "autopilot", action="skip", pr=e["pr"],
+         reason=f"{why}; it waits for you (`task merge {t['id']}` queues it)")
+    return f"left to you: {why}"
+
+
+def approve_queued(e):
+    """A person approves a PR autopilot queued: whatever it becomes in the queue is merged, as for `task merge`. False
+    when it was approved already."""
+    limited = bool(e.get("only"))
+    if limited:
+        queue_set(e, only=[])
+    return limited
+
+
 def step_failed(t, e, err, settings):
     """A step of the queue's first PR failed: raises err again, for the same step at the next check. The card is
     Blocked instead, and the next PR goes on, when only a person can end it, or when each check failed for as long as
@@ -7037,6 +7058,9 @@ def merge_step(t, e, column, settings):
         return merge_block(t, e, f"its PR was closed without merging: {e['pr']}")
     if pr.get("isDraft"):
         return merge_block(t, e, f"its PR is a draft: {e['pr']}")
+    if e.get("only") and pr["headRefOid"] not in e["only"]:
+        return hand_back(t, e, "its PR changed since its review"
+                         + (" (the queue had its conflicts resolved)" if e.get("fixed") else ""))
     seen = e.get("seen") if isinstance(e.get("seen"), dict) else {}
     if seen.get("sha") != pr["headRefOid"] or not seen.get("at"):
         queue_set(e, seen={"sha": pr["headRefOid"], "at": now()})
@@ -7054,9 +7078,15 @@ def merge_update(t, e, pr, settings):
     """Merge the PR's base into its branch, a real merge commit; push it, or start the conflict fix."""
     head, base = pr["headRefName"], pr["baseRefName"]
     wt = merge_worktree(t, head)
+    if e.get("only") and git_out(wt, "rev-parse", "HEAD") not in e["only"]:  # it would be pushed with the merge
+        return hand_back(t, e, f"the worktree {home(wt)} has commits its review did not see")
     base_sha = git_out(wt, "rev-parse", f"origin/{base}")
     r = git_shared(wt, "merge", "--no-edit", "-q", f"origin/{base}")
     if r.returncode == 0:
+        if e.get("only"):  # nothing but the reviewed commit and the base; noted before the push
+            merged = git_out(wt, "rev-parse", "HEAD")
+            e["only"].append(merged)
+            change_queue(lambda q: [x["only"].append(merged) for x in q if x["id"] == e["id"] and x.get("only")])
         # against GitHub's branch, not the worktree's: a merge an earlier push failed to send is still to push
         if git_out(wt, "rev-parse", "HEAD") == git_out(wt, "rev-parse", f"origin/{head}"):
             queue_set(e, step="ci", since=now())  # up to date already: its checks are the ones to wait for
@@ -8599,7 +8629,7 @@ def autopilot_merge(open_, repos, lines, changed, errors):
                                                                           f"{t['id']}` queues it)")
                 lines.append(f"autopilot: task {t['id']} left to you: {why}")
                 continue
-            e, n = enqueue(t)
+            e, n = enqueue(t, only=[last["sha"]])
         except ValueError:  # its PR is gone or its run is back: the next check looks again
             continue
         except RuntimeError as err:
@@ -9900,7 +9930,10 @@ def action_message(m):
             return refuse(f"the card's PR is {e['pr'] if e else 'none'}, not this one")
         queued = next((x for x in read_queue() if x["id"] == tid), None)
         if action == "merge":
-            if queued:
+            if queued and approve_queued(queued):
+                done = f"approved {queued['pr']}, which autopilot had queued"
+                reply(f"approved: {t['title']}", f"step {queued.get('step') or 'update'}\n{url}")
+            elif queued:
                 done = None
                 reply(f"already queued: {t['title']}", f"step {queued.get('step') or 'update'}\n{url}")
             else:
@@ -10939,8 +10972,9 @@ def cmd_done(a):
         *([f"cleanup: {left}; `task` or `task watch` tries again"] if left else []), *archived)
 
 
-def enqueue(t):
+def enqueue(t, only=None):
     """`task merge <id>` and the phone's Merge button: the card's PR joins the merge queue, as (entry, position).
+    only: the commits it may merge (autopilot: what the review passed); a person's approval has no such limit.
     Raises ValueError(why, what to do) when it cannot; the caller has made sure it is not queued yet."""
     if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
         raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
@@ -10952,6 +10986,8 @@ def enqueue(t):
     if not e:
         raise ValueError(f"task {t['id']} has no open PR to merge",
                          "a research task's report has nothing to merge: `task done` it")
+    if only:
+        e["only"] = only
     n = change_queue(lambda q: q.append(e) or position(q, e))
     column = queue_column()
     if t["status"] != column:
@@ -10993,6 +11029,10 @@ def cmd_merge(a):
         testing = (queued.get("local_ci") or {}).get("state") == "running"
         out("merge:", f"  id: {t['id']}", "  queued: no", f"  status: {t['status']}",
             *(["  local_ci: stopping"] if testing else []))
+        return
+    if queued and approve_queued(queued):
+        out(f"merge: #{t['id']} was queued by autopilot, approved by you now: what a conflict fix or a push changes in "
+            "it is merged too")
         return
     if queued:
         out(f"merge: #{t['id']} already queued, step {queued.get('step') or 'update'} (no-op)")

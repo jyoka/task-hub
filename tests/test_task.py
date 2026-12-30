@@ -13685,6 +13685,77 @@ sys.exit(code)
             self.assertIn(why, skips[0]["reason"])
         self.assertNotIn("merged_order", self.gh())
 
+    def checks_pending(self, tid, bucket="pending"):
+        url = self.pr(tid)["url"]
+        with self.db_lock():
+            db = json.loads(self.db.read_text())
+            db["checks"] = {url: [{"name": "test", "bucket": bucket, "link": "https://ci.example/1"}]}
+            self.db.write_text(json.dumps(db))
+
+    def test_what_a_conflict_fix_wrote_is_never_merged_by_autopilot_alone(self):
+        # the fixer's own code went into main, and no review or person had seen it
+        with self.db_lock():
+            db = json.loads(self.db.read_text())
+            next(f for f in db["fields"] if f["name"] == "Status")["options"].append({"id": "O_wait", "name": "wait for merge"})
+            self.db.write_text(json.dumps(db))
+        self.write_config("[merge]\nqueue = on\n", reviewer=True)
+        tid, = self.in_review("first")
+        self.push_to_main("hello.txt", "main's own greeting\n")
+        self.autopilot()
+        self.assertIn("started the conflict fix", self.task())
+        self.assertEqual(self.status(tid), "wait for merge")
+        self.fix_ended(tid)
+        self.assertIn("left to you: its PR changed since its review", self.task())
+        self.task()
+        self.assertEqual((self.status(tid), self.pr(tid)["state"]), ("In review", "OPEN"))
+        self.assertEqual(self.merge_state()["queue"], [])
+        told = [e for e in self.events_of(tid) if e["event"] == "autopilot"]
+        self.assertEqual([e["action"] for e in told], ["merge", "skip"], "told once, not every check")
+        self.assertIn(f"`task merge {tid}` queues it", told[1]["reason"])
+        self.task("merge", tid)
+        self.assertIn("merged", self.task())
+
+    def test_autopilot_still_merges_after_a_clean_merge_of_the_base(self):
+        self.write_config("[merge]\nqueue = on\n", reviewer=True)
+        tid, = self.in_review("first")
+        self.push_to_main("other.txt", "main moved on\n")
+        self.autopilot()
+        self.assertIn("merged main into", self.task())
+        self.push_to_main("more.txt", "and on\n")
+        self.checks_pending(tid)
+        self.task()
+        self.checks_pending(tid, "pass")
+        for _ in range(3):
+            self.task()
+        self.assertEqual((self.status(tid), self.autopilot_events(tid)), ("Done", ["merge"]))
+
+    def test_a_push_to_a_pr_autopilot_queued_waits_for_a_person_whose_task_merge_then_lets_it_go_on(self):
+        self.autopilot()
+        for mode in ("pushed", "approved"):
+            with self.subTest(mode):
+                tid, = self.in_review(mode)
+                self.checks_pending(tid)
+                self.task()
+                self.assertEqual(self.autopilot_events(tid), ["merge"])
+                if mode == "approved":
+                    self.assertIn("approved by you now", self.task("merge", tid))
+                    self.assertIn("no-op", self.task("merge", tid))
+                mine = self.root / f"mine-{mode}"
+                git = lambda *a: subprocess.run(["git", "-C", str(mine), *a], check=True, capture_output=True, env=self.env)
+                subprocess.run(["git", "clone", "-q", "-b", f"task/{tid}", str(self.root / "origins/jyoka/app.git"),
+                                str(mine)], check=True, capture_output=True)
+                (mine / "extra.txt").write_text("not reviewed\n")
+                git("add", ".")
+                git("commit", "-qm", "a person's push")
+                git("push", "-q")
+                self.checks_pending(tid, "pass")
+                self.task()
+                self.task()
+                if mode == "pushed":
+                    self.assertEqual((self.pr(tid)["state"], self.autopilot_events(tid)), ("OPEN", ["merge", "skip"]))
+                else:
+                    self.assertEqual((self.pr(tid)["state"], self.autopilot_events(tid)), ("MERGED", ["merge"]))
+
     def test_autopilot_does_not_queue_a_pr_whose_conflict_fix_is_running(self):
         self.write_config("[merge]\nqueue = on\nprefix = on\n", reviewer=True)
         tid, = self.in_review("first")
