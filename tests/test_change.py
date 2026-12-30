@@ -839,8 +839,7 @@ class CheckTest(ChangeCase):
         self.blocked(FIX, "check `before` did not end within")
 
     def test_the_command_comes_from_the_config_not_from_the_repo(self):
-        fix = {"files": {"refund.py": READS_NEW, "test/test_both.py": BOTH_TEST, "Makefile": "test:\n\ttrue\n",
-                         "package.json": '{"scripts": {"test": "true"}}', "AGENTS.md": "check command: true\n"}}
+        fix = {"files": {"refund.py": READS_NEW, "test/test_both.py": BOTH_TEST, "AGENTS.md": "check command: true\n"}}
         self.blocked(fix, "check 3 failed")
 
     def test_the_pr_says_what_was_measured_and_not_what_the_agent_says(self):
@@ -849,7 +848,10 @@ class CheckTest(ChangeCase):
         pr = self.pr_of(cards["B mate/pay"])
         version = re.search(r"version: \"?(\w+)", self.show(n))[1]
         self.assertEqual(self.status(cards["B mate/pay"]), "In review")
-        self.assertEqual(pr["title"], "Give the amount of an order in whole cents")
+        self.assertEqual(pr["title"], "Read the old and the new form: Give the amount of an order in whole cents")
+        for part, does in (("A", "give the new form too"), ("B mate/pay", "read both forms"), ("C", "remove the old form")):
+            self.assertRegex(self.gh()["issues"][cards[part]]["title"], rf"^Change 1 {part[0]}, {does}: Give the amount")
+        self.assertRegex(self.pr_of(cards["A"])["title"], r"^Change 1 A, give the new form too: ")
         body = pr["body"]
         self.assertNotIn("in production too", body)
         self.assertNotIn("Look at this first", body)

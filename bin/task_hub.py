@@ -12643,7 +12643,8 @@ def change_goal(change, part, cfg):
 
 
 def change_title(change, part):
-    return f"Change {change.id} {part.partition(' ')[0]}: {change.goal} ({change_repo(change, part)})"
+    does = {"A": "give the new form too", "B": "read both forms", "C": "remove the old form"}[part[0]]
+    return f"Change {change.id} {part[0]}, {does}: {change.goal} ({change_repo(change, part)})"
 
 
 def change_parts(change):
@@ -12884,6 +12885,7 @@ PATCHES = STATE / "patches"  # finished fixes that could not be pushed, for the 
 # contract and the cards included, is the owner's and stays English. Both languages say the same facts.
 PARTNER_TEXT = {
     "en": {
+        "title": "Read the old and the new form: {goal}",
         "first": "Look at this first",
         "deciding": "It changes files that decide how your tests run: {files}. A person of the team that sends this let them "
                     "through; please look at them too",
@@ -12921,6 +12923,7 @@ PARTNER_TEXT = {
         "someone": "Hello.", "tie_nobody": "the person the contract names",
     },
     "ja": {
+        "title": "古い形と新しい形の両方を読めるようにする: {goal}",
         "first": "先に見てほしいこと",
         "deciding": "テストの動かし方を決めるファイルを変えています: {files}。送る側の人が見て通しましたが、そちらでも見てください",
         "tests_changed": "既存のテストのファイルを変えています: {files}",
@@ -13197,7 +13200,7 @@ def change_finish(t, wt, done, parsed, say):
         return why + "; no pull request was opened or updated", None, ""
     if not is_partners(t):  # A: a pull request of the owner's own, like any other card's
         return "", None, facts["head"]
-    return "", {**facts, "title": change.goal, "body": partner_body(t, change, facts, cfg["language"]) + checked_mark(t),
+    return "", {**facts, "title": PARTNER_TEXT[cfg["language"]]["title"].format(goal=change.goal), "body": partner_body(t, change, facts, cfg["language"]) + checked_mark(t),
                 "version": change.version,
                 "renewed": PARTNER_TEXT[cfg["language"]]["renewed"].format(version=change.version, ref=change.ref())}, facts["head"]
 
