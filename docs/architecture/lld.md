@@ -1146,7 +1146,7 @@ sequenceDiagram
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
-| `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
+| `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ、`decide_lines` | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文, "seen <PR>": 読んだときの更新時刻, "asked <カード>": 返事をした人}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
 | `share/prompts/<id>-check.txt` | `change_finish`(確認が落ちたとき。通れば消す) | `build_prompt`(次の実行) | テキスト。鍵に見えるものを隠した、出力の終わりの 4,000 字 |
 | `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` の出力。文字に直さず、バイトのまま書く |
 | `state/logs/<約束の番号>-change.log` | `task change new`、`find` | 人 | テキスト。エージェントの出力 |
@@ -1389,7 +1389,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | リポジトリの設定(`gh api repos/<repo>` の `delete_branch_on_merge`) | REST | 1 回 | In review、wait for merge のカードと `[autopilot]` のリポジトリごと、1 日 1 回 |
 | 人のコメント(`human_comments`): Issue のコメント、PR の会話のコメント、レビュー、行へのコメント | REST | Issue に 1 回、手元の記録に PR があれば 3 回 | 再実行の開始ごと(初めての実行と毎分の同期では呼ばない) |
 | `task change` の約束(`gh issue view`) | GraphQL(gh) | 1 回 | 開いているカードのある約束ごと、同期ごと。約束のカードの、エージェントの起動ごとと、実行の終わりに 1〜2 回。カードがなければ 0 |
-| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
+| `task change` の相手の PR(PR、コメント、レビュー) | REST | 1〜4 回 | C と B の門(先の PR がマージ済みか)は、待っている間の同期ごと。相手の返事(`change_said`)は PR の `updated_at` が動いたときだけ、4 回と Issue 1 回。取り消しの確認は REST ではなく `git fetch` で、今から始まるカードがあるときと `clean` のときだけ。コメントとレビューは、催促の日と知らせる日にだけ |
 | マージキューに入れるときの、カードのラベル(`never_merged`) | GraphQL(gh) | 1 回 | `task merge`、Merge ボタン、autopilot が PR をキューに入れるときだけ。A と C は、ラベルの代わりに約束を読む(マージまで同期ごとに 1 回) |
 | `task change start` のカード探し(`gh issue list --label task-hub-change`、ラベル、id) | GraphQL(gh) | カードの数 + 3 前後 | `task change start` のとき |
 | 本人の名前(`signed_in`: `gh api user`) | REST | 1 回 | 前回の実行より後のコメントがある再実行の開始だけ。task-hub 自身のコメントしかなければ呼ばない |

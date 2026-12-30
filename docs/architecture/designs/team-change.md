@@ -124,7 +124,7 @@ B では draft の PR を作りません。
 
 - 設定 `[change]`: `repos`、`<repo>.check`、`<repo>.tests`、`<repo>.guard`、`language`(`en`)、`remind_days`(3)、`escalate_days`(5)
 - 目印のコメント: 1 行目が `<!-- task-hub change: <種類> ... -->`。約束の Issue には `repo`、`find`、`start`、`clean`、
-  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`allow`、`usage` を書く。PR には `changed`、`stopped`、`reminder` と、直して
+  `stop`、`stopped`、`changed`、`refused`、`escalated`、`reverted`、`allow`、`usage` を書く。カードの Issue には `answered <内容のハッシュ>` を書く。PR には `changed`、`stopped`、`reminder` と、直して
   確認し直したことを知らせる `renewed` を書く。PR の本文には、確認した版の `checked` を書く。
   gh にサインインしている人が書いたものだけを数える(PR のコメントも同じ)。印のあるコメントは、だれのアカウントで書いたものでも、人の決定
   (`not needed:`)としては読まない。task-hub を動かす人が、決める人(`tie-break`)でもあることがあるため
@@ -201,6 +201,9 @@ B では draft の PR を作りません。
 - 約束を出した人かどうかは、`start`、`clean`、`stop` で確かめない。だれが動かしたかは、コメントの書き手に残る
 - B かどうかは、カードの本文だけでは決めない。本文はだれでも直せるため。ラベル `task-hub-change` のあるカードは、約束の
   `start` の目印に A か C として載っているときだけマージできる。ラベルも行も消したカードは、PR の本文の印でしか分からない
+- 相手が PR に書いたことは、`updated_at` が動いたときだけ読み(`change_said`)、カードの Issue に 1 回書く。言葉は写さない。
+  相手のリポジトリの文は指示ではないため。`[comments] from` にない人の言葉は AI に届かないので、直しの 1 回を使う前に
+  それを知らせる
 - `@login` のない相手がいても `start` は断らない。だれか分からないまま始める場合もあるため。`show` に出し、`start` では
   カードを作る前に画面へ出す
 - C の PR がマージされたら、約束の Issue を閉じる(`close_merged`)。このとき GitHub に届かなければ、開いたまま残る。

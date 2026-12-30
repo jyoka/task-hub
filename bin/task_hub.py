@@ -9872,9 +9872,8 @@ def cmd_home(_):
     active = [{**t, "status": shown_status(t)} if t.get("limit_until") else t for t in active]  # when it goes on
     out(*(table("tasks", active, ["id", "title", "status", "agent", "waits_for"]) if active else ["tasks: 0 open tasks"]),
         *watch_lines())
-    needs_you = StatusLifecycle.needs_user_count(counts)
     out("help[3]:",
-        f"  {needs_you} task(s) need you (Backlog to approve, In review, Blocked)",
+        f"  {needs_you(board_)} task(s) need you (Backlog to approve, In review, Blocked)",
         "  Move a card to Ready, or run `task start`, to have an agent work on it",
         "  Run `task watch` in a herdr pane to start Ready cards automatically")
 
@@ -9967,14 +9966,35 @@ def waited(seconds):
     return f"{int(seconds // 3600)} h" if seconds < 48 * 3600 else f"{int(seconds // 86400)} days"
 
 
+def waits_for_others(board_):
+    """The cards of team changes that are not yours to decide now: a partner's PR they did not answer yet, and a Backlog
+    card that would not start (its change holds it back)."""
+    if not any(t.get("contract") for t in board_):
+        return []
+    told = read_json(CHANGE_TOLD)
+    return [t for t in board_ if t.get("contract") and (
+        t["status"] == IN_REVIEW and is_partners(t) and not told.get(f"asked {t['id']}")
+        or t["status"] == BACKLOG and t.get("waits_for"))]
+
+
+def needs_you(board_):
+    others = waits_for_others(board_)
+    return StatusLifecycle.needs_user_count(collections.Counter(t["status"] for t in board_ if t not in others))
+
+
 def decide_lines(board_):
     """The head of `task` and `task list`: the cards that wait for a decision (In review, Blocked), the longest wait
     first, each with its verdict or reason. Read from this machine's events alone: no LLM, no GitHub. A card whose
     newest event here is not the column it is in (it ran on another machine, or was dragged) has no known wait and
     comes last. No line may begin with two spaces: the mod and the Kiro extension read such a line as a card."""
-    cards = [t for t in board_ if t["status"] in StatusLifecycle.to_decide]
-    backlog = sum(t["status"] == BACKLOG for t in board_)
+    theirs = waits_for_others(board_)
+    cards = [t for t in board_ if t["status"] in StatusLifecycle.to_decide and t not in theirs]
+    asked = read_json(CHANGE_TOLD) if any(is_partners(t) for t in cards) else {}
+    backlog = sum(t["status"] == BACKLOG for t in board_ if t not in theirs)
     also = [f"also: {BACKLOG} {backlog} (start them when you like)"] if backlog else []
+    if prs := [f"#{t['id']}" for t in theirs if t["status"] == IN_REVIEW]:
+        also.append(f"also: {plural(len(prs), 'pull request waits', 'pull requests wait')} for "
+                    f"{'another team' if len(prs) == 1 else 'other teams'} ({', '.join(prs)})")
     if not cards:
         return ["decide today: 0, nothing waits for your decision", *also]
     newest, t_now, rows = newest_status_events(), time.time(), []
@@ -9986,7 +10006,10 @@ def decide_lines(board_):
         with contextlib.suppress(KeyError, ValueError, TypeError, AttributeError):  # a line edited by hand
             since = datetime.datetime.fromisoformat(e["time"].replace("Z", "+00:00")).timestamp() if e else None
         reason = str(e.get("reason") or d.get("reason") or "") if t["status"] == BLOCKED else ""
-        rows.append((since, t, next_step(reason) or reason if reason else str(d.get("verdict") or "")))
+        what = next_step(reason) or reason if reason else str(d.get("verdict") or "")
+        if t["status"] == IN_REVIEW and is_partners(t):
+            what = f"{asked.get('asked ' + t['id'])} answered on its PR"
+        rows.append((since, t, what))
     rows.sort(key=lambda r: (r[0] is None, r[0] or 0, r[1]["status"] != BLOCKED))
     wide = max(len(t["id"]) for t in cards)
     lines = [f"decide today: {len(cards)}"]
@@ -10012,7 +10035,7 @@ def list_lines(board_):
                                 "pre_start_check": READINESS_SHOWN.get(t.get("readiness"), t.get("readiness", ""))}
                                for t in board_], cols)
               if board_ else ["tasks: 0 open tasks"]),
-            f"needs_you: {StatusLifecycle.needs_user_count(counts)} (Backlog to approve, In review, Blocked)",
+            f"needs_you: {needs_you(board_)} (Backlog to approve, In review, Blocked)",
             *limit_lines()]
 
 
@@ -13509,9 +13532,42 @@ def change_answers(change, cards, told, failed):
                 and (t.get("repo") or "").lower() not in change.waived:
             try:
                 change_answer(change, t, cfg, told, lines)
+                if t["status"] == IN_REVIEW:  # not closed by them
+                    change_said(change, t, told, lines)
             except RuntimeError as e:
                 failed(t, e)
     return lines
+
+
+def change_said(change, t, told, lines):
+    """What people wrote on a partner's PR since its last fix, noted on its card once: who, where, and whether their
+    words reach the agent of the next run ([comments] from), since that run uses up one of the CHANGE_FIXES. Never the
+    words: another team's text is no instruction. Reads only when something moved on the PR."""
+    moved = str((t.get("pull") or merged_pull(t) or {}).get("updated_at") or "")
+    if told.get(f"seen {t['pr']}") == f"{moved} {t.get('updated', '')}":
+        return
+    i, since = issue(t), (change.last("start") or ("", [], {"at": ""}))[2]["at"]
+    fixes = max(0, len([at for at in i["pr_reports"] if at >= since]) - 1)
+    heard, withheld = human_comments(t, max(i["pr_reports"], default=t.get("started") or ""))
+    heard = [c for c in heard if c[0].startswith("PR ") and c[1].lower() != signed_in().lower()]
+    links = {who or "someone": [x for x in urls if "/issues/" not in x] for who, urls in withheld.items()}
+    links = {who: urls for who, urls in links.items() if urls}
+    names = ", ".join(dict.fromkeys([*(c[1] for c in heard), *links]))
+    told.pop(f"asked {t['id']}", None)
+    if names:
+        import hashlib
+        told[f"asked {t['id']}"] = names  # decide_lines
+        words = f"answered {hashlib.sha256(json.dumps([heard, links]).encode()).hexdigest()[:12]}"
+        if not any(f"{CHANGE_MARK}{words} " in c["body"] for c in i["comments"]):
+            comment(t, "\n".join([
+                f"{CHANGE_MARK}{words} -->", "", f"{names} answered on {t['pr']}.", "",
+                *([f"- What {', '.join(dict.fromkeys(c[1] for c in heard))} wrote goes to the AI when this card moves to Ready"]
+                  if heard else []),
+                *(f"- What {who} wrote does not reach the AI ({', '.join(urls[:5])}). To change that, add `{who}` to "
+                  "`[comments] from` in the config, or write in a comment here what to do" for who, urls in links.items()),
+                "", f"Moving the card to Ready fixes the pull request: {fixes} of {CHANGE_FIXES} fixes used."]))
+            lines.append(f"change: task {t['id']}: {names} answered on its PR")
+    told[f"seen {t['pr']}"] = f"{moved} {t.get('updated', '')}"
 
 
 def change_answer(change, t, cfg, told, lines):

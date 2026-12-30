@@ -397,7 +397,8 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
            "base": {"ref": pr.get("base") or "main", "repo": {"default_branch": "main"}}, "merge_commit_sha": pr.get("merge_sha"),
            "user": {"login": pr.get("author") or "jyoka"},
-           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at")}
+           "html_url": pr["url"], "number": int(pr["url"].rsplit("/", 1)[1]), "body": pr.get("body", ""), "state": "open" if pr["state"] == "OPEN" else "closed", "created_at": pr.get("created_at"),
+           "updated_at": str(len([*pr.get("comments", []), *pr.get("reviews", []), *pr.get("line_comments", [])]))}  # moves with each word
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
         out["mergeable_state"] = merge_state(key, pr).lower()
 elif a[0] == "api" and "/pulls?base=" in a[1]:  # REST: the open PRs into a branch
