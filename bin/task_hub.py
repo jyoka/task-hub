@@ -225,6 +225,9 @@ READINESS = STATE / "readiness.json"  # the last readiness verdict read of each 
 # one line per status change task-hub makes, and per Done GitHub makes on a card this machine ran,
 # for whatever watches (see docs/operations.md)
 EVENTS = STATE / "events.jsonl"
+# <id>.json: the event of the Status move being made on that card now, until it is in EVENTS (noted_move). One whose
+# <id>.lock nobody holds is of a process that ended in between, or whose move GitHub did not confirm: left_moves
+MOVES = STATE / "moves"
 ASKED = STATE / "asked"  # the herdr workspace or Rex session each task was asked for in, so its tab opens there
 LIB = BIN.parent.parent  # the clone `task` runs from (~/.local/lib/task-hub, docs/setup.md)
 # the newest v* tag seen on origin, when origin was asked, and which one was notified; also when the default reviewer
@@ -1899,28 +1902,95 @@ def set_status(t, status, reason="", digest_=None, sha=""):
         print(f"warning: task {t['id']} moved {t['status'] or '(new)'} -> {status}, "
               "not in StatusLifecycle.transitions", file=sys.stderr, flush=True)
     b = board()
-    try:
-        gh("project", "item-edit", "--id", t["item"], "--project-id", b["id"], "--field-id", b["status_field"],
-           "--single-select-option-id", b["status_options"][status.lower()])
-    except RuntimeError:
-        forget_board()
-        raise
-    t["status"] = status
     if digest_ is None and status == BLOCKED and reason:
         digest_ = {"reason": clip(reason, DIGEST_TEXT)}
-    emit(t, status, reason=reason, pr=t.get("pr", ""), digest=digest_, sha=sha)
-    move_to_top(t)  # after the event: whoever sees the new Status finds its event already written
-    # the team's copy (`task share`) last: a slow or failing team's GitHub never holds back the event
+    e = new_event(t, status, reason=reason, pr=t.get("pr", ""), digest=digest_, sha=sha)
+    with noted_move(t, e):
+        try:
+            gh("project", "item-edit", "--id", t["item"], "--project-id", b["id"], "--field-id", b["status_field"],
+               "--single-select-option-id", b["status_options"][status.lower()])
+        except RuntimeError:
+            forget_board()
+            raise
+        t["status"] = status
+        tell(e)
+    after_move(t)  # after the event: whoever sees the new Status finds its event already written
+
+
+def after_move(t):
+    """The rest of a move whose event is written: the card's place, and the team's copy (`task share`) last, since a
+    slow or failing team's GitHub never holds back the event."""
+    status = t["status"]
+    move_to_top(t)
     to_team(t, f"the Status {status}", lambda team, n: team.move(n, status, share_config(team.repo)))
 
 
-def emit(t, event, **extra):
-    """Note what just happened in EVENTS, one JSON line, so a watcher learns of it without polling GitHub,
+@contextlib.contextmanager
+def noted_move(t, e):
+    """Keep e, the event of the move the body makes on the card t, in MOVES until the body has made it and told e: a
+    process killed in between leaves it to the next sync (tell_left_moves), and so does a GitHub failure, whose move
+    may have been made all the same. An earlier move's event still there is told first when t is where it went; one
+    to the same Status is the same move, done again."""
+    path = MOVES / f"{t['id']}.json"
+    with file_lock(path.with_suffix(".lock"), wait=True) as mine:
+        if mine:  # else (Windows) another process is long at it: the move is made without a note
+            left = read_json(path)
+            if left and left.get("event") == t.get("status") != e["event"] and left not in all_events():
+                tell(left)
+            write_cache(path, json.dumps(e))
+        yield
+        if mine:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+
+def left_moves():
+    """The events in MOVES of moves no process is making now. Read before the board: the board then shows whether
+    each move was made."""
+    found = []
+    for path in MOVES.glob("*.json") if MOVES.exists() else []:
+        with file_lock(path.with_suffix(".lock")) as mine:
+            e = read_json(path) if mine else {}
+            if e.get("id") and e.get("event"):
+                found.append(e)
+    return found
+
+
+def tell_left_moves(left, cards, lines):
+    """Tell the event of each of left_moves whose card did go there, as its own process would have; forget the others.
+    cards: {id: card} of a board read after left."""
+    for e in left:
+        t, path = cards.get(e["id"]), MOVES / f"{e['id']}.json"
+        with file_lock(path.with_suffix(".lock")) as mine:
+            # moved on meanwhile, or its run lives and does its end again itself (outlast)
+            if not mine or read_json(path) != e or alive(load_run(e["id"])):
+                continue
+            # a Done card with a run record gets its event, and its branch on GitHub deleted, where sync cleans it up
+            made = t and t["status"] == e["event"] and not (e["event"] == DONE and load_run(e["id"]))
+            if made := made and e not in all_events():
+                tell(e)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        if made:
+            lines.append(f"moved: task {e['id']} to {e['event']}, by a process that ended before it could say so")
+            after_move(t)
+
+
+def new_event(t, event, **extra):
+    return {"time": now(), "id": t["id"], "title": t.get("title", ""), "repo": t.get("repo", ""),
+            "event": event, **{k: v for k, v in extra.items() if v}}
+
+
+def tell(e):
+    """Note an event in EVENTS, one JSON line, so a watcher learns of it without polling GitHub,
     and show it as a notification: the human learns of it without an agent (and its tokens) watching."""
-    e = {"time": now(), "id": t["id"], "title": t.get("title", ""), "repo": t.get("repo", ""),
-         "event": event, **{k: v for k, v in extra.items() if v}}
     append_jsonl(EVENTS, e)
     notify(e)
+
+
+def emit(t, event, **extra):
+    """Tell what just happened."""
+    tell(new_event(t, event, **extra))
 
 
 def slow_advice(tid):
@@ -8137,7 +8207,16 @@ def sync(started_here=False):
     limits = limit_resume(strict=True)
     comments_from("", strict=True)
     lines, changed, errors = [], [], []
+    untold = left_moves()
     open_ = tasks()
+    if untold:  # first: what follows reads the events
+        cards = {t["id"]: t for t in open_}
+        try:
+            if any(e["id"] not in cards for e in untold):  # Done, or off the board
+                cards = {t["id"]: t for t in tasks(include_done=True)}
+            tell_left_moves(untold, cards, lines)
+        except RuntimeError as e:  # they stay for the next check
+            errors.append({"id": "", "error": str(e)})
     queued = {e["id"] for e in read_queue()} if merge["queue"] else set()
     # a card that left the open columns (GitHub moves it to Done when its Issue closes, e.g. the PR
     # was merged) no longer needs its worktree or tab: clean up from local state only

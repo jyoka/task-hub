@@ -36,7 +36,7 @@ flowchart TB
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、git_config、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
     runstate["run state<br/>load_run、save_run、write_atomic、alive、check_slow、record_run、<br/>resumable、relaunch、stop_left_agent、<br/>usage_limit、limit_stop、limit_resumed、limit_relaunch、agent_limits"]
-    boardl["board<br/>gh、graphql、board、tasks、fetch_items、shared_items、set_status、<br/>set_text、move_to_top、archive_overflow、emit、notify、comment、issue"]
+    boardl["board<br/>gh、graphql、board、tasks、fetch_items、shared_items、set_status、<br/>set_text、noted_move、left_moves、tell_left_moves、<br/>move_to_top、archive_overflow、tell、emit、notify、comment、issue"]
     config["config<br/>config、board_config、comments_from、parallel、agent_command、check_ready、fallback_agents、ready_agent、tell_fallback、sandbox_mode、check_sandbox"]
     output["output(TOON)<br/>out、table、fail、q"]
     updates["updates<br/>UpdateCheck、cmd_update"]
@@ -347,9 +347,11 @@ sequenceDiagram
     participant B as tasks()
     participant GH as GitHub
     participant L as 手元の状態
+    S->>L: left_moves: 出来事を書く前に止まった移動(moves/)
     S->>B: 開いているカード
     B->>GH: ITEMS_QUERY(-status:Done)
     B->>L: board-cache に書く
+    S->>L: tell_left_moves: 本当に動いていた移動の出来事を書く(通知も)
     loop runs/*.json のうち、開いた列にないカード
         S->>GH: Done を含めて 1 回だけ読む
         S->>L: Done の出来事(GitHub が動かした分)
@@ -1021,7 +1023,9 @@ sequenceDiagram
 | `state/logs/local-ci-<id>.log` | `task _local-ci` | 人、`local_ci_read` | テストの出力。始めるたびに空にする |
 | `share/run/<id>.sh` | `launch`(herdr のときだけ。0600) | ペインの `sh`(読んだら自分を消す) | シェルスクリプト |
 | `state/logs/<id>.log` | `task _run` | `task log`、`task _view`、task-rs の `log_tail`、Kiro の拡張(ログのタブ) | テキスト。エージェントの出力は 1 行ずつ。コマンドに JSON の出力のフラグがあるエージェント(組み込みの 4 つ。`step_format`)は、`Steps` が手順ごとの 1 行(`LOG_LINE_MAX` 字まで)と最後の結果の全文に直したもの |
-| `state/events.jsonl` | `emit`(追記) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
+| `state/moves/<id>.json` | `noted_move`(`set_status` が GitHub でカードを動かす前に書き、出来事を書いたら消す)、`tell_left_moves`(消す) | `left_moves`、`tell_left_moves`、`noted_move` | 書くはずの出来事そのもの(`events.jsonl` の 1 行と同じ JSON) |
+| `state/moves/<id>.lock` | `noted_move`(動かしている間ずっと持つ)、`left_moves`、`tell_left_moves` | 同じ | 空のファイル。誰も持っていないのに `<id>.json` があれば、書いた者は途中で止まったか、GitHub の答えを受け取れなかった |
+| `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/checks.jsonl` | `cmd_check`(追記) | `task stats`(`checks_line`) | JSON Lines。`{id, title, repo, agent, ref, commit, goal, started, finished, seconds, verdict, blocking, minor, written, usage}`。`usage` は metrics と同じ起動ごとの形。metrics に入れないのは、そこを読むものが実行を数えるため |
 | `state/readiness.json`、`state/readiness.lock` | `note_readiness`(`readiness_gate`、`cmd_check`。lock を持って読み、変えて書く) | `readiness_gate`、task-rs の `list` と TUI(Details の `pre-start check`)(`rust/src/gate.rs`。読むだけ) | `{key, cards: {id: {read, research, verdict, hash}}}`。`key` は `board_config()`。形を変えたら `rust/` も合わせる |
@@ -1203,6 +1207,15 @@ Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エー�
 - 同じ worktree で 2 つのエージェントは動きません。`relaunch` は、残ったエージェントのグループ(`agent_pid`)を止めてから
   始めます。pid の使い回しは `ps -o etime` の開始時刻を `agent_started` と比べて避けます(5 秒より離れていれば別のプロセス)。
   止まらなければ再開せず Blocked にします
+- カードを動かすのは GitHub、出来事を書くのは手元なので、その間で止まると、動いたのに誰も知りません。そこで `set_status` は、
+  先に出来事を `moves/<id>.json` に書き、`moves/<id>.lock` を持ったまま動かし、`events.jsonl` に書いてから消します
+  - 次の同期が、ロックの空いた `moves/` を **ボードを読む前に** 集め、読んだあとのボードと比べます
+  - カードがその Status にあり、同じ出来事(番号、名前、時刻)がまだなければ、書いて通知もします。時刻は動かしたときのものです。
+    動いていなければ捨てます
+  - そのカードの実行が生きている間は待ちます。実行が自分でやり直すためです(`outlast`)
+  - 記録の残る Done のカードは、今までどおり片付けの所が Done を書きます
+  - 同期の前に、同じカードを別の Status に動かすときも、先に残りの出来事を書きます
+  - `moves/` に書けなくても、カードは動かします
 - キャッシュは正しさに関わりません。書けない、読めない、壊れているときは GitHub から読むだけです
 
 ### clone の設定のロック(`git_config`)
@@ -1469,6 +1482,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | 競合の直しのレポートを Issue に書けない | `cmd_fix` が `share/reports/` に残し、ログに置き場所を出す |
 | `## Blocked` の選択肢が読めない | `choices_of` は例外を出さず、選択肢なしにする。`finish` が実行のログに 1 行書き、カードは今までの Blocked になる。文は Issue と PR に残り、人は文で答える |
 | clone の設定(`.git/config`)を別の git が書いている | `git_config` が 10 秒までやり直す。過ぎたら、開始なら Blocked(理由は git の `could not lock config file ...`)、実行の終わりと片付けなら進む。ロックのファイルは消さない |
+| カードを動かしてから、出来事を書く前に止まった。動かした返事が届かなかった | 次の同期が `moves/<id>.json` から出来事を書き、通知も出す(`moved: task <番号> to ...` の 1 行)。動いていなければ捨てる |
 | 開始の失敗 | カードを Blocked にし、理由をコメントする。herdr のペインが 2 回とも実行を始めなかったときは「the run did not start in herdr ...」。`[sandbox]` が使えない、Goal の Rules に知らない語がある、Goal の Budget に読めない行(`paid api` か `有料 API` を含む行、数字と単位を含む行、`Budget` か `予算` で始まる見出し、Budget の外の `paid api:` の行を含む)がある、`paid api:` の `[balance]` がない、前回より後のコメントがあるのに本人の名前(`gh api user`)が読めない、もここ(エージェントは起動しない) |
 | Rex のタブを開けない(サーバーが動いていない、セッションがない、`rex` がない、5 秒で返らない、返事が読めない) | 標準エラーに `warning: task <番号>: no tab in Rex, ...` を 1 行出し、バックグラウンドだけで動かす。カードは止めない |
 | Rex のタブを閉じられない、人が先に閉じた、名前を変えた | 何もしない(残るのは表示だけ) |
@@ -1702,6 +1716,11 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     次の確認でまた始める(`test_a_short_failure_of_github_at_the_end_of_a_run_does_not_block_the_finished_work`、
     `test_a_refusal_at_the_end_of_a_run_is_not_tried_again`、`test_which_failures_of_github_pass`、
     `test_a_start_that_meets_a_short_failure_of_github_is_tried_at_the_next_check`)
+56. カードを動かした直後に実行が止まっても、その出来事は次の同期で 1 回だけ書かれる。判定とコミットも入っているので、
+    オートパイロットはその PR をマージキューに入れる。動いていないカードの出来事は書かない
+    (`test_a_run_killed_right_after_it_moved_its_card_still_gets_its_event`、
+    `test_a_move_whose_answer_was_lost_gets_its_event_and_one_that_failed_gets_none`、
+    `test_the_next_move_of_a_card_writes_the_event_the_last_one_lost`)
 
 ## 10. テストの仕組み
 

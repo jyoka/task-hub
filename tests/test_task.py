@@ -2284,6 +2284,22 @@ os.execv(real, [real, *sys.argv[1:]])
         wrapper.chmod(0o755)
         self.env["TASK_GH"] = str(wrapper)
 
+    def killed_after(self, *words):
+        """A task's `_run` ends as if by kill -9 right after its gh call with these words has worked."""
+        site = self.root / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(f"""import os, subprocess, sys
+if "_run" in sys.orig_argv:
+    class Popen(subprocess.Popen):
+        def communicate(self, *a, **k):
+            got = super().communicate(*a, **k)
+            if set({words!r}) <= set(map(str, self.args)) and self.returncode == 0:
+                os.kill(os.getpid(), 9)
+            return got
+    subprocess.Popen = Popen
+""")
+        self.env["PYTHONPATH"] = str(site)
+
     def hung_pids(self):
         f = self.root / "hang-pids.txt"
         return [int(p) for line in f.read_text().split("\n") for p in line.split()] if f.exists() else []
@@ -5590,6 +5606,55 @@ wait
 
     def notifications_of(self, tid, event):
         return [n for n in self.notifications() if f"#{tid} {event}:" in " ".join(n)]
+
+    def moves_left(self):
+        return sorted(f.name for f in (self.root / ".local/state/task-hub/moves").glob("*.json"))
+
+    def test_a_run_killed_right_after_it_moved_its_card_still_gets_its_event(self):
+        # In review on GitHub, and nothing here knew: no notification, and [autopilot] never queued it
+        self.write_config("[merge]\nqueue = on\n\n[autopilot]\nrepos = jyoka/app\n", reviewer=True)
+        self.killed_after("item-edit", f"O_{STATUS_OPTIONS.index('In review')}")
+        tid = self.new("ok REVIEW=boldpass", "Task", "jyoka/app")
+        self.task()  # Backlog to Ready to In progress
+        self.wait_for(lambda: self.status(tid) == "In review")
+        self.wait_ended(tid)
+        self.assertNotIn("In review", [e["event"] for e in self.events_of(tid)])
+        self.assertEqual(self.moves_left(), [f"{tid}.json"])
+        out = self.task()
+        self.assertIn(f"moved: task {tid} to In review, by a process that ended before it could say so", out)
+        told, = [e for e in self.events_of(tid) if e["event"] == "In review"]
+        self.assertEqual((told["digest"]["verdict"], told["sha"]), ("pass", self.pr(tid)["head_sha"]))
+        self.assertEqual(self.pr(tid)["state"], "MERGED")  # autopilot saw it in the same check
+        self.assertEqual(self.moves_left(), [])
+        self.wait_for(lambda: self.notifications_of(tid, "In review"))
+        self.task()
+        self.assertEqual([e["event"] for e in self.events_of(tid)].count("In review"), 1)
+
+    def test_a_move_whose_answer_was_lost_gets_its_event_and_one_that_failed_gets_none(self):
+        ready = f"option-id O_{STATUS_OPTIONS.index('Ready')}"
+        lost, failed = self.new("ok"), self.new("ok")
+        self.gh_fails(ready, "HTTP 502: Bad Gateway", after=True)
+        self.task("start", lost, code=1)
+        self.gh_fails(ready, "HTTP 502: Bad Gateway")
+        self.task("start", failed, code=1)
+        self.assertEqual((self.status(lost), self.status(failed)), ("Ready", "Backlog"))
+        self.assertEqual(self.moves_left(), [f"{lost}.json", f"{failed}.json"])
+        self.task()
+        self.assertEqual(self.moves_left(), [])
+        self.assertEqual([e["event"] for e in self.events_of(lost)][:3], ["Backlog", "Ready", "In progress"])
+        self.assertEqual([e["event"] for e in self.events_of(failed)], ["Backlog"])
+        self.wait(lost)
+
+    def test_the_next_move_of_a_card_writes_the_event_the_last_one_lost(self):
+        # no check of the board in between: `task done` on a card that is In review, but never said so
+        self.killed_after("item-edit", f"O_{STATUS_OPTIONS.index('In review')}")
+        tid = self.new("ok")
+        self.task("start", tid)
+        self.wait_for(lambda: self.status(tid) == "In review")
+        self.wait_ended(tid)
+        self.task("done", tid)
+        self.assertEqual([e["event"] for e in self.events_of(tid)][-2:], ["In review", "Done"])
+        self.assertEqual(self.moves_left(), [])
 
     def test_in_review_blocked_and_replan_events_carry_a_digest(self):
         self.write_config(reviewer=True, replanner="agent")
