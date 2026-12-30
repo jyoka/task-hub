@@ -564,7 +564,7 @@ class StartTest(ChangeCase):
     def test_start_refuses_more_than_five_affected_repos(self):
         many = [f"mate/r{i}" for i in range(6)]
         self.config(change="\n[change]\nrepos = " + ", ".join(many) + "\n"
-                    + "".join(f"{r}.check = true\n{r}.tests = test/**\n" for r in many))
+                    + "".join(f"{r}.check = true\n{r}.tests = test/**\n" for r in ["jyoka/app", *many]))
         rows = lambda some: UNSEARCHED.replace("## Affects\n", "## Affects\n" + "".join(
             f"- {r} | {'yes | a.py:1' if r in some else 'no | asked'}\n" for r in many))
         n = self.contract(rows(many))
@@ -734,9 +734,28 @@ class CheckTest(ChangeCase):
         self.commit("mate/pay", {"test/test_old.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_t(self):\n        pass\n"})
         _, cards = self.overlap()
         first = self.pr_of(cards["B mate/pay"])["body"].partition("## ")[0]
-        self.assertIn("None of your existing tests uses the old form. That it still works was only read in the new tests, not shown "
+        self.assertIn("No existing test of yours clearly uses the old form. That it still works was only read in the new tests, not shown "
                       "by a test of yours", first)
-        self.assertNotIn("None of your existing tests", self.pr_of(cards["B mate/report"])["body"])
+        self.assertNotIn("No existing test of yours", self.pr_of(cards["B mate/report"])["body"])
+
+    def test_a_test_with_the_same_field_but_not_the_old_value_is_no_proof(self):
+        """The field stays and its value is renamed: a test of another value of that field shows nothing about the old one."""
+        old, new = '{"state": "in_transit"}', '{"state": "moving"}'
+        reads = "def cents(order):\n    return {values}.get(order['state'], 0)\n"
+        case = lambda name, *pairs: TEST.format(name=name, body="".join(
+            f"        self.assertEqual(cents({{'state': '{state}'}}), {n})\n" for state, n in pairs))
+        self.commit("mate/pay", {"refund.py": reads.format(values="{'in_transit': 1}"), "test/test_old.py": case("Old", ("lost", 0))})
+        self.commit("mate/report", {"refund.py": reads.format(values="{'in_transit': 1}"), "test/test_old.py": case("Old", ("in_transit", 1))})
+        fix = {"files": {"refund.py": reads.format(values="{'in_transit': 1, 'moving': 1}"),
+                         "test/test_both.py": case("Both", ("in_transit", 1), ("moving", 1))}}
+        a = {"files": {"order.py": "def order():\n    return ['in_transit', 'moving']\n",
+                       "test/test_both.py": ORDER_TEST.format(name="Both", body="        self.assertEqual(order(), ['in_transit', 'moving'])  # state\n")}}
+        self.commit("jyoka/app", {"order.py": "def order():\n    return ['in_transit']\n",
+                                  "test/test_old.py": ORDER_TEST.format(name="Old", body="        self.assertIn('in_transit', order())\n")})
+        self.script({**self.scripted, "A": a, "B mate/pay": fix, "B mate/report": fix})
+        _, cards = self.overlap(body=CONTRACT.replace(OLD, old).replace(NEW, new))
+        self.assertIn("No existing test of yours clearly uses the old form", self.pr_of(cards["B mate/pay"])["body"].partition("## ")[0])
+        self.assertIn("The old form is in them: `test/test_old.py`", self.pr_of(cards["B mate/report"])["body"])
 
     def test_a_fix_that_changes_how_the_tests_run_waits_for_a_person(self):
         """The command runs ci/run.sh, and the agent makes that one always pass. A person may let exactly that commit through."""

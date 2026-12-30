@@ -12149,11 +12149,10 @@ def word_spellings(word):
     return list(dict.fromkeys([word, "_".join(parts), "-".join(parts), "".join(parts)])) if len(parts) > 1 else [word]
 
 
-def change_grep(repo_dir, ref, words, paths=()):
-    """Every line of ref (of paths) that has one of words, as (path, line, text): the program's own search, before any
-    agent."""
+def change_grep(repo_dir, ref, words):
+    """Every line of ref that has one of words, as (path, line, text): the program's own search, before any agent."""
     r = git_shared(repo_dir, "grep", "-z", "-n", "-I", "-i", "-F", "--full-name", "--no-color",
-                   *(a for w in words for s in word_spellings(w) for a in ("-e", s)), ref, "--", *paths)
+                   *(a for w in words for s in word_spellings(w) for a in ("-e", s)), ref, "--")
     if r.returncode not in (0, 1):  # 1: nothing found
         raise RuntimeError(f"git grep failed: {git_said(r)}")
     found = []
@@ -12937,7 +12936,7 @@ PARTNER_TEXT = {
         "ok2": "OK: the tests of this pull request fail on the code before this change",
         "ok3": "OK: all tests pass with this change ({head})",
         "ok_old": "OK: your existing tests, exactly as they were, pass with this change too. The old form is in them: {files}",
-        "no_old": "None of your existing tests uses the old form. That it still works was only read in the new tests, not "
+        "no_old": "No existing test of yours clearly uses the old form. That it still works was only read in the new tests, not "
                   "shown by a test of yours",
         "ok4": "OK, but only read, not run: the lines added to the tests have the field names of the old and the new form. "
                "That the tests really go through both was not checked",
@@ -12974,7 +12973,7 @@ PARTNER_TEXT = {
         "ok2": "OK: この PR のテストは、変更前のコードでは落ちる",
         "ok3": "OK: 変更後のコード({head})で、テストが全部通る",
         "ok_old": "OK: 既存のテストは、変える前のままでも、この変更で全部通る。古い形が出てくるテスト: {files}",
-        "no_old": "既存のテストに、古い形を使うものがありません。古い形が今も動くことは、新しいテストの文字を見ただけで、"
+        "no_old": "既存のテストに、古い形を使うとはっきり分かるものがありません。古い形が今も動くことは、新しいテストの文字を見ただけで、"
                   "そちらのテストでは確かめていません",
         "ok4": "OK(文字の確認だけで、動かしてはいない): テストに足した行に、古い形と新しい形の項目名がある。"
                "テストが本当に両方を通るかは確かめていない",
@@ -13021,6 +13020,14 @@ def example_words(text):
     return names, values
 
 
+def telling_words(one, other):
+    """The words of one example that tell it from the other: the field names only it has, else, when the names are the
+    same, its values that the other has not."""
+    (names, values), (other_names, other_values) = example_words(one), example_words(other)
+    telling = [n for n in names if n not in other_names]
+    return telling or [v for v in values if v not in other_values] * (set(names) == set(other_names))
+
+
 def example_missing(old, new, lines):
     """(what of the old and the new form the added test lines lack, whether every name and value of both is there).
     What tells the forms apart must be there: the field names only one of them has, else the values, else all names."""
@@ -13031,12 +13038,8 @@ def example_missing(old, new, lines):
             return abs(float(word)) in numbers
         return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lines) is not None
     missing = []
-    for which, (names, values), (other_names, other_values) in (("old", example_words(old), example_words(new)),
-                                                                ("new", example_words(new), example_words(old))):
-        telling = [n for n in names if n not in other_names]
-        if not telling and set(names) == set(other_names):
-            telling = [v for v in values if v not in other_values]
-        missing += [f"{which} form: {w}" for w in dict.fromkeys(telling or names) if not there(w)]
+    for which, one, other in ("old", old, new), ("new", new, old):
+        missing += [f"{which} form: {w}" for w in dict.fromkeys(telling_words(one, other) or example_words(one)[0]) if not there(w)]
     every = [w for text in (old, new) for some in example_words(text) for w in some]
     return missing, all(there(w) for w in every)
 
@@ -13145,8 +13148,10 @@ def change_checks(t, wt, change, cfg, say):
     deciding = list(dict.fromkeys([p for p in sizes if decides_tests(p, "") or p not in ours and decides_tests(p, command)]
                                   + [p for _, p in (changed(*guard) if guard else [])]))
     # the only proof by a program that the old form still works: tests that had it before the change
-    had = change_grep(clone_dir(repo), base, change_words(change)[:CHANGE_WORDS], globs)
-    facts = {"base": base, "head": head, "old_form": list(dict.fromkeys(path for path, _, _ in had)), "deciding": deciding, "command": without_secrets(command), "sizes": sizes,
+    marks = telling_words(change.example("Old"), change.example("New"))
+    had = git_shared(clone_dir(repo), "grep", "-l", "-z", "-w", "-F", *(a for w in marks for a in ("-e", w)), base, "--",
+                     *globs).stdout.split("\0") if marks else []
+    facts = {"base": base, "head": head, "old_form": [path.removeprefix(f"{base}:") for path in had if path], "deciding": deciding, "command": without_secrets(command), "sizes": sizes,
              "new_tests": [p for how, p in tests if how == "A"], "old_tests": [p for how, p in tests if how != "A"]}
 
     def result(why, output=""):
