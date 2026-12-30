@@ -36,6 +36,8 @@ if todo is None:
 for name, text in todo.get("files", {}).items():
     Path(name).parent.mkdir(parents=True, exist_ok=True)
     Path(name).write_text(text)
+for name, data in todo.get("bytes", {}).items():  # in hex: what is no UTF-8 text
+    Path(name).write_bytes(bytes.fromhex(data))
 if "answer" in todo:
     Path(".task-change.md").write_text(todo["answer"])
 if "wait" in todo:  # until the test makes this file
@@ -698,6 +700,31 @@ class CheckTest(ChangeCase):
         self.assertIn("the checked fix is in ~/.local/state/task-hub/patches/", report)
         patch = next((self.root / ".local/state/task-hub/patches").iterdir())
         self.assertIn("+    if \"amount_cents\" in order:", patch.read_text())
+
+    def test_the_patch_has_the_bytes_of_the_fix(self):
+        """Line ends of Windows and a file that is not UTF-8: the partner gets the very commit that was checked."""
+        old, new = "caf\u00e9\r\nold\r\n".encode("latin-1"), "caf\u00e9\r\nnew\r\n".encode("latin-1")
+        seed = self.root / "seed-bytes"
+        git = lambda d, *a, **k: subprocess.run(["git", "-C", str(d), *a], check=True, env=self.env, capture_output=True, **k).stdout
+        subprocess.run(["git", "clone", "-q", str(self.root / "origins/mate/pay.git"), str(seed)], check=True, capture_output=True)
+        (seed / "price.txt").write_bytes(old)
+        git(seed, "add", "-A")
+        git(seed, "commit", "-qm", "latin-1")
+        git(seed, "push", "-q", "origin", "main")
+        self.script({**self.scripted, "B mate/pay": {**FIX, "bytes": {"price.txt": new.hex()}}})
+        _, cards = self.start()
+        self.wait(cards["A"])
+        hook = self.root / "origins/mate/pay.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.merge(cards["A"])
+        self.assertEqual(self.wait(cards["B mate/pay"]), "Blocked")
+        self.wait_ended(cards["B mate/pay"])
+        self.wait(cards["B mate/report"])
+        patch = next((self.root / ".local/state/task-hub/patches").iterdir())
+        git(seed, "am", "--keep-cr", str(patch))
+        self.assertEqual((seed / "price.txt").read_bytes(), new)
+        self.assertEqual((seed / "refund.py").read_text(), READS_BOTH)
 
     def test_the_two_forms_in_the_new_tests(self):
         missing = self.hub_module().example_missing

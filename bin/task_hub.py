@@ -484,8 +484,8 @@ def call_failed(r):
     return github_error(f"{' '.join(map(str, r.args[:3]))} failed: {git_said(r)}", git=True)
 
 
-def run(*cmd, cwd=None, check=False, timeout=None, env=None):
-    """timeout: seconds; past it the call and its children are stopped and it raises RuntimeError. Ctrl-C stops them
+def run(*cmd, cwd=None, check=False, timeout=None, env=None, raw=False):
+    """raw: stdout as the bytes it is, not as text. timeout: seconds; past it the call and its children are stopped and it raises RuntimeError. Ctrl-C stops them
     too, and goes on as Ctrl-C. The write it was making may have reached the other side all the same: callers read
     the state again, never repeat it at once."""
     watch_step_mark(timeout or 0)
@@ -504,9 +504,12 @@ def run(*cmd, cwd=None, check=False, timeout=None, env=None):
             raise
         r = subprocess.CompletedProcess(argv, proc.returncode, out_, err_)
     # not text=True: its universal newlines split a line git redraws with \r, which git_said keeps whole
+    data = r.stdout
     r.stdout, r.stderr = (b.decode(errors="replace").replace("\r\n", "\n") for b in (r.stdout, r.stderr))
     if check and r.returncode != 0:
         raise call_failed(r)
+    if raw:
+        r.stdout = data
     return r
 
 
@@ -1502,16 +1505,16 @@ def git_wait(args):
     return NET_SECONDS * (5 if sub == "clone" else 1) if sub in GIT_NETWORK else None
 
 
-def git_shared(d, *args, check=False, env=None):
+def git_shared(d, *args, check=False, env=None, raw=False):
     """git on one of task-hub's clones or worktrees. With [sandbox] on, the agent can write those, config and hooks
     included, so git runs as the agent's user: what it set up runs with no more rights than the agent had.
-    env: variables to set for it, on top of what it gets anyway."""
+    env: variables to set for it, on top of what it gets anyway. raw: as run's."""
     wait = git_wait(args)
     if sandbox_mode() == "off":
         refuse_after_user()
-        return run("git", "-C", d, *args, check=check, timeout=wait, env={**os.environ, **env} if env else None)
+        return run("git", "-C", d, *args, check=check, timeout=wait, env={**os.environ, **env} if env else None, raw=raw)
     given = ["env", *(f"{k}={v}" for k, v in env.items())] if env else []  # sudo passes none of ours on
-    return run(*as_agent([*given, "git", "-C", d, *args]), check=check, timeout=wait)
+    return run(*as_agent([*given, "git", "-C", d, *args]), check=check, timeout=wait, raw=raw)
 
 
 # `git config --remove-section` names the file but not why; every other write ends in why: a refusal for another reason
@@ -2372,11 +2375,11 @@ def agent_text(data):
 
 
 def write_atomic(path, text):
-    """Readers in other processes see the complete old or new file, never a half-written one."""
+    """text (or bytes) as path's content. Readers in other processes see the complete old or new file, never a half-written one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.parent / f".{path.name}.{os.getpid()}.tmp"  # the runner, watcher and panes write from different processes
     try:
-        temp.write_text(text)
+        temp.write_bytes(text) if isinstance(text, bytes) else temp.write_text(text)
         for attempt in range(50):
             try:
                 temp.replace(path)
@@ -12945,7 +12948,8 @@ def change_deliver(t, wt, partner, base, say):
     except RuntimeError as e:
         PATCHES.mkdir(parents=True, exist_ok=True)
         path = PATCHES / f"{t['id']}-{partner['head'][:12]}.patch"
-        patch = git_shared(wt, "format-patch", "--stdout", "--binary", f"{partner['base']}..{partner['head']}", check=True)
+        patch = git_shared(wt, "format-patch", "--stdout", "--binary", f"{partner['base']}..{partner['head']}", check=True,
+                           raw=True)  # a partner's files may have any line ends and encoding
         write_atomic(path, patch.stdout)
         return (f"{t['repo']} did not take the pull request ({clip(one_line(str(e)), 300)}); the checked fix is in "
                 f"{home(path)}: hand it over, or get write access and move the card to Ready")
