@@ -89,6 +89,7 @@ also: Backlog 17 (start them when you like)
 - **待ち時間**: 今の列に来たときから数えます。差し戻して、もう一度 In review になったら、数え直します
 - **`waiting time unknown`**: 別のマシンで動いた、GitHub の画面で動かしたなど、このマシンの `events.jsonl` に今の列に来た記録がない
   カードです。いちばん後ろに出ます
+- **チェックが落ちた In review と、長引いている実行** は、その旨が出ます([止まっているものを知る](#止まっているものを知る))
 - **使用量の上限で止まった Blocked** も出ます。理由に `task-hub resumes it at ...` とあれば、待てば自分で再開します
 - 手元のファイルから作るので、LLM も GitHub の呼び出しも増えません
 - `needs_you:` の数は今までどおり Backlog も数えるので、`decide today:` の数とは違います
@@ -188,7 +189,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 ```
 
 `event` は列の名前(`Backlog`、`Ready`、`In progress`、`In review`、`Blocked`、`Done`)か、replanner が仕分けたときの
-`replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
+`replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、あなたを待っているカードの `reminder` と、そのチェックの `checks failed`、`checks passed`([止まっているものを知る](#止まっているものを知る))、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
 止まった実行を続けたときの `resumed`、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
 `ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))、片付けで変更を残したときの `cleanup`([片付けで残した変更](#片付けで残した変更))です。`reason`(Blocked の 1 行、`slow` では
@@ -197,10 +198,30 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 GitHub が Done にしたカード(PR のマージで Issue が閉じたときの「Item closed」や、GitHub 上で手で閉じたとき)も、
 このマシンで動かしたカードなら、`task` の同期が気づいたときに Done を 1 回だけ書きます。
 
-`slow` は、`task` の同期(`task watch` なら 1 分ごと)が、このマシンで生きている In progress の実行に 1 回だけ出します。
+`slow` は、`task` の同期(`task watch` なら 1 分ごと)が、このマシンで生きている In progress の実行に出します。長引き続けると、
+前に知らせたときの 2 倍の長さになるたびに(1 時間以上あけて)もう一度出します。
 しきい値は、そのエージェントの終わった実行の所要時間の中央値の 3 倍で、最低 15 分、終わった実行が 3 件未満なら
 30 分です。設定はありません。task-hub は実行を止めません。止めるなら `task stop <番号>` です
 (途中までの変更は push され、カードは Blocked になります)。
+
+### 止まっているものを知る
+
+カードが長く動かないときは、**誰を待っているか**を通知で知らせます。LLM は使わず、設定もありません。
+
+| 待っている相手 | 出来事 | いつ | 中身 |
+|---|---|---|---|
+| あなた(In review、Blocked) | `reminder` | 今の列に来て 2 時間後。そのあとは 1 日に 1 回 | 待ち時間と、すること。Blocked なら replanner の質問か、止まった理由。In review の PR が落ちたチェックや競合を抱えているか、マージせずに閉じられていれば、それ |
+| エージェント(In progress) | `slow` | いつもの 3 倍かかったとき。そのあとは長さが 2 倍になるたび | いつもの時間と、今していること(`doing`)。サブエージェントを待っているか、最後の手順の道具の名前、それが何分前か |
+| 誰も見ていないチェック(In review の PR) | `checks failed` | 全部のチェックが終わって、失敗か取り消しがあるとき(In review から 30 分たてば、終わらないチェックを待たない)。コミットごとに 1 回 | 落ちたチェックの名前と、差し戻し方 |
+
+- 実行とレビューは PR のチェックを待たずに終わります。`checks failed` は、判定が `pass` のままチェックが落ちた PR に気づくためのものです。
+  直すのはあなたの指示(`task send-back`)のあとです。task-hub は差し戻しも、走らせ直しもしません
+- あとでチェックが通ると、`checks passed` を書きます(通知はしません)
+- `task list` の先頭にも出ます。In review は `pass, but its checks: test failed`、長い実行は
+  `also: #13 In progress for 73 min, longer than usual: ...` です
+- `doing` に出すのは道具の名前だけです。コマンドにはキーが入りうるので、通知には出しません。中身は `task log <番号>` で読めます
+- 出さないもの: 利用の上限が戻るのを待つ Blocked、マージキューに入っている PR(キューが知らせます)、
+  今の列に来た記録がこのマシンにないカード、Backlog、Ready
 
 ### 判断用の要点(digest)
 
@@ -212,6 +233,7 @@ In review、Blocked、replan のイベントには、人が判断するための
 |---|---|---|
 | `verdict` | 自動レビューがあるとき | 自動レビューの判定(`pass`、`needs changes`、`blocked`) |
 | `reason` | Blocked | 止まった理由の 1 行(`## Blocked` の 1 行目。選択肢のある質問ではその質問) |
+| `doing` | slow | エージェントが今していること([止まっているものを知る](#止まっているものを知る)) |
 | `choices` | Blocked で、エージェントが選択肢を書いたとき | `1. ...`、`2. ...`(おすすめには `(recommended)`)。`task send-back <番号> --choice` で答える |
 | `report` | PR のない In review(research タスク) | Report の要点(`### Summary` の箇条書きを 1 行にしたもの。要点のない古いレポートは、最初の `###` 見出しより前) |
 | `check` | レポートに `### How to check it yourself` があるとき | その最初の手順(番号を取って 1 行にしたもの)。手順を書けない変更では、その理由の 1 行 |
@@ -260,7 +282,7 @@ task-hub は出来事を書くその場で、同じ内容を通知として出�
 
 ```ini
 [notify]
-events = In review, Blocked, replan, Done, slow, update, conflict, autopilot, over budget, agent fallback   ; 既定。列の名前か replan、slow、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
+events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback   ; 既定。列の名前か replan、slow、reminder、checks failed、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
 ntfy = https://ntfy.sh/<トピック>   ; 既定は空(送らない)。自分の ntfy サーバーなら https://<サーバー>/<トピック>
 ntfy_token = tk_...                ; 任意。アクセス制御のあるトピックのトークン(Authorization: Bearer で送る)
 ```

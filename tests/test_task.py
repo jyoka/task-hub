@@ -377,7 +377,8 @@ elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<n
     if repo in db.get("broken_repos", []):
         fail("HTTP 404: Not Found")
     key, pr = pr_of(f"https://github.com/{repo}/pull/{number}")
-    out = {"merged": pr.get("merged", False), "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
+    out = {"merged": pr.get("merged", False), "state": "open" if pr["state"] == "OPEN" else "closed",
+           "head": {"ref": key.split(" ", 1)[1], "sha": head_sha(key, pr),
                                                        "repo": {"full_name": pr.get("head_repo") or repo}},
            "base": {"ref": pr.get("base") or "main"}, "user": {"login": pr.get("author") or "jyoka"}}
     if pr["state"] == "OPEN" and os.path.isdir(bare(key)):
@@ -668,6 +669,15 @@ if mode == "retryhang":  # sent back by the reviewer, then cut short in its retr
         import time; time.sleep(60)
     else:
         Path("hello.txt").write_text("fixed after review\n")
+if mode == "hangbeat":  # as Claude Code: says every moment that the command it waits on still runs
+    import json, time
+    child = subprocess.Popen(["sleep", "60"])
+    while child.poll() is None:
+        print(json.dumps({"type": "tool_progress", "tool_name": "Bash", "heartbeat": True}), flush=True)
+        time.sleep(0.2)
+    Path("hello.txt").write_text(f"the command exited with {child.returncode}\n")
+    Path(".task-report.md").write_text(report)
+    sys.exit(0)
 if mode in ("hang", "hangterm", "busy"):  # waits without a word on a command that hangs, or one that works a while
     command = {"hang": ["sleep", "60"], "hangterm": ["sh", "-c", "trap '' TERM; sleep 60"],  # sleep ignores it too
                "busy": [sys.executable, "-c", "import time\nend = time.time() + 4\nwhile time.time() < end: pass"]}[mode]
@@ -6536,6 +6546,11 @@ wait
             future = lines({"type": "a_future_event", "data": "x" * 500})
             self.assertEqual((len(future), len(future[0]), future[0][-3:]), (1, 200, "..."))
             self.assertEqual(len(lines({"type": "assistant", "message": "a shape we do not know" * 20})[0]), 200)
+            beat = {"type": "tool_progress", "tool_name": "Bash", "elapsed_time_seconds": 30, "heartbeat": True}
+            self.assertEqual(lines(beat), [])  # Claude Code says every 30 seconds that a tool still runs
+            self.assertTrue(task.is_heartbeat(json.dumps(beat) + "\n"))
+            for other in ({**beat, "heartbeat": False}, {"type": "assistant", "heartbeat": True}, [1], "waiting"):
+                self.assertFalse(task.is_heartbeat(json.dumps(other)))
             self.assertEqual(lines({"type": "result", "subtype": "error_max_turns", "is_error": True}),
                              ["== claude ended with error_max_turns"])
             self.assertEqual(lines({"type": "assistant", "message": {"content": [
@@ -7161,6 +7176,209 @@ wait
         self.assertEqual(slow_after(18, fake(1, 2, 3)), "running 18 min, usually 2 min for fake")
         self.assertIsNone(slow_after(28, fake(5, 10, 40)))  # 3 x the median 10 min
         self.assertEqual(slow_after(32, fake(5, 10, 40) + noise), "running 32 min, usually 10 min for fake")
+
+    def test_slow_says_what_the_agent_does_and_again_when_the_run_is_twice_as_long(self):
+        tid = self.new()
+        self.fake_running(tid)
+        at = lambda minutes: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+        started = lambda minutes: self.run_file(tid).write_text(
+            json.dumps({**self.run_state(tid), "started": at(minutes), "stage": "agent"}))
+        log = self.root / ".local/state/task-hub/logs" / f"{tid}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("· Bash: make\n· SendMessage\n  · Bash: curl -H 'Authorization: SECRET' x\n"
+                       "· export KEY=SECRET before you run it\n"  # the agent's own words, not a step
+                       '{"type":"tool_progress","tool_name":"SendMessage"...\n')
+        os.utime(log, (time.time() - 12 * 60 - 5,) * 2)
+        started(70)
+        doing = "waits for its subagent, whose last step was Bash, 12 min ago"
+        self.assertIn(f"doing: {doing}", self.task())
+        [slow] = self.slow_events()
+        self.assertEqual(slow["digest"], {"doing": doing})  # the tool's name, never its command: it goes to the phone
+        self.wait_for(lambda: self.notifications_of(tid, "slow"))
+        self.assertIn(f"doing: {doing}", self.notifications_of(tid, "slow")[0][-1])
+        self.assertIn(f"also: #{tid} In progress for 70 min, longer than usual: {doing}", self.task("list"))
+
+        def told_at(run_minutes, *slow_minutes):
+            """Whether a run that long, with `slow` told that many minutes ago, gets another one."""
+            started(run_minutes)
+            self.events_file().write_text("")
+            self.note_events(*[(m, tid, "slow", {}) for m in slow_minutes])
+            self.task()
+            return len(self.slow_events()) - len(slow_minutes)
+        self.assertEqual(told_at(120, 50), 0)  # told at 70 min: again at 140
+        self.assertEqual(told_at(145, 75), 1)
+        self.assertEqual(self.slow_events()[-1]["again"], 1)
+        self.assertEqual(told_at(75, 45), 0)  # told at 30 min: never twice within the hour
+        self.assertEqual(told_at(200, 130, 60), 0)  # at 70 and 140 min: again at 280
+        self.assertEqual(told_at(285, 215, 145), 1)
+        self.assertIn("slow: 2 run(s) got a `slow` event", self.task("stats"))  # the two above; the third says `again`
+        self.note_events((9, tid, "slow", {"time": at(200) + "x"}))  # edited by hand: never the end of the check
+        self.assertNotIn("slow:", self.task())
+
+    def test_a_card_that_waits_for_you_is_reminded_after_2_hours_and_then_once_a_day(self):
+        review, blocked, limited, merging = (self.new("ok", s) for s in ("review", "blocked", "limited", "merging"))
+        self.move(review, "In review")
+        self.move(blocked, "Blocked")
+        self.move(merging, "wait for merge")
+        self.move(limited, "Blocked")
+        self.run_file(limited).parent.mkdir(parents=True, exist_ok=True)
+        self.run_file(limited).write_text(json.dumps({"limit_until": "2099-01-01T00:00:00+00:00", "repo": "jyoka/app"}))
+        pr = "https://github.com/jyoka/app/pull/9"
+
+        def reminded(minutes, *told):
+            """The cards reminded of when each has waited that long and was reminded of that many minutes ago."""
+            self.events_file().parent.mkdir(parents=True, exist_ok=True)
+            self.events_file().write_text("")
+            self.note_events(
+                (minutes, review, "In review", {"pr": pr, "digest": {"verdict": "pass", "check": "Open the page"}}),
+                (minutes, blocked, "Blocked", {"reason": "Which one?", "digest": {"reason": "Which one?",
+                                                                                  "choices": ["1. a", "2. b"]}}),
+                (minutes, limited, "Blocked", {"reason": "usage limit"}), (minutes, merging, "wait for merge", {}),
+                *[(m, x, "reminder", {}) for m in told for x in (review, blocked)])
+            self.task()
+            return [e for x in (review, blocked, limited, merging) for e in self.events_of(x)
+                    if e["event"] == "reminder"][len(told) * 2:]
+        self.assertEqual(reminded(110), [])
+        one, two = reminded(125)
+        self.wait_for(lambda: self.notifications_of(review, "reminder"))  # by default
+        self.assertEqual((one["id"], one["reason"], one["digest"]),
+                         (review, "waiting for you 2 h: read the result, then merge it or send it back (review: pass)",
+                          {"check": "Open the page"}))
+        self.assertEqual((one["pr"], two["id"]), (pr, blocked))
+        self.assertEqual((two["reason"], two["digest"]),
+                         ("waiting for you 2 h: Which one?", {"choices": ["1. a", "2. b"]}))
+        self.assertEqual(reminded(20 * 60, 18 * 60), [])
+        self.assertEqual(len(reminded(27 * 60, 25 * 60)), 2)
+        # sent back and in review again: the wait, and with it the reminder, starts anew
+        self.note_events((1, review, "In review", {}))
+        self.task()
+        self.assertEqual([e["event"] for e in self.events_of(review)][-1], "In review")
+
+    def set_pr(self, tid, *checks, **pr):
+        db, url = self.gh(), self.pr(tid)["url"]
+        db.setdefault("checks", {})[url] = [{"name": n, "bucket": b, "link": "https://ci.example/1"} for n, b in checks]
+        next(p for p in db["prs"].values() if p["url"] == url).update(pr)
+        self.save_db(db)
+
+    def in_review_for(self, tid, minutes):
+        """The card as if it had come to In review that long ago, with nothing told since."""
+        self.events_file().write_text("")
+        self.note_events((minutes, tid, "In review", {"pr": self.pr(tid)["url"], "digest": {"verdict": "pass"}}))
+
+    def test_a_reminder_never_says_merge_it_when_that_is_not_the_next_step(self):
+        tid, = self.in_review("ok")
+        last = lambda: self.events_of(tid)[-1]
+        self.set_pr(tid, ("test", "fail"), merge_state="UNSTABLE")
+        self.in_review_for(tid, 30 * 60)
+        self.task()
+        self.assertEqual(last()["event"], "checks failed")  # and no reminder beside it
+        self.in_review_for(tid, 30 * 60)
+        self.note_events((28 * 60, tid, "checks failed", {"sha": last().get("sha") or self.pr_sha(tid), "checks": "test failed"}))
+        self.task()
+        self.assertEqual(last()["reason"], "waiting for you 30 h: its checks are red (test failed): "
+                                           "send it back with what to fix, or run them again")
+        self.set_pr(tid, merge_state="DIRTY")
+        self.in_review_for(tid, 180)
+        self.task()
+        self.assertIn("its PR conflicts with its base", last()["reason"])
+        self.set_pr(tid, ("test", "fail"), state="CLOSED", merge_state="")
+        self.in_review_for(tid, 180)
+        self.task()
+        self.assertEqual(last()["reason"], f"waiting for you 3 h: its PR was closed without a merge: `task done {tid}` "
+                                           "or send it back")
+        self.set_pr(tid, state="MERGED", merged=True)
+        self.in_review_for(tid, 180)
+        self.task()
+        self.assertEqual([e["event"] for e in self.events_of(tid)], ["In review", "Done", "branch"])  # merged: no reminder
+
+    def pr_sha(self, tid):
+        bare = self.root / "origins" / "jyoka/app.git"
+        return subprocess.run(["git", "-C", str(bare), "rev-parse", f"task/{tid}"], capture_output=True,
+                              text=True).stdout.strip()
+
+    def test_a_research_cards_reminder_says_to_read_the_report(self):
+        tid = self.new("ok")
+        self.move(tid, "In review")
+        self.note_events((180, tid, "In review", {"digest": {"report": "x"}}))
+        self.task()
+        self.assertEqual(self.events_of(tid)[-1]["reason"],
+                         f"waiting for you 3 h: read its report, then `task done {tid}` or send it back")
+
+    def test_a_failed_check_is_told_after_30_minutes_though_another_never_ends(self):
+        tid, = self.in_review("ok")
+        self.set_pr(tid, ("test", "fail"), ("deploy", "pending"), merge_state="UNSTABLE")
+        self.in_review_for(tid, 20)
+        self.assertNotIn("checks:", self.task())
+        self.in_review_for(tid, 35)
+        self.assertIn(f"checks: task {tid} test failed, deploy has not ended on", self.task())
+
+    def test_red_checks_of_a_card_moved_to_in_review_on_github_are_told_once(self):
+        tid, = self.in_review("ok")
+        self.set_pr(tid, ("test", "fail"), merge_state="UNSTABLE")
+        self.in_review_for(tid, 180)
+        self.note_events((60, tid, "Blocked", {"reason": "x"}))  # then someone dragged it back on the board
+        for _ in range(3):
+            self.task()
+        self.assertEqual([e["event"] for e in self.events_of(tid)], ["In review", "Blocked", "checks failed"])
+        self.set_pr(tid, ("test", "pass"), merge_state="CLEAN")
+        self.task()
+        self.assertEqual(self.events_of(tid)[-1]["event"], "checks passed")
+
+    def test_a_card_whose_pr_cannot_be_read_is_still_reminded_of(self):
+        tid, = self.in_review("ok")
+        self.in_review_for(tid, 180)
+        db = self.gh()
+        db["broken_repos"] = ["jyoka/app"]
+        self.save_db(db)
+        for _ in range(2):
+            self.assertIn("github_errors", self.task())
+        self.assertEqual([e.get("reason") for e in self.events_of(tid)[1:]],
+                         ["waiting for you 3 h: task-hub cannot follow its PR: `task` says why under github_errors"])
+
+    def test_two_task_hubs_tell_what_waits_only_once(self):
+        ids = self.in_review("ok a", "ok b")
+        self.events_file().write_text("")
+        for tid in ids:
+            self.set_pr(tid, ("test", "fail"), merge_state="UNSTABLE")
+            self.note_events((180, tid, "In review", {"pr": self.pr(tid)["url"]}))
+        both = [subprocess.Popen([str(BIN)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                for _ in range(3)]
+        for p in both:
+            self.assertEqual(p.wait(timeout=30), 0, p.stderr.read())
+            p.stderr.close()
+        self.task()
+        for tid in ids:
+            self.assertEqual([e["event"] for e in self.events_of(tid)], ["In review", "checks failed"])
+
+    def test_a_blocked_cards_reminder_asks_the_replanners_question(self):
+        tid = self.new("ok")
+        self.move(tid, "Blocked")
+        self.note_events((180, tid, "Blocked", {"reason": "long story"}),
+                         (179, tid, "replan", {"decision": "human", "digest": {"decision": "human", "question": "A or B?"}}))
+        self.task()
+        self.assertEqual(self.events_of(tid)[-1]["reason"], "waiting for you 3 h: A or B?")
+
+    def test_checks_that_fail_while_a_pr_waits_for_you_are_told_once_per_commit(self):
+        tid, = self.in_review("ok")
+
+        def checks(*buckets, state="UNSTABLE"):
+            self.set_pr(tid, *buckets, merge_state=state)
+            out = self.task()
+            return out, [e["event"] for e in self.events_of(tid) if e["event"].startswith("checks ")]
+        self.assertEqual(checks(("test", "fail"), ("lint", "pending"))[1], [])  # not all in yet
+        out, told = checks(("test", "fail"), ("lint", "pass"), ("mac", "cancel"))
+        self.assertEqual(told, ["checks failed"])
+        event = self.events_of(tid)[-1]
+        self.assertEqual(event["reason"], f"test failed, mac was cancelled on {event['sha'][:7]} after the run ended; "
+                         f"nobody is on it: `task send-back {tid}` with what to fix, or run them again")
+        self.assertIn(f"checks: task {tid} test failed, mac was cancelled", out)
+        self.wait_for(lambda: self.notifications_of(tid, "checks failed"))
+        self.assertIn("but its checks: test failed, mac was cancelled, waiting", self.task("list"))
+        self.assertEqual(checks(("test", "fail"))[1], ["checks failed"])  # told
+        self.assertEqual(checks(("test", "pass"), state="CLEAN")[1], ["checks failed", "checks passed"])
+        self.assertNotIn("test failed", self.task("list"))
+        self.assertEqual(self.notifications_of(tid, "checks passed"), [])
+        self.assertEqual(checks(("test", "fail"))[1], ["checks failed", "checks passed", "checks failed"])
 
     def test_research_task_report_without_changes_goes_to_in_review_without_a_pr(self):
         tid = self.new("nochange", "Compare search libraries", "jyoka/app", "--research")
@@ -8588,6 +8806,15 @@ esac""")
                               capture_output=True, text=True).stdout
         self.assertEqual(seen, "the command exited with -15\n")  # SIGTERM was enough
         self.assertEqual(self.run_state(tid).get("interrupted", ""), "")
+
+    def test_watchdog_stops_a_hung_command_though_the_agent_says_that_it_still_runs(self):
+        """Claude Code prints a heartbeat every 30 seconds while a tool runs: counted as output, it kept the watchdog
+        from ever stopping a hung command."""
+        self.env.update(TASK_SILENT_SECONDS="1", TASK_SILENT_GRACE_SECONDS="60")
+        tid = self.new("hangbeat")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid, timeout=30), "In review", self.task("log", tid, "--full"))
+        self.assertRegex(self.task("log", tid, "--full"), r"== watchdog: no output for \d+ s .*stopping it \(\d+ sleep\)")
 
     def test_watchdog_kills_a_silent_command_that_ignores_sigterm(self):
         self.env.update(TASK_SILENT_SECONDS="1", TASK_SILENT_GRACE_SECONDS="60")

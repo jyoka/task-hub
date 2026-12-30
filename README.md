@@ -89,7 +89,7 @@ task-hub took every picture here itself, on a made-up board ([docs/media.md](doc
 
 - **Pre-start check.** You know the background, so gaps in a Goal are easy to miss. `task check <id>` gives only the Goal and the code to fresh agents ([Goldfish](https://egm.dev/)), who say GO, or NO-GO with the wording to add ([how](docs/task-format.md#着手前チェックtask-check)).
 - **Continue after a stop.** A run stopped by a crash or a restart resumes once; one stopped by the usage limit waits for the reset ([how](docs/operations.md#利用の上限で止まった)).
-- **Alerts.** You need not watch: In review, Blocked, and runs over budget reach the OS or your phone without an LLM ([how](docs/notifications.md)).
+- **Alerts.** You need not watch: In review, Blocked, and runs over budget reach the OS or your phone without an LLM, and a card stuck too long says who it waits for ([how](docs/notifications.md)).
 - **Merge queue.** `task merge` approves a PR. task-hub brings it up to date, waits for its checks, and merges it, one per repository at a time ([how](docs/operations.md#マージキュー)). When GitHub has no runner for a check, it can run your tests on this machine instead (off by default).
 - **Dependencies.** A card does not start until the tasks in its GitHub "Blocked by" list are done.
 - **Records kept by code.** task-hub, not the agent, does git, the PR, and the Issue comments, so every agent CLI leaves the same kind of record; `task stats` sums tokens and cost ([how](docs/task-format.md#task-hub-のレポートコメント)).
