@@ -14,6 +14,21 @@ export const CASES =
     "ja": "claude がログインしていません。ログインしてから、もう一度始めてください"
   },
   {
+    "reason": "could not start: agent \"kiro\" is not ready: `[check] kiro` exited 1: not logged in; run that command yourself to see why; [runner] fallback codex: not ready either",
+    "en": "kiro is not logged in: log in, then start it again",
+    "ja": "kiro がログインしていません。ログインしてから、もう一度始めてください"
+  },
+  {
+    "reason": "could not start: agent \"codex\" is not ready: `[check] codex` exited 127; run that command yourself to see why",
+    "en": "",
+    "ja": ""
+  },
+  {
+    "reason": "not enough balance on openai ([balance] openai exited 1, see `task log 12`); add credit, then move the card to Ready again",
+    "en": "not enough balance on openai: add credit, then start it again",
+    "ja": "openai の残高が足りません。足してから、もう一度始めてください"
+  },
+  {
     "reason": "not enough balance on openai ([balance] openai exited 1: $0.12 left); add credit, then move the card to Ready again",
     "en": "not enough balance on openai: add credit, then start it again",
     "ja": "openai の残高が足りません。足してから、もう一度始めてください"

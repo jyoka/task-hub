@@ -129,7 +129,7 @@ login: agent "kiro" is not ready: `kiro-cli whoami` exited 1: Not logged in; its
 | `events.jsonl` | `emit` | 今までどおり | `login`(`agent`、`reason`)が増える。`id` は最初に待ったカード |
 
 - 更新は `write_atomic`。重なったときに起きうるのは、確かめが 1 回増えるか、待ちが 1 回の同期だけ延びること
-- `said` は `check_ready` の文で、`pass_env` の値は今までどおり `***` になる
+- `said` は `check_ready` の文で、`[check]` のコマンドも出力も入らない
 - 名前がファイル名に使えないエージェント(`note_limit` と同じ `[\w.-]+` の外)は、今までどおり Blocked
 
 ## 外部の呼び出しと費用
