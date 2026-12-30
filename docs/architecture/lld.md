@@ -945,7 +945,8 @@ stateDiagram-v2
 - `git revert` が競合したら `revert --abort` し、PR なしで同じようにコメント、`paused`、`reverted`(理由付き)にします
 - `base_green` は `gh run list --branch <base>` の一番新しい実行のコミット(戻したマージのコミットではないもの)の
   `ci_verdict` が `green` ならそのコミットを返します。`resume = green` のとき、止めたリポジトリごとに同期ごとに 1 回呼びます
-- `notify` は `reverted` と `base-unchecked` を `[notify] events` に関係なく出し(`ALWAYS_NOTIFY`)、ntfy の優先度は 5 と 4 にします
+- `notify` は `reverted` と `base-unchecked` を `[notify] events` に関係なく出し(`ALWAYS_NOTIFY`)、ntfy の優先度は 5 と 4 にします。
+  作業を `kept/` のブランチに移した `cleanup`(`branch` にその名前)も、関係なく出します(`always_notified`)
 ### 4.9 オートパイロット(`autopilot_merge`、`autopilot_ready`、`[autopilot] repos` があるときだけ)
 
 `sync` の最初に `autopilot_config` が `repos`(小文字の owner/name の集合)を返します。書き間違い、`[merge] queue` が

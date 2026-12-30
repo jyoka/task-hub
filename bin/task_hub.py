@@ -2030,19 +2030,25 @@ $m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShe
     [Windows.UI.Notifications.ToastNotification]::new($x))"""
 
 
+def always_notified(e):
+    """Whether e is shown whatever [notify] events lists: a red base, or work moved out of a worktree to a branch of its
+    own (`branch` of a `cleanup`), which someone may look for where they left it."""
+    return e["event"] in ALWAYS_NOTIFY or e["event"] == "cleanup" and bool(e.get("branch"))
+
+
 def notify(e):
-    """Show the event if [notify] events lists it: on this machine (herdr, else macOS, Windows or notify-send; none
+    """Show the event if [notify] events lists it (some always: always_notified): on this machine (herdr, else macOS, Windows or notify-send; none
     of them when the run's own display shows it), and on the phone too when [notify] ntfy is set.
     Fire and forget: a missing or hanging notifier must never cost the run or the command that wrote the event."""
     try:
         wanted = {x.strip().lower() for x in config()["notify"].get("events", "").split(",") if x.strip()}
     except configparser.Error:
         return
-    if e["event"].lower() not in wanted and e["event"] not in ALWAYS_NOTIFY:
+    if e["event"].lower() not in wanted and not always_notified(e):
         return
     title, body = notification(e)
     if herdr_available():
-        sound = "request" if e["event"] in (BLOCKED, "replan", "slow", "conflict", *ALWAYS_NOTIFY) else "done"
+        sound = "request" if e["event"] in (BLOCKED, "replan", "slow", "conflict") or always_notified(e) else "done"
         cmd = ["herdr", "notification", "show", title, "--body", body, "--sound", sound]
     elif shutil.which("osascript"):  # arguments, not a script built from the text: no quoting to get wrong
         cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
@@ -2051,7 +2057,7 @@ def notify(e):
         cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TOAST]
     elif shutil.which("notify-send"):  # Linux without herdr
         cmd = ["notify-send", "--app-name=task-hub", "--urgency",
-               "critical" if e["event"] in (BLOCKED, "replan", *ALWAYS_NOTIFY) else "normal", title, body]
+               "critical" if e["event"] in (BLOCKED, "replan") or always_notified(e) else "normal", title, body]
     else:
         cmd = None
     if cmd and not told_in_display(e):
@@ -3815,7 +3821,7 @@ def undo_left_merge(t):
         git_paths(wt, ["update-index", "--force-remove"], sorted(added[0] & added[1]))  # in neither side
         git_shared(wt, "merge", "--abort", check=True)
         undone = True
-        emit(t, "cleanup", action="kept", pr=t.get("pr", ""),
+        emit(t, "cleanup", action="kept", pr=t.get("pr", ""), branch=name,
              reason=f"undid the merge of the base that was cut short in {home(wt)}; what was changed in it is kept as "
                     f"branch {name} in {home(clone_dir(t['repo']))}")
     note_run(t, merge_began="")
@@ -4126,7 +4132,7 @@ def undo_helper(t, wt):
     had changed. A worktree that changed since the card became the human's (snap_left) is kept as it is: theirs cannot
     be told from the helper's. What is undone stays on a branch of the clone: until the first check after the run
     died, no one saw whether a person changed something there too."""
-    state, snap = worktree_state(t, wt), t["snap"].split()
+    state, snap, name = worktree_state(t, wt), t["snap"].split(), ""
     if state == t["snap"]:
         return ""
     if not state or t.get("snap_left") and state != t["snap_left"]:
@@ -4137,7 +4143,7 @@ def undo_helper(t, wt):
         said = f"undid what a review that died left in {home(wt)}; it is kept as branch {name} in " \
                f"{home(clone_dir(t['repo']))}"
         restore(wt, snap)
-    emit(t, "cleanup", action="kept", pr=t.get("pr", ""), reason=said)
+    emit(t, "cleanup", action="kept", pr=t.get("pr", ""), branch=name, reason=said)
     return said
 
 
@@ -6679,7 +6685,7 @@ def keep_branch(t, repo, branch):
         pass
     name = f"kept/{branch}-{tip[:7]}"
     git_shared(repo, "branch", "-f", "--no-track", name, tip, check=True)
-    emit(t, "cleanup", action="kept", pr=t.get("pr", ""),
+    emit(t, "cleanup", action="kept", pr=t.get("pr", ""), branch=name,
          reason=f"kept the commits of {branch} that are only on this machine as branch {name} in {home(repo)}")
 
 

@@ -7741,6 +7741,8 @@ esac""")
         self.assertEqual(self.wait(tid), "In review", self.comments(tid))
         self.assertNotIn("by-hand.txt", self.origin_files(f"task/{tid}"))
         self.assertIn(f"kept/task/{tid}-{sha[:7]}", self.kept_events(tid)[-1]["reason"])
+        # what someone wrote is no longer where they left it: said, whatever [notify] events lists
+        self.wait_for(lambda: any(f"kept/task/{tid}-{sha[:7]}" in " ".join(n) for n in self.notifications_of(tid, "cleanup")))
         self.assertEqual(self.git(self.root / self.CLONE_GIT, "show", f"kept/task/{tid}-{sha[:7]}:by-hand.txt"),
                          "hours of work")
 
@@ -7978,6 +7980,7 @@ esac""")
         self.assertNotIn("sneaky.txt", self.origin_files(f"task/{tid}"))
         name = re.search(r"kept/task/\S+", self.kept_events(tid)[-1]["reason"])[0]
         self.assertEqual(self.git(self.root / self.CLONE_GIT, "show", f"{name}:sneaky.txt"), "added by the reviewer")
+        self.wait_for(lambda: any(name in " ".join(n) for n in self.notifications_of(tid, "cleanup")))
 
     def kill_run_during_review(self, tid):
         """kill -9 the run, then its reviewer (REVIEW=edithang), while the reviewer's edits are in the worktree."""
@@ -8995,6 +8998,7 @@ esac""")
         self.assertEqual(len(kept), 2)
         for name in kept:
             self.assertEqual(self.git(wt, "show", f"{name}:hello.txt"), "half resolved")
+            self.wait_for(lambda: any(name in " ".join(n) for n in self.notifications_of(second, "cleanup")))
 
     def test_a_merge_a_person_began_in_the_worktree_is_never_undone(self):
         self.queue_on()
