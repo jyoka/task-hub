@@ -2551,6 +2551,31 @@ wait
         resumes = [x for x in self.task("log", tid, "--full").splitlines() if x.startswith("== resumed at")]
         self.assertEqual([", once" in x for x in resumes], [False, True])
 
+    def test_a_resume_cut_short_before_its_run_began_is_made_once_more_and_not_counted_again(self):
+        # the watch died between counting the resume and starting the run: the card was Blocked as "stopped again"
+        died = lambda tid, state: self.run_file(tid).write_text(json.dumps({
+            **state, "resumes": "1", "resumed": "agent", "resume_stage": "agent", "pid": "",
+            "interrupted": "the run process is gone", "resumed_at": "2026-01-01T00:00:00Z", **self.again}))
+        self.again = {}
+        for again in (False, True):  # a second time in a row: Blocked, so it is not started for ever
+            with self.subTest(again=again):
+                tid = self.new("slow")
+                self.task("start", tid)
+                self.kill_run_and_agent(tid)
+                if again:
+                    self.again = {"resume_why": why}
+                died(tid, self.run_state(tid))
+                out = self.task()
+                if again:
+                    self.assertEqual(self.status(tid), "Blocked")
+                    continue
+                self.assertIn("not counted: the resumed run never began", out)
+                self.assertEqual(self.wait(tid), "In review")
+                self.assertEqual(self.run_state(tid)["resumes"], "1")
+                self.assertIn("Resumed once at agent", self.comments(tid)[-1])
+                [line] = [x for x in self.task("log", tid, "--full").splitlines() if x.startswith("== resumed at")]
+                why = line.split(": ", 1)[1]
+
     def test_an_uncounted_resume_whose_run_never_begins_either_is_counted_the_next_time(self):
         """never_ran is true once per run: a run that keeps dying before it records its pid is not resumed forever."""
         tid = self.new("frozen")

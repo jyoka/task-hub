@@ -1472,14 +1472,17 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   下の節)はカードを Blocked にしません。
   Status が動いていても、2 分の猶予(`alive`)のあとは、いつもの止まった実行の扱いになります。ただし `task _run` が
   始まらなかった記録(`never_ran`: 段階が `preparing`、`pid` が空、まだ再開していない)は、エージェントが動いていないので、
-  始め直しても 1 回の再開(`MAX_RESUMES`)に数えません(`relaunch(counted=False)`)。`relaunch` が `resumed_at` を
+  始め直しても 1 回の再開(`MAX_RESUMES`)に数えません(`uncounted`)。`relaunch` が `resumed_at` を
   書くので、数えないのは 1 つの実行で 1 回だけです。また止まれば 1 回の再開と数え、その次は Blocked にします。
+  再開を数えて記録したあと、`task _run` を始める前に同期が落ちたとき(`resume_stage` が残り、`pid` が空)も、同じ再開を
+  もう 1 回だけ、数えずに始めます。利用の上限のあとの再開も同じです。
   始め直しに失敗したときも Blocked です。同期の出力と実行のログの文は、数えたかどうかで違います。
 
   | 再開 | 同期の出力 | 実行のログ |
   |---|---|---|
   | 数えた | `resumed: task 1 at agent (<わけ>), once` | `== resumed at agent, once: it was cut short there (<わけ>)` |
   | 数えない | `resumed: task 1 at preparing (<わけ>), not counted: its agent never ran` | `== resumed at preparing: its agent never ran (not counted)` |
+  | 数えない(再開した実行が始まらなかった) | `resumed: task 1 at agent (<わけ>), not counted: the resumed run never began` | `== resumed at agent: the resumed run never began (not counted)` |
 
   Status が動かなかったときは次の回にもう一度 `launch` します。
   そのとき人のコメントは、止まった開始が読み始めた所(`comments_since`)から読むので、答えが落ちません
@@ -1826,6 +1829,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
     `test_a_process_that_got_the_pid_of_an_old_agent_is_never_stopped`)
 67. レビューの段階に入ってから `snap` を書くまでの間に落ちた実行も再開する。その間に誰かがコミットしていれば再開しない
     (`test_a_run_that_died_as_its_review_began_is_resumed_unless_someone_committed_since`)
+68. 再開を数えてから、その実行が始まる前に同期が落ちても、再開を使い切ったことにはならない。もう 1 回だけ始める
+    (`test_a_resume_cut_short_before_its_run_began_is_made_once_more_and_not_counted_again`)
 
 ## 10. テストの仕組み
 

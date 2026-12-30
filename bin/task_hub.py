@@ -282,7 +282,7 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
 # limit_until: when the run, stopped at its agent's usage limit, goes on from its stage (an ISO time with its offset;
 # empty once it is on its way again), limit_agent: the agent whose limit it was, limit_waits: how often this run
 # waited for a limit (MAX_LIMIT_WAITS). resume_why: why the run was started again without counting it in resumes
-# (limit_relaunch, or relaunch when its agent never ran), for the next `_run` to tell its log and its agent (read and
+# (limit_relaunch, or relaunch: uncounted), for the next `_run` to tell its log and its agent (read and
 # emptied with resume_stage; empty: a counted resume, interrupted says why). comments_since: where launch began
 # reading the people's comments for this run's prompt, so a start whose `_run` never began (never_ran) passes them on
 # undelivered: files in REPORTS (names, space-separated) with an earlier run's report that never reached the Issue, set
@@ -3509,20 +3509,29 @@ def never_ran(t):
     return t.get("stage") == "preparing" and not t.get("pid") and not t.get("resumed_at")
 
 
-def relaunch(t, counted=True):
+def uncounted(t):
+    """Why starting the run again is no resume of its own (MAX_RESUMES), or "": its agent never ran; or it was resumed,
+    but whoever did died before that run began (once: a run that keeps dying there is not started for ever)."""
+    if never_ran(t):
+        return "its agent never ran (not counted)"
+    if t.get("resume_stage") and not t.get("pid") and "not counted" not in (t.get("resume_why") or ""):
+        return "the resumed run never began (not counted)"
+    return ""
+
+
+def relaunch(t, reason=""):
     """Start a run that stopped unexpectedly again from its stage, once (MAX_RESUMES). The caller holds launch_lock and
     has checked that the run is not alive, as for launch and launch_fix: then no one else writes its record.
-    counted: False for a run whose agent never ran (never_ran), which keeps its one resume."""
+    reason: why this one is not counted (uncounted)."""
     stop_left_agent(t)
     why = t.get("interrupted") or "the run process is gone"
-    if counted:
+    if not reason:
         note_resume(t, t["stage"], why)
     else:
         t["interrupted"] = why
     # resume_why: only a counted resume is "once" in the run's log (run_task). Emptied for one: the `_run` of an
     # earlier uncounted resume may have died before it read it
-    t.update(resume_stage=t["stage"], resume_why="" if counted else "its agent never ran (not counted)",
-             resumed_at=now(), pid="")
+    t.update(resume_stage=t["stage"], resume_why=reason, resumed_at=now(), pid="")
     save_run(t)
     emit(t, "resumed", stage=t["stage"], reason=why)
     try:
@@ -8616,7 +8625,7 @@ def sync(started_here=False):
                     report_comment(t, blocked=reason)
                     set_status(t, BLOCKED, reason=reason)
             elif before == IN_PROGRESS and not alive(t):
-                why = resumable(t, counted=not never_ran(t)) if t.get("started") else "no run here"
+                why = resumable(t, counted=not uncounted(t)) if t.get("started") else "no run here"
                 why = why and f"not resumed: {why}"
                 if not why:  # once (MAX_RESUMES): it goes on from its stage, and the card stays In progress
                     with launch_lock(t["id"]) as mine:
@@ -8625,14 +8634,14 @@ def sync(started_here=False):
                         # board was read (it finished, or another task-hub resumed it): the next check decides
                         if not mine or alive(run_) or any(run_.get(k) != t.get(k) for k in ("stage", "resumes", "pid")):
                             continue
-                        why = resumable(run_, counted=not never_ran(run_))  # again, now that no one else can start it
+                        why = resumable(run_, counted=not uncounted(run_))  # again, now that no one else can start it
                         why = why and f"not resumed: {why}"
                         if not why:
-                            counted = not never_ran(run_)  # read before relaunch, which sets resumed_at
+                            reason = uncounted(run_)
                             try:
-                                relaunch(run_, counted=counted)
+                                relaunch(run_, reason)
                                 lines.append(f"resumed: task {t['id']} at {run_['resume_stage']} ({run_['interrupted']}), "
-                                             + ("once" if counted else "not counted: its agent never ran"))
+                                             + (f"not counted: {reason.split(' (')[0]}" if reason else "once"))
                                 continue
                             except (RuntimeError, OSError, ValueError) as e:  # blocked below, as a failed start
                                 why = f"could not resume it: {str(e)[:300]}"
