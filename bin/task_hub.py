@@ -1236,8 +1236,37 @@ def pass_env():
     return [n for n in re.split(r"[\s,]+", config()["runner"].get("pass_env", "")) if n]
 
 
+# secrets by their shape: a URL's user part, a header, the value of a name (`api_key=...`, `API key provided: ...`,
+# `--token ...`), and the usual prefixes
+SECRET_SHAPES = (
+    (r"(://)[^/\s@]+@", r"\1***@"),
+    (r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:\w+\s+)?|bearer\s+(?=\S*\d))[^\s\"',]{8,}", r"\1***"),
+    (r"(?i)(\b[\w-]*(?:key|token|secret|password|passwd)(?:\s+\w+)?[\"']?\s*[=:]\s*[\"']?)[^\s\"'&,;]{8,}", r"\1***"),
+    (r"(?i)(--[\w-]*(?:key|token|secret|password)\s+[\"']?)[^\s\"'&,;]{8,}", r"\1***"),
+    (r"\b(?:sk|pk|rk)[-_][\w-]{12,}|\bgh[a-z]_\w{16,}|\bgithub_pat_\w{16,}|\bAIza[\w-]{16,}|\bAKIA[A-Z0-9]{12,}"
+     r"|\bxox[a-z]-[\w-]{8,}", "***"),
+)
+
+
+def without_secrets(text):
+    """text without the values of [runner] pass_env, and without what looks like a key (SECRET_SHAPES). A key of any
+    other shape stays, so this is for the log and for what git said. What a command that uses a key printed ([check],
+    [balance]) never goes to an Issue, an event or a notification, not even through here."""
+    for k in pass_env():
+        if len(os.environ.get(k, "")) >= 8:  # a short one is a setting, not a key
+            text = text.replace(os.environ[k], "***")
+    for shape, shown in SECRET_SHAPES:
+        text = re.sub(shape, shown, text)
+    return text
+
+
+# what a [check] prints when its agent is logged out: its reason then says so, in task-hub's own words (LOGGED_OUT)
+SAYS_LOGGED_OUT = re.compile(r'not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated', re.I)
+
+
 def check_ready(name):
-    """Run [check] <name>, if set (exit 0 = ready); raise with its last lines when the agent cannot be used now."""
+    """Run [check] <name>, if set (exit 0 = ready); raise when the agent cannot be used now. The reason goes to the
+    Issue and the events, so it has neither the command nor what it printed: either may hold a key."""
     cmd = config()["check"].get(name, "").strip()
     if not cmd:
         return
@@ -1245,16 +1274,14 @@ def check_ready(name):
         argv, env = windows_command(shlex.split(cmd))
         r = subprocess.run(as_agent(argv, keep=pass_env()), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
                            env={**os.environ, **env})
-        result, output = f"exited {r.returncode}", r.stdout + r.stderr
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
-        r, result, output = None, "failed", str(e)
-    if r and r.returncode == 0:
-        return
-    for k in pass_env():  # a key the check prints never reaches the comment or the events
-        if os.environ.get(k):
-            output = output.replace(os.environ[k], "***")
-    tail = " | ".join(line.strip() for line in output.strip().splitlines()[-3:])
-    raise RuntimeError(f'agent "{name}" is not ready: `{cmd}` {result}: {tail[-200:]}')
+        if r.returncode == 0:
+            return
+        result = f"exited {r.returncode}" + (": not logged in" if SAYS_LOGGED_OUT.search(r.stdout + r.stderr) else "")
+    except subprocess.TimeoutExpired:
+        result = "did not finish in 60 seconds"
+    except (OSError, ValueError, RuntimeError) as e:  # not the text of e: it may quote the command
+        result = "could not run" + (f" ({e.strerror})" if isinstance(e, OSError) and e.strerror else "")
+    raise RuntimeError(f'agent "{name}" is not ready: `[check] {name}` {result}; run that command yourself to see why')
 
 
 def fallback_agents():
@@ -3009,12 +3036,13 @@ def shell_command(cmd):
 def check_balance(t, wt, say):
     """Run the [balance] command of each paid API the Goal's Budget names, in the worktree, before the agent.
     Returns why the run cannot start (a check that failed, timed out, or is not there), or "".
-    Exit 0 means enough; anything else, not enough, and its last line of output says why."""
+    Exit 0 means enough; anything else, not enough. What it printed says why, in the log only (without_secrets): it
+    talks to the API with the key, and an error may quote it."""
     for name in (t.get("paid_api") or "").split():
         cmd = balance_command(name)
         if not cmd:  # launch checks it too: the config may have changed since
             return f"the Goal's Budget names the paid API {name}, but [balance] has no {name} command to check it"
-        say(f"== balance: {name}: {cmd}")
+        say(f"== balance: {name}: {without_secrets(cmd)}")
         # with [sandbox] on, as the agent's user, like [setup]: it reads the repository's own files (.env)
         proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -3033,12 +3061,11 @@ def check_balance(t, wt, say):
             with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
                 proc.communicate(timeout=AGENT_STOP_SECONDS)
             return f"the [balance] {name} check did not finish in {BALANCE_SECONDS} seconds; the agent was not started"
-        lines = [line.rstrip() for line in output.splitlines() if line.strip()]
-        for line in lines:
-            say(line)
+        for line in output.splitlines():
+            if line.strip():
+                say(without_secrets(line.rstrip()))
         if proc.returncode != 0:
-            said = clip(lines[-1], 300) if lines else "no output"
-            return (f"not enough balance on {name} ([balance] {name} exited {proc.returncode}: {said}); "
+            return (f"not enough balance on {name} ([balance] {name} exited {proc.returncode}, see `task log {t['id']}`); "
                     "add credit, then move the card to Ready again")
         say(f"== balance: {name}: enough")
     return ""
@@ -3060,7 +3087,7 @@ def run_setup(t, wt, say):
     if not cmd:
         return ""
     set_stage(t, "setup")
-    say(f"== setup: {cmd}")
+    say(f"== setup: {without_secrets(cmd)}")
     before = set(git_shared(wt, "ls-files", "--others", "--exclude-standard").stdout.split("\n"))
     changed_before = set(git_shared(wt, "diff", "--name-only", "HEAD").stdout.split("\n"))
     proc = None
@@ -3071,7 +3098,7 @@ def run_setup(t, wt, say):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                 **AGENT_GROUP)
         for line in proc.stdout:
-            say(line.rstrip("\n"))
+            say(without_secrets(line.rstrip("\n")))
         code = proc.wait()
     except (KeyboardInterrupt, Interrupted) as e:  # `task stop` signals only this process: stop the whole group here
         if isinstance(e, KeyboardInterrupt):  # as in agent_process, before the wait for it to end
@@ -5815,11 +5842,11 @@ def trial_setup(t, wt, say):
     cmd = setup_command(t["repo"])
     if not cmd:
         return
-    say(f"== setup: {cmd}")
+    say(f"== setup: {without_secrets(cmd)}")
     proc = subprocess.Popen(as_agent(shell_command(cmd), wt, pass_env()), cwd=wt, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     for line in proc.stdout:
-        say(line.rstrip("\n"))
+        say(without_secrets(line.rstrip("\n")))
     if proc.wait() != 0:
         fail(f"setup failed (exit {proc.returncode}), see {home(LOGS / (t['id'] + '-review-trial.log'))}")
 
@@ -6883,6 +6910,7 @@ TERMINAL_ESCAPE = r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]"
 
 def git_said(r, limit=300):
     """What a failed git command said, for a reason: one clean line per message, at most about `limit` characters.
+    The reason goes to GitHub, and a hook that looks for secrets prints what it found: without_secrets.
     Sideband output (`remote: `, a hook's message) comes padded with spaces or ANSI clear-line codes and
     redrawn with \\r, more so on macOS; only the last drawing of each line is kept. Cut to size by whole lines,
     the `remote:` ones first, then a ref's `! [rejected]`: they say why, where `To <url>` and `error: failed to
@@ -6891,7 +6919,7 @@ def git_said(r, limit=300):
     for line in (r.stderr or r.stdout or "").split("\n"):  # not splitlines(): that splits at \r too
         drawn = [d.strip() for d in re.sub(TERMINAL_ESCAPE, "", line).split("\r")]
         if last := next((d for d in reversed(drawn) if d not in ("", "remote:")), ""):
-            lines.append(last[:limit])
+            lines.append(without_secrets(last)[:limit])
     text = "\n".join(lines)
     if len(text) <= limit:
         return text
@@ -9212,8 +9240,7 @@ def newest_status_events():
 
 DECIDE_CELLS = 150  # one card's row: at most two lines of an 80-column terminal, whatever its reason says
 # a [check] that says its agent is logged out (check_ready): its words after the exit code, not the command's own name
-LOGGED_OUT = re.compile(r'agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?'
-                        r'(?:not (?:logged|signed) in|logged out|log ?in|sign in|"?loggedIn"?: ?false|not authenticated)', re.I)
+LOGGED_OUT = re.compile(r'agent "([^"]+)" is not ready: `[^\n]*` exited [0-9]+: [^\n]*?(?:' + SAYS_LOGGED_OUT.pattern + ")", re.I)
 NO_BALANCE = re.compile(r"^not enough balance on ([^ ]+) ")  # check_balance
 
 

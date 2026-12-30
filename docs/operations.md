@@ -844,8 +844,10 @@ openai = python3 scripts/check_openai_balance.py   ; 例。worktree で動く。
 
 - コマンドは worktree で、`[setup]` と同じように動きます(`sh -c`、Windows は PowerShell。`[sandbox]` ではエージェントの
   ユーザー)。リポジトリの `.env`(`[env]` で写したもの)も読めます
-- 0 で終われば足りています。0 以外なら、エージェントを起動せずに Blocked にします。理由には、コマンドの出力の
-  最後の行が入ります(`not enough balance on openai ([balance] openai exited 3: ...); add credit, then move the card to Ready again`)
+- 0 で終われば足りています。0 以外なら、エージェントを起動せずに Blocked にします。理由には終了コードと見る場所だけが入ります
+  (``not enough balance on openai ([balance] openai exited 3, see `task log 12`); add credit, then move the card to Ready again``)
+- コマンドの出力は、手元の実行のログ(`task log <番号>`)だけに書きます。Issue、出来事、通知には出しません。
+  ログでも、`pass_env` の値とキーの形をしたものは `***` にします
 - 60 秒で終わらなければ止めて、Blocked にします
 - `[balance]` にその名前がないと、開始の前に Blocked にします(`could not start: ...`)
 - 再開した実行では、もう一度は確かめません(確かめるのは最初から始めるときだけです)
