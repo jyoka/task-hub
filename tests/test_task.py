@@ -151,6 +151,8 @@ elif kind == "item-list":
     for iid, it in db["items"].items():
         if fields["q"] == "-status:Done" and it["values"].get("status") == "Done" or it.get("archived"):
             continue
+        if fields["q"] == "-status:Done" and iid in db.get("hide_open", []):  # moved out of Done just after this read
+            continue
         issue = db["issues"][str(it["number"])]
         node = {"id": iid, "updatedAt": it.get("updated", ""), "content": {"number": it["number"], "state": issue["state"], "title": issue["title"], "body": issue["body"],
                                        "repository": {"nameWithOwner": db["issues_repo"]},
@@ -363,6 +365,13 @@ elif a[:3] == ["api", "-X", "DELETE"] and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/g
     if git("-C", bare(f"{repo} {branch}"), "update-ref", "-d", f"refs/heads/{branch}").returncode:
         fail("gh: Reference does not exist (HTTP 422)")
     db.setdefault("deleted_branches", []).append(f"{repo} {branch}")
+elif a[0] == "api" and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/commits/[0-9a-f]{40}", a[1]):  # REST: whether it has a commit
+    repo, sha = re.fullmatch(r"repos/([\w.-]+/[\w.-]+)/commits/(\w+)", a[1]).groups()
+    if db.get("commits_down"):
+        fail("HTTP 502: Bad Gateway")
+    if git("-c", "safe.directory=*", "-C", bare(repo), "cat-file", "-e", f"{sha}^{{commit}}").returncode:
+        fail(f"gh: No commit found for SHA: {sha} (HTTP 422)")
+    out = {"sha": sha}
 elif a[0] == "api" and "/pulls/" in a[1]:  # REST: repos/<owner>/<name>/pulls/<number>
     repo, number = a[1].split("/", 1)[1].rsplit("/pulls/", 1)
     if repo in db.get("broken_repos", []):
@@ -7259,6 +7268,195 @@ esac""")
         self.assertFalse(self.run_file(tid).exists())
         self.assertEqual(len(self.done_events(tid)), 1)
 
+    # --- cleanup never throws away work that is only on this machine ---
+
+    def leave_the_board(self, tid, how):
+        """What a human does to a card on GitHub that ends with its cleanup."""
+        if how == "Done":
+            self.move(tid, "Done")
+            return
+        db = self.gh()
+        if how == "archived":
+            db["items"][f"PVTI_{tid}"]["archived"] = True
+        else:
+            del db["items"][f"PVTI_{tid}"]
+        self.save_db(db)
+
+    def ended(self, mode, status):
+        """A card whose run has ended in status: its number and its worktree."""
+        tid = self.new(mode)
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), status)
+        self.wait_ended(tid)
+        return tid, self.root / ".local/share/task-hub/worktrees" / tid
+
+    def git(self, wt, *args):
+        r = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def kept_events(self, tid):
+        return [e for e in self.events_of(tid) if e["event"] == "cleanup"]
+
+    def test_files_nobody_committed_stay_when_their_card_leaves_the_board(self):
+        for how in ("removed", "archived", "Done"):
+            with self.subTest(how):
+                tid, wt = self.ended("blocked", "Blocked")
+                (wt / "by-hand.txt").write_text("hours of work\n")
+                (wt / "README.md").write_text("edited by hand\n")
+                self.leave_the_board(tid, how)
+                out = self.task()
+                self.assertEqual((wt / "by-hand.txt").read_text(), "hours of work\n")
+                self.assertEqual((wt / "README.md").read_text(), "edited by hand\n")
+                self.assertIn(f"task/{tid}", self.local_branches())
+                self.assertTrue(self.run_file(tid).exists())
+                self.assertNotIn("cleaned up", out)
+                self.assertIn(f"cleanup: task {tid}: kept ", out)
+                self.assertIn("2 files not committed (README.md, by-hand.txt)", out)
+                self.assertIn(f"/worktrees/{tid}", out)
+
+    def test_commits_nobody_pushed_stay_when_their_card_leaves_the_board(self):
+        for how in ("removed", "archived", "Done"):
+            for gone in (False, True):  # the folder deleted by hand: the commit is still on the local branch
+                with self.subTest(how=how, gone=gone):
+                    tid, wt = self.ended("blocked", "Blocked")
+                    (wt / "by-hand.txt").write_text("hours of work\n")
+                    self.git(wt, "add", "by-hand.txt")
+                    self.git(wt, "commit", "-qm", "by hand")
+                    if gone:
+                        shutil.rmtree(wt)
+                    self.leave_the_board(tid, how)
+                    out = self.task()
+                    self.assertIn("one commit not pushed", out)
+                    clone = self.root / self.CLONE_GIT
+                    self.assertEqual(self.git(clone, "show", f"task/{tid}:by-hand.txt"), "hours of work")
+
+    def test_a_commit_on_no_branch_stays_too(self):
+        tid, wt = self.ended("ok", "In review")
+        self.git(wt, "checkout", "-q", "--detach")
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        self.git(wt, "add", "by-hand.txt")
+        self.git(wt, "commit", "-qm", "by hand")
+        self.leave_the_board(tid, "removed")
+        self.assertIn("one commit not pushed", self.task())
+        self.assertTrue((wt / "by-hand.txt").exists())
+
+    def test_kept_work_is_cleaned_up_once_it_is_pushed_or_thrown_away(self):
+        for then in ("pushed", "thrown away"):
+            with self.subTest(then):
+                tid, wt = self.ended("blocked", "Blocked")
+                (wt / "by-hand.txt").write_text("hours of work\n")
+                self.leave_the_board(tid, "removed")
+                out = self.task()
+                if then == "pushed":
+                    self.git(wt, "add", "by-hand.txt")
+                    self.git(wt, "commit", "-qm", "by hand")
+                    self.assertIn("one commit not pushed", self.task())
+                    self.git(wt, "push", "-q", "origin", f"HEAD:task/{tid}")
+                else:  # with the command it names
+                    command = re.search(rf"task {tid}: .*?`([^`]+)`", out)[1]
+                    subprocess.run(["sh", "-c", command], check=True, env=self.env, capture_output=True)
+                out = self.task()
+                self.assertIn("cleaned up", out)
+                self.assertNotIn(f'"{tid}",Add hello,cleaned up (card is Done)', out)  # it never was
+                self.assertFalse(wt.exists())
+                self.assertFalse(self.run_file(tid).exists())
+                self.assertNotIn(f"task/{tid}", self.local_branches())
+                self.assertEqual("by-hand.txt" in self.origin_files(f"task/{tid}"), then == "pushed")
+
+    def test_a_card_put_back_goes_on_with_the_kept_work(self):
+        tid, wt = self.ended("blocked", "Blocked")
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        self.leave_the_board(tid, "archived")
+        self.task()
+        db = self.gh()
+        db["items"][f"PVTI_{tid}"]["archived"] = False
+        db["issues"][tid]["body"] = "Say hello. MODE:ok"
+        self.save_db(db)
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review", self.comments(tid))
+        self.assertIn("by-hand.txt", self.origin_files(f"task/{tid}"))
+        self.assertEqual(self.run_state(tid)["cleanup"], "")
+
+    def test_a_watch_says_once_what_it_kept_and_a_check_by_hand_every_time(self):
+        tid, wt = self.ended("blocked", "Blocked")
+        (wt / "one.txt").write_text("1\n")
+        self.leave_the_board(tid, "removed")
+        self.env["TASK_WATCH_ONCE"] = "1"
+        self.assertIn("one file not committed (one.txt)", self.task("watch"))
+        self.assertNotIn("not committed", self.task("watch"))
+        self.assertIn("one file not committed (one.txt)", self.task())
+        (wt / "two.txt").write_text("2\n")
+        self.assertIn("2 files not committed (one.txt, two.txt)", self.task("watch"))
+        self.assertEqual([e["action"] for e in self.kept_events(tid)], ["kept", "kept"])
+        self.assertIn("one.txt", self.kept_events(tid)[0]["reason"])
+
+    def test_task_done_keeps_work_that_is_only_here_and_says_so(self):
+        tid, wt = self.ended("ok", "In review")
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        out = self.task("done", tid)
+        self.assertEqual(self.status(tid), "Done")
+        self.assertIn("one file not committed (by-hand.txt)", out)
+        self.assertTrue((wt / "by-hand.txt").exists())
+
+    def test_a_worktree_git_cannot_read_is_kept(self):
+        tid, wt = self.ended("blocked", "Blocked")
+        (wt / "by-hand.txt").write_text("hours of work\n")
+        (wt / ".git").unlink()
+        self.leave_the_board(tid, "removed")
+        self.assertIn("git cannot read it", self.task())
+        self.assertTrue((wt / "by-hand.txt").exists())
+
+    def test_files_git_ignores_do_not_keep_a_worktree(self):
+        tid, wt = self.ended("ok", "In review")
+        (wt / "__pycache__").mkdir(exist_ok=True)
+        (wt / "__pycache__/x.pyc").write_text("x")
+        self.leave_the_board(tid, "removed")
+        self.assertIn("cleaned up", self.task())
+        self.assertFalse(wt.exists())
+
+    def test_commits_of_a_squashed_pr_are_not_taken_for_unpushed_ones(self):
+        """Merged as one new commit, its branch deleted on GitHub, and this clone's trace of it pruned by another card's
+        fetch: only GitHub still knows it has the commits."""
+        tid, wt = self.ended("ok", "In review")
+        clone, bare = self.root / self.CLONE_GIT, self.root / "origins/jyoka/app.git"
+        sha = self.git(wt, "rev-parse", "HEAD")
+        self.git(bare, "update-ref", "refs/pull/1/head", sha)  # GitHub keeps a PR's commits
+        self.git(bare, "update-ref", "-d", f"refs/heads/task/{tid}")
+        self.git(clone, "fetch", "-q", "--prune", "origin")
+        self.leave_the_board(tid, "Done")
+        db = self.gh()
+        db["commits_down"] = True
+        self.save_db(db)
+        self.assertIn("could not ask GitHub", self.task())  # not known: nothing goes
+        self.assertTrue(wt.exists())
+        db = self.gh()
+        db["commits_down"] = False
+        self.save_db(db)
+        self.assertIn("cleaned up", self.task())
+        self.assertFalse(wt.exists())
+
+    def test_a_card_reopened_between_the_two_reads_of_the_board_is_not_cleaned_up(self):
+        tid, wt = self.ended("blocked", "Blocked")
+        db = self.gh()
+        db["hide_open"] = [f"PVTI_{tid}"]  # still Done when the open cards were read, Blocked in the read of all
+        self.save_db(db)
+        self.assertNotIn("cleaned up", self.task())
+        self.assertTrue(wt.exists())
+        self.assertTrue(self.run_file(tid).exists())
+
+    def test_a_second_unicode_form_of_a_tracked_name_does_not_keep_a_worktree_on_macos(self):
+        """macOS takes both names as one file, and task-hub leaves the second one out of every commit (stage_all)."""
+        tid, wt = self.ended("ok", "In review")
+        nfd, nfc = (unicodedata.normalize(form, "\u30c9\u30ad\u30e5.csv") for form in ("NFD", "NFC"))
+        status = unittest.mock.Mock(returncode=0, stdout=f"?? {nfc}\0?? new.txt\0", stderr="")
+        tracked = unittest.mock.Mock(returncode=0, stdout=f"README.md\0{nfd}\0", stderr="")
+        task = self.load_bin()
+        with unittest.mock.patch.object(task, "git_shared", side_effect=lambda _d, *a: status if a[0] == "status" else tracked):
+            for platform, expected in (("darwin", ["new.txt"]), ("linux", [nfc, "new.txt"])):
+                with unittest.mock.patch.object(task.sys, "platform", platform):
+                    self.assertEqual(task.uncommitted(wt), expected)
+
     def test_blocked_task_keeps_its_local_branch_for_the_rerun(self):
         tid = self.new("stuck")
         self.task("start", tid)
@@ -9060,7 +9258,13 @@ esac""")
                     self.at_limit_clock("2026-10-27T22:43:00Z" if then == "done" else "2026-10-27T21:12:00Z")
                     if then == "done":
                         log = Path(self.run_state(tid)["log"])
-                        self.task("done", tid)
+                        wt = Path(self.run_state(tid)["worktree"])
+                        self.assertIn("one file not committed (hello.txt)", self.task("done", tid))
+                        self.assertEqual(self.kept_reports(), [])  # the agent's work stays, its report beside it
+                        self.git(wt, "add", "-A")
+                        self.git(wt, "commit", "-qm", "pushed by hand")
+                        self.git(wt, "push", "-q", "origin", f"HEAD:task/{tid}")
+                        self.assertIn("cleaned up", self.task())
                         kept, = self.kept_reports()
                         self.assertEqual(kept.read_text(), STRAYS)
                         self.assertIn(kept.name, log.read_text())
