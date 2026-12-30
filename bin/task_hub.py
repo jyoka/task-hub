@@ -12786,9 +12786,9 @@ def change_reverted(repo, pull, yes="", known=()):
     later commit says that it reverts it, in git's words or GitHub's, or every file it changed is as it was before. Seen
     from the repo itself, so it needs one `git fetch` and no call of GitHub's API.
     yes: when a person looked and wrote `confirmed:`. That is about the branch as it was then, so from then on what
-    counts is whether something they saw is taken back: the PR, or any work since it (or since its revert), which may be
-    how it was done again. known: the commits people were told of. A fix taken back in part, by a commit
-    that does not say so, is not seen."""
+    counts is whether something they saw is taken back: the PR, or any work since it, which may be
+    how it was done again. known: the commits people were told of. A fix taken back in part, by a commit that does not
+    say so, is not seen."""
     repo_dir, sha = ensure_clone(repo), pull.get("merge_commit_sha") or ""
     git_ = lambda *a: git_shared(repo_dir, *a, check=True).stdout
     ref = base_ref({}, repo_dir)
@@ -12799,6 +12799,9 @@ def change_reverted(repo, pull, yes="", known=()):
         return f"{sha[:12]} is no longer in {ref.partition('/')[2]}", "gone"
     before = merged_from(repo_dir, pull, sha) if inside else ""
     own = {sha, *git_("rev-list", f"{before}..{sha}").split()} if inside else set()
+    head = (pull.get("head") or {}).get("sha") or ""
+    if inside and re.fullmatch(r"[0-9a-f]{40}", head):  # after a squash, the PR's page still shows the commits of its branch
+        own |= set(git_shared(repo_dir, "rev-list", head, f"^{before}").stdout.split())
     commits = {}  # since then, newest first: {commit: (when, parents, text)}
     start = sha if inside else git_("merge-base", sha, ref).strip()
     for entry in git_("log", "--topo-order", "--format=%H %ct %P%n%B%x00", f"{start}..{ref}").split("\0"):
@@ -12868,13 +12871,17 @@ def change_reverted(repo, pull, yes="", known=()):
             takes.setdefault(n, set()).add(u)
             taken.setdefault(u, set()).add(n)
 
-    @functools.lru_cache(maxsize=None)
-    def stands(u, newest):
-        """Whether step u is in force as the texts say, seen from the step `newest`: a revert may be reverted itself."""
-        return not any(stands(n, newest) for n in taken.get(u, ()) if n >= newest)
+    told = {find(k) for k in known if k != "gone"} - {None}
 
-    def takers(u):
-        return {n for t in taken.get(u, ()) for n in {t, *takers(t)}}
+    @functools.lru_cache(maxsize=None)
+    def stands(u):
+        """Whether step u is in force as the texts say: a revert may be reverted itself."""
+        return not any(stands(n) for n in taken.get(u, ()))
+
+    @functools.lru_cache(maxsize=None)
+    def loses(u):
+        """Whether step u took the PR back, or what had brought it back: that it is reverted itself is no loss."""
+        return u in told or any(t == PR or t in takes and not loses(t) for t in takes.get(u, ()))
 
     seen = PR  # the newest step the person saw
     if yes:
@@ -12898,15 +12905,14 @@ def change_reverted(repo, pull, yes="", known=()):
         names = git_("diff", "--name-status", "-M", "--diff-filter=R", "-z", new, ref).split("\0")[1::3]
         return set(changed(u)) <= set(added) and set(changed(u)) <= set(names)
 
-    told = {find(k) for k in known if k != "gone"} - {None}
-    # any step they saw may be how it was done again; one that took something back is seen through what it took back
-    units = [PR] * inside + [n for n in range(seen, PR) if n not in takes and n not in told]
-    for u in units:
-        if stands(u, seen) and not stands(u, 0) and (n := min(takers(u))) not in told:
-            return (f"{line[n][:12]} says so" if u == PR else
-                    f"{line[n][:12]} takes back {line[u][:12]}, which was there at the last `confirmed:`"), line[n][:12]
-    if late := [n for n in unknown if n < seen < PR and n not in told]:
-        return f"{line[min(late)][:12]} reverts something, and what it was is not clear", line[min(late)][:12]
+    # any step they saw may be how it was done again
+    units = [PR] * inside + [n for n in range(seen, PR) if not loses(n)]
+    for n in range(seen):
+        if n in told or not stands(n):
+            continue
+        if hit := [u for u in takes.get(n, ()) if u >= seen and (u == PR or not loses(u))] or [None] * (n in unknown):
+            return (f"{line[n][:12]} " + ("reverts something, and what it was is not clear" if hit == [None] else "says so" if PR in hit
+                    else f"takes back {line[hit[0]][:12]}, which was there at the last `confirmed:`")), line[n][:12]
     if seen < PR:  # only those whose files changed since can be gone since
         now_ = [p for p in git_("diff", "--name-only", "--no-renames", "-z", line[seen], ref).split("\0") if p]
         moving = {step.get(c, PR) for n in range(0, len(now_), 200) for c in git_(

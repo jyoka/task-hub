@@ -2837,6 +2837,79 @@ class RemovalTest(ChangeCase):
         self.assertEqual(self.status(c), "Done")
         self.assertIn("is not closed yet", out)
 
+    def held(self, n):
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def two_commits(self):
+        """The partner adds a commit to our PR, then merges it with a merge commit; that second commit."""
+        n, cards = self.overlap("B mate/report")
+        tid, git = cards["B mate/pay"], self.seed()
+        git("checkout", "-q", f"task/{tid}")
+        root = Path(git("rev-parse", "--show-toplevel"))
+        (root / "refund.py").write_text(READS_BOTH + "# TODO log\n")
+        git("commit", "-qam", "Log it")
+        git("push", "-q", "origin", f"task/{tid}")
+        more = git("rev-parse", "HEAD")
+        self.merge(tid)
+        return n, cards, more
+
+    def test_one_commit_of_the_pr_reverted_then_all_of_it(self):
+        n, cards, more = self.two_commits()
+        self.commit("mate/pay", {"refund.py": READS_BOTH}, f'Revert "Log it"\n\nThis reverts commit {more}.')
+        self.held(n)
+        self.says(n, "tanaka", "confirmed: mate/pay")  # rightly: both forms are still read
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_BOTH}, "a note")
+        sha = self.pr_of(cards["B mate/pay"])["merge_sha"]
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_OLD, "test/test_both.py": None},
+                    f'Revert "Read both"\n\nThis reverts commit {sha}, reversing\nchanges made to x.')
+        self.held(n)
+
+    def test_control_all_of_it_with_no_note_in_the_file(self):
+        n, cards, more = self.two_commits()
+        self.commit("mate/pay", {"refund.py": READS_BOTH}, f'Revert "Log it"\n\nThis reverts commit {more}.')
+        self.held(n)
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.held(n)
+
+    def test_squash_merged_and_reverted_by_the_commit_the_pr_page_shows(self):
+        n, cards = self.overlap("B mate/report")
+        tid = cards["B mate/pay"]
+        git = self.seed()
+        git("fetch", "-q", "origin", f"task/{tid}")
+        head = git("rev-parse", "FETCH_HEAD")
+        said = git("log", "-1", "--format=%s", head)
+        git("merge", "-q", "--squash", "FETCH_HEAD")
+        git("commit", "-qm", self.pr_of(tid)["title"] + " (#1)")
+        git("push", "-q", "origin", "main")
+        sha = git("rev-parse", "HEAD")
+        self.edit_db(lambda db: next(p for k, p in db["prs"].items() if k.endswith(f" task/{tid}")).update(state="MERGED", merged=True, merge_sha=sha, head_sha=head))
+        self.look()
+        self.commit("mate/pay", {"refund.py": "# money\n" + READS_BOTH}, "a note")
+        git("pull", "-q", "--ff-only", "origin", "main")
+        git("revert", "--no-edit", head)  # git's own command and words
+        self.assertIn(head, git("log", "-1", "--format=%B"))
+        git("push", "-q", "origin", "main")
+        self.held(n)
+
+    def replaced(self, body):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.commit("mate/pay", {"debug.txt": "on\n"}, "Debug output (#7)")
+        other = self.seed()("rev-parse", "HEAD")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.held(n)
+        self.commit("mate/pay", {**self.IN_AMOUNTS, "debug.txt": None}, "Read both forms, second try (#8)\n\n" + body.format(other=other))
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.commit("mate/pay", {**{f: None for f in self.IN_AMOUNTS}, "debug.txt": "on\n"},
+                    'Revert "Read both forms, second try" (#9)\n\nReverts mate/pay#8')
+        self.held(n)
+
+    def test_a_second_try_that_also_reverted_something_else(self):
+        self.replaced('* Read both in amounts.py\n\n* Revert "Debug output (#7)"\n\nThis reverts commit {other}.')
+
+    def test_control_a_second_try_alone(self):
+        self.replaced("* Read both in amounts.py")
+
 
 if __name__ == "__main__":
     unittest.main()
