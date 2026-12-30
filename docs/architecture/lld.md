@@ -1116,8 +1116,9 @@ sequenceDiagram
   `base` で見ます。`deep` なら `change_reverted` が相手のリポジトリを fetch して、取り消しも見ます(PR が既定のブランチの
   どこから始まるかは `merged_from`)。数えられない PR は、
   そのあとに `confirmed:` があるときだけ数えます(`Change.confirmed`)
-- `change_removed`: C が Done になったとき、PR がマージ済みなら約束の Issue を閉じます。古い形がまだ要る相手がいれば、閉じずに
-  `gone` を書いて知らせます。`close_merged` と、GitHub が先に Done へ動かしたカードを片付ける `sync` が呼びます
+- `change_removed`: C が Done になることを `change-ended.json` に書きます。`close_merged` と、GitHub が先に Done へ動かしたカードを
+  片付ける `sync` が呼びます。`change_ended` が続きをします。PR がマージ済みなら約束の Issue を閉じ、古い形がまだ要る相手がいれば、
+  閉じずに `gone` を書いて知らせます。GitHub が答えないときは次の確認でやり直し、1 日で終えます
 - `change_open`: 今の Affects で、古い形がまだ要る相手を 1 行ずつ返します。`task change clean`、C の門、`removal_held` が見ます
 - `removal_held`: C を push やマージしてはいけない理由。C の実行の終わり(`change_finish`)と、マージの前(`never_merged` の
   `sure`)が見ます
@@ -1162,6 +1163,7 @@ sequenceDiagram
 | `state/events.jsonl` | `tell`(追記。`set_status` と `emit` が呼ぶ) | /chief、Kiro、Pi、mod、Kiro の拡張(経過、判定、PR、出来事のビュー)、`task events`、`task _view`、`task stats`(`flaky_lines` が `ci-rerun` と `ci-rerun-result` を読む)、`task digest` | JSON Lines |
 | `state/metrics.jsonl` | `record_run`(追記) | `task stats`、`task digest`、mod の実績、`slow_threshold`、`budget_limits` | JSON Lines |
 | `state/change-held.json` | `change_gate`(`sync` のとき) | `change_gate(read=False)`(`task list`、`task`) | `{カード: 始めない理由}`。消えても次の確認で書き直す |
+| `state/change-ended.json` | `change_removed`(書く)、`change_ended`(終われば消す) | `change_ended` | `{C のカード: {contract, repo, pr, since, tries, at}}`。約束を閉じるか知らせるまで残す |
 | `state/change-told.json` | `change_told`(`change_halt`、`change_answers`、`change_watch`) | 同じ、`decide_lines` | `{"<PR> <カードの更新時刻>": "reminded" か "over", "<PR> changed <版> <回>": "said", "error <カード>": 失敗の文, "seen <PR>": 読んだときの更新時刻, "asked <カード>": 返事をした人}`。GitHub を読む回数を減らし、同じ失敗を 1 回だけ出すため。消えても催促やコメントは増えない(PR の印を見る) |
 | `share/prompts/<id>-check.txt` | `change_finish`(確認が落ちたとき。通れば消す) | `build_prompt`(次の実行) | テキスト。鍵に見えるものを隠した、出力の終わりの 4,000 字 |
 | `state/patches/<id>-<commit>.patch` | `change_deliver`(相手のリポジトリに push か PR ができなかったとき) | 人 | `git format-patch` の出力。文字に直さず、バイトのまま書く |

@@ -20,6 +20,7 @@ import configparser
 import contextlib
 import datetime
 import errno
+import functools
 from functools import cache
 import json
 import os
@@ -7477,32 +7478,79 @@ def close_merged(t, pull=None):
     """Its PR was merged: close the Issue (GitHub's "Closes ..." works only for PRs into the default branch, and can
     miss even those), move the card to Done, delete its branch on GitHub, clean up. pull: the merged PR (REST's
     shape), when the caller has it."""
+    change_removed(t)
     gh("issue", "close", t["id"], "--repo", board()["issues"])
     to_team(t, "the close", lambda team, n: team.close(n))  # GitHub did not close it either
     set_status(t, DONE)
     delete_merged_branch(t, pull)
     cleanup(t)
-    change_removed(t)
+    change_ended([], [])
+
+
+CHANGE_ENDED = STATE / "change-ended.json"  # {card C that is Done: its contract is still to be closed, or told}
 
 
 def change_removed(t):
-    """C is Done: when its PR was merged, nothing is left to do and the contract closes, unless a team still needs the old
-    form (merged by hand all the same). Its owner must know that, and the contract stays open."""
-    if t.get("part") != "C" or not t.get("contract"):
+    """C is about to be Done, or is: note it, for change_ended. Before anything else, so that nothing on the way (GitHub
+    away, a kill) leaves the contract open without a word."""
+    if t.get("part") == "C" and t.get("contract"):
+        with file_lock(CHANGE_ENDED.with_suffix(".lock"), wait=True):
+            write_cache(CHANGE_ENDED, json.dumps({**read_json(CHANGE_ENDED), t["id"]: {
+                "contract": t["contract"].partition("@")[0], "repo": t["repo"], "pr": t.get("pr") or "", "since": time.time()}}))
+
+
+def change_ended(lines, errors):
+    """The contracts whose C is Done: when its PR was merged, nothing is left to do and the contract closes, unless a
+    team still needs the old form (merged by hand all the same). Its owner must know that, and the contract stays open.
+    What GitHub does not answer is asked again at the next checks, for a day."""
+    if not read_json(CHANGE_ENDED):
         return
-    change = read_change(t["contract"].partition("@")[0])
-    pull = None if change.closed or (change.last("clean", "gone") or [""])[0] == "gone" else change_pull(change, "C", t["id"])
+    with file_lock(CHANGE_ENDED.with_suffix(".work.lock")) as mine:
+        for tid, e in read_json(CHANGE_ENDED).items() if mine else []:
+            late, over = time.time() - e["since"] > 86400, False
+            if not late and e.get("tries", 0) > 5 and time.time() - e.get("at", 0) < REMOVAL_SECONDS:
+                continue
+            try:
+                over = change_end(tid, e, late, lines)
+            except RuntimeError as err:
+                over = late
+                if late or not e.get("tries"):  # once now, and once when it gives up
+                    errors.append({"id": tid, "error": f"the contract #{e['contract']} is not closed yet: {one_line(str(err))}"
+                                   + (". Look at it and close it yourself" if late else "; trying again")})
+            with file_lock(CHANGE_ENDED.with_suffix(".lock"), wait=True):
+                left = read_json(CHANGE_ENDED)
+                left.pop(tid, None)
+                if not over:
+                    left[tid] = {**e, "tries": e.get("tries", 0) + 1, "at": time.time()}
+                write_cache(CHANGE_ENDED, json.dumps(left))
+
+
+def change_end(tid, e, late, lines):
+    """One of change_ended's; False when GitHub did not say enough. late: say then that it is not known."""
+    change = read_change(e["contract"])
+    if change.closed or (change.last("clean", "gone") or [""])[0] == "gone":
+        return True
+    pull = merged_pull({"id": tid, **e}) if re.fullmatch(PR_URL, e["pr"]) else change_pull(change, "C", tid)
     if not pull or not (pull.get("merged") or pull.get("merged_at")):
-        return
-    if left := removal_held(change):
-        if UNREAD in left:
-            left = f"whether anybody still needs the old form is not known: {left.partition(': ')[2]}"
+        return True
+    left = removal_held(change)
+    if UNREAD in left:
+        if not late:
+            return False
+        left = f"whether anybody still needs the old form is not known: {left.partition(': ')[2]}"
+    if left:
         change_comment(change, "gone", [change.version], f"{pull.get('html_url') or 'The PR of C'} was merged, but {left}. What reads "
                        "the old form there may break: talk to them, or revert that PR. This Issue stays open: close it once "
                        "that is settled.")
         emit({"id": change.id, "title": change.goal}, "change", reason=f"the old form was removed, but {left}")
-    elif change_merge(change, "C")[0]:
-        gh("issue", "close", change.id, "--repo", board()["issues"])
+        lines.append(f"change: #{change.id}: the old form was removed, but {left}")
+    else:
+        counts, why = change_merge(change, "C")
+        if UNREAD in why:
+            return False
+        if counts:
+            gh("issue", "close", change.id, "--repo", board()["issues"])
+    return True
 
 
 def merge_queue(open_, settings, lines, changed, errors):
@@ -9020,12 +9068,7 @@ def sync(started_here=False):
                         continue
                     if not any(e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "")
                                for e in events_named(DONE)):
-                        try:
-                            change_removed({**card, "pr": t.get("pr", "")})
-                        except RuntimeError as e:
-                            errors.append({"id": t["id"], "error": str(e)})
-                            if isinstance(e, GitHubAway):  # the next check does all of this
-                                continue
+                        change_removed({**card, "pr": t.get("pr", "")})
                         move_to_top(card)
                         to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
                         emit(t, DONE, pr=t.get("pr", ""))
@@ -9125,6 +9168,7 @@ def sync(started_here=False):
         autopilot_merge(open_, autopilot, lines, changed, errors)
     if merge["queue"]:
         merge_queue(open_, merge, lines, changed, errors)
+    change_ended(lines, errors)
     if any(c["now"] in (DONE, "cleaned up (card is Done)") for c in changed):
         try:
             lines += archive_lines(archive_overflow())
@@ -12697,7 +12741,7 @@ def change_merge(change, part, deep=False):
     # one that is noted and not looked at yet needs no other look; after a confirmation it may have been reverted again
     if deep and into == default and (said() < 0 or looked > said()):
         try:
-            why, commit = change_reverted(repo, pull, {
+            why, commit = change_reverted(repo, pull, change.comments[looked]["at"] if looked >= 0 else "", {
                 w for kind, words, _ in change.marks if kind == "reverted" and words[:2] == [number, sha[:12]] for w in words[2:]})
         except RuntimeError as e:
             return False, f"was merged, and whether it was reverted since {UNREAD}: {one_line(str(e))}"
@@ -12738,67 +12782,116 @@ def merged_from(repo_dir, pull, sha):
         first = before[0]
 
 
-def change_reverted(repo, pull, known=()):
-    """(why the merged PR is no longer in its repo's default branch, the commit that shows it), "" twice when it is: a
-    later commit says that it reverts it, in git's words or GitHub's, or nothing is left of what it changed. Seen from
-    the repo itself, so it needs one `git fetch` and no call of GitHub's API. known: the commits that a person was told of
-    and said yes after; only what came since counts, also a second try that was reverted too. A fix taken back in part, by
-    a commit that does not say so, is not seen."""
+def change_reverted(repo, pull, yes="", known=()):
+    """(what took the merged PR back, the commit that did), "" twice when it is still in its repo's default branch: a
+    later commit says that it reverts it, in git's words or GitHub's, or every file it changed is as it was before. Seen
+    from the repo itself, so it needs one `git fetch` and no call of GitHub's API.
+    yes: when a person looked and wrote `confirmed:`. That is about the branch as it was then, so from then on what
+    counts is whether something they saw is taken back: the PR, or, when it had been reverted already, any work since,
+    which may be how it was done again. known: the commits people were told of. A fix taken back in part, by a commit
+    that does not say so, is not seen."""
     repo_dir, sha = ensure_clone(repo), pull.get("merge_commit_sha") or ""
-    ref = base_ref({}, repo_dir)
     git_ = lambda *a: git_shared(repo_dir, *a, check=True).stdout
+    ref = base_ref({}, repo_dir)
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or git_shared(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}").returncode:
         raise RuntimeError(f"its merge commit {sha[:12]} is not in the clone")
-    if git_shared(repo_dir, "merge-base", "--is-ancestor", sha, ref).returncode:
-        return ("", "") if "gone" in known else (f"{sha[:12]} is no longer in {ref.partition('/')[2]}", "gone")
-    before = merged_from(repo_dir, pull, sha)
-    own = {sha, *git_("rev-list", f"{before}..{sha}").split()}
-    since, numbers = [], {str(pull.get("number") or ""): [sha]}  # of the commits since, newest first; by PR number
-    for entry in git_("log", "--topo-order", "--format=%H%n%B%x00", f"{sha}..{ref}").split("\0"):
-        commit, _, text = entry.strip().partition("\n")
-        if commit:
-            since.append((commit, text))
-            if m := re.match(r"Merge pull request #(\d+) ", text) or re.search(r"\(#(\d+)\)[ \t]*$", text.partition("\n")[0]):
-                numbers.setdefault(m[1], []).append(commit)
-    reverts = []
-    for commit, text in since:
-        said = re.findall(r"(?i)(?<![\w-])reverts commit ([0-9a-f]{7,40})", text)
+    inside = git_shared(repo_dir, "merge-base", "--is-ancestor", sha, ref).returncode == 0
+    if not inside and not (yes and "gone" in known):
+        return f"{sha[:12]} is no longer in {ref.partition('/')[2]}", "gone"
+    before = merged_from(repo_dir, pull, sha) if inside else ""
+    own = {sha, *git_("rev-list", f"{before}..{sha}").split()} if inside else set()
+    commits = {}  # since then, newest first: {commit: (when, parents, text)}
+    start = sha if inside else git_("merge-base", sha, ref).strip()
+    for entry in git_("log", "--topo-order", "--format=%H %ct %P%n%B%x00", f"{start}..{ref}").split("\0"):
+        head, _, text = entry.strip("\n").partition("\n")
+        if head:
+            commit, when, *parents = head.split()
+            commits[commit] = (int(when), parents, text)
+    # what reached the branch in one piece (a PR, or a commit that was pushed) is a step, 0 the newest; PR is before all
+    line, at = [], git_("rev-parse", ref).strip()
+    while at in commits:
+        line.append(at)
+        at = (commits[at][1] or [""])[0]
+    PR, step = len(line), {}
+    for n in reversed(range(PR)):
+        todo = [line[n]]
+        while todo:
+            c = todo.pop()
+            if c in commits and c not in step:
+                step[c] = n
+                todo += commits[c][1]
+    find = lambda start_: PR if any(c.startswith(start_) for c in own) else \
+        next((step[c] for c in step if c.startswith(start_)), None)
+    numbers = {}
+    for c, (_, _, text) in commits.items():
+        if c in step and (m := re.match(r"Merge pull request #(\d+) ", text)
+                          or re.search(r"\(#(\d+)\)[ \t]*$", text.partition("\n")[0])):
+            numbers.setdefault(m[1], set()).add(step[c])
+    if inside:
+        numbers[str(pull.get("number") or "")] = {PR}
+    takes, taken, undone = {}, {}, set()  # {step: the older ones it says it reverts}, and the other way round
+    for c, (_, _, text) in commits.items():
+        n = step.get(c)
+        if n is None or c in undone:
+            continue
+        hits = set()
+        for u in re.findall(r"(?i)(?<![\w-])reverts commit ([0-9a-f]{7,40})", text):
+            hits.add(find(u))
+            undone |= {x for x in commits if x.startswith(u) and step.get(x) == n}  # within one PR
         for number in re.findall(rf"(?im)^reverts (?:{re.escape(repo)})?#(\d+)\b", text):
-            said += numbers.get(number, [])
-        for u in list(said):  # a merge is undone with what it brought
-            said += git_shared(repo_dir, "rev-list", f"{u}^1..{u}").stdout.split()
-        if said:
-            reverts.append((commit, said))
-    hit = lambda commits, said: any(c.startswith(u) for c in commits for u in said)
-    chain, last = set(own), ""  # the PR, what reverts it, what reverts that, and the newest of them
-    for commit, said in reversed(reverts):
-        if hit(chain, said):
-            chain.add(commit)
-            last = commit
-    paths = [p for p in git_("diff", "--name-only", "--no-renames", "-z", before, sha).split("\0") if p]
-    place = {commit: n for n, (commit, _) in enumerate(since)}
-    told = min((n for commit, n in place.items() if commit[:12] in known), default=0)  # what is before it is newer
-    again = lambda said: any(n < told and hit([c], said) and set(paths) & set(
-        git_("diff", "--name-only", "--no-renames", "-z", f"{c}^1", c).split("\0")) for c, n in place.items())
-    undone = []
-    for commit, said in reverts:
-        if hit([commit], undone):
-            continue  # a revert that was reverted itself
-        undone += said
-        if hit(own, said) and last[:12] not in known:
-            return f"{commit[:12]} says so", last[:12]
-        if place[commit] < told and again(said):
-            return f"{commit[:12]} takes back what came after the first revert", commit[:12]
+            hits |= numbers.get(number, set())
+        for u in hits - {None}:
+            if u > n:
+                takes.setdefault(n, set()).add(u)
+                taken.setdefault(u, set()).add(n)
+
+    @functools.lru_cache(maxsize=None)
+    def stands(u, newest):
+        """Whether step u is in force as the texts say, seen from the step `newest`: a revert may be reverted itself."""
+        return not any(stands(n, newest) for n in taken.get(u, ()) if n >= newest)
+
+    def takers(u):
+        return {n for t in taken.get(u, ()) for n in {t, *takers(t)}}
+
+    seen = PR  # the newest step the person saw
+    if yes:
+        when = datetime.datetime.fromisoformat(yes.replace("Z", "+00:00")).timestamp()
+        seen = next((n for n in range(PR) if commits[line[n]][0] <= when), PR)
+    paths_of = lambda u: (before, sha) if u == PR else (f"{line[u]}^1", line[u])
     named = lambda some: ("--", *(f":(top,literal){p}" for p in some))
-    same = lambda some: git_shared(repo_dir, "diff", "--quiet", before, ref, *named(some)).returncode == 0
-    if paths and all(same(paths[n:n + 200]) for n in range(0, len(paths), 200)):
-        new = git_("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", before, sha).split("\0")
-        moved = git_("diff", "--name-status", "-M", "--diff-filter=R", "-z", sha, ref).split("\0")[1::3]
-        if set(paths) <= set(new) and set(paths) <= set(moved):
-            return "", ""  # it only added files, and they all have other names now
-        commit = git_("log", "-1", "--format=%H", ref, *named(paths[:200])).strip()[:12]
-        if commit not in known:
-            return "every file it changed is as it was before", commit
+    changed = functools.lru_cache(maxsize=None)(lambda u: tuple(
+        p for p in git_("diff", "--name-only", "--no-renames", "-z", *paths_of(u)).split("\0") if p))
+
+    def back(u, there):
+        """Whether every file that step u changed is there as it was before u."""
+        paths, (old, _) = changed(u), paths_of(u)
+        return bool(paths) and all(git_shared(repo_dir, "diff", "--quiet", old, there, *named(paths[n:n + 200])).returncode == 0
+                                   for n in range(0, len(paths), 200))
+
+    def moved(u):
+        """Whether it only added files, and they all have other names now."""
+        old, new = paths_of(u)
+        added = git_("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", old, new).split("\0")
+        names = git_("diff", "--name-status", "-M", "--diff-filter=R", "-z", new, ref).split("\0")[1::3]
+        return set(changed(u)) <= set(added) and set(changed(u)) <= set(names)
+
+    told = {find(k) for k in known if k != "gone"} - {None}
+    units = [PR] if inside else []
+    if seen < PR:
+        first = [n for n in {*told, *takers(PR)} if n >= seen]
+        if not inside or not first and back(PR, line[seen]):
+            first = [PR]
+        if first:
+            units += [n for n in range(seen, max(first)) if n not in takes and n not in told]
+    for u in units:
+        if stands(u, seen) and not stands(u, 0) and (n := min(takers(u))) not in told:
+            return (f"{line[n][:12]} says so" if u == PR else
+                    f"{line[n][:12]} takes back {line[u][:12]}, which was there at the last `confirmed:`"), line[n][:12]
+    for u in units[:200]:
+        if back(u, ref) and (seen == PR or not back(u, line[seen])) and not moved(u):
+            n = step.get(git_("log", "-1", "--format=%H", ref, *named(changed(u)[:200])).strip(), 0)
+            if n not in told:
+                return (f"every file {'it' if u == PR else line[u][:12]} changed is as it was before"), line[n][:12]
     return "", ""
 
 

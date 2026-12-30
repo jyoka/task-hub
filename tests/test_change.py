@@ -177,6 +177,8 @@ class ChangeCase(unittest.TestCase):
         self.edit_db(lambda db: db["issues"][number]["comments"].append(
             {"body": text, "author": {"login": who}, "user": {"login": who, "type": "User"}, "viewerDidAuthor": False,
              "createdAt": at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        if "confirmed" in text:  # it is about the commits of before; both have whole seconds
+            time.sleep(1.01 - time.time() % 1)
 
     def start(self, body=CONTRACT, number=None):
         """The contract, started; its number and {part: card number}."""
@@ -2602,6 +2604,134 @@ class RemovalTest(ChangeCase):
         self.move(c, "Done")
         self.look(2)
         self.assertEqual((self.gh()["issues"][n]["state"], self.marks(n, "gone")), ("OPEN", []))
+
+    def confirmed(self, files, message="Read both forms, second try"):
+        """The fix was reverted, done again with these files, and the owner said yes."""
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+        self.commit("mate/pay", files, message)
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        return n, cards
+
+    SECOND_TRY = {"refund.py": READS_BOTH, "test/test_both.py": BOTH_TEST}
+
+    def reverts(self, *whats):
+        git = self.seed()
+        for what in whats:
+            git("revert", "--no-edit", what)
+        git("push", "-q", "origin", "main")
+
+    def test_a_second_try_in_other_files_reverted_with_gits_words(self):
+        n, _ = self.confirmed({"amounts.py": READS_BOTH, "test/test_amounts.py": BOTH_TEST.replace("refund import", "amounts import")})
+        self.reverts("HEAD")
+        self.assertIn("reverted since", self.task("change", "clean", n, "--unused", "x", code=1))
+
+    def test_a_second_try_that_is_back_again_counts(self):
+        n, _ = self.confirmed(self.SECOND_TRY)
+        self.reverts("HEAD", "HEAD")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_other_work_on_the_file_reverted(self):
+        n, _ = self.confirmed(self.SECOND_TRY)
+        self.commit("mate/pay", {"refund.py": READS_BOTH + "# a log line\n"}, "log more")
+        self.reverts("HEAD")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_one_yes_is_enough_for_one_revert(self):
+        """Merge commits with GitHub's `Pull request title and description`."""
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        pr = self.pr_of(cards["B mate/pay"])
+        git = self.seed()
+        git("checkout", "-qb", "revert-1")
+        git("revert", "--no-edit", "-m", "1", pr["merge_sha"])
+        git("checkout", "-q", "main")
+        git("merge", "-q", "--no-ff", "-m", f"Merge pull request #901 from mate/revert-1\n\nRevert \"x\"\n\nReverts mate/pay#{pr['url'].rsplit('/', 1)[1]}", "revert-1")
+        git("push", "-q", "origin", "main")
+        self.task("change", "clean", n, "--unused", "x", code=1)
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def fails_once(self, match):
+        gh, real = self.root / "gh", self.root / "gh-real"
+        gh.rename(real)
+        gh.write_text(f'#!/bin/sh\ncase "$*" in *"{match}"*) if [ -e "{self.root}/armed" ] && mkdir "{self.root}/failed" 2>/dev/null; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi;; esac\nexec "{real}" "$@"\n')
+        gh.chmod(0o755)
+
+    def ends(self, match):
+        n, cards, c = self.cleaning()
+        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.look()
+        self.by_github(c)
+        self.fails_once(match.format(n=n))
+        (self.root / "armed").write_text("")
+        out = self.look(3)
+        self.assertTrue((self.root / "failed").exists())
+        self.assertEqual((self.gh()["issues"][n]["state"], len(self.marks(n, "gone"))), ("CLOSED", 0), out)
+
+    def test_a_partner_that_cannot_be_read_for_a_moment(self):
+        self.ends("repos/mate/pay/pulls")
+
+    def test_a_contract_that_cannot_be_read_for_a_moment(self):
+        self.ends("issue view {n}")
+
+    def test_the_same_when_task_hub_moved_the_card(self):
+        n, cards, c = self.cleaning()
+        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.look()
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(c)["url"], "--merge"], env=self.env, check=True)
+        # its first read of a partner in that check is change_removed's
+        self.fails_once("repos/mate/pay/pulls")
+        (self.root / "armed").write_text("")
+        out = self.look(3)
+        self.assertTrue((self.root / "failed").exists())
+        self.assertEqual((self.gh()["issues"][n]["state"], len(self.marks(n, "gone"))), ("CLOSED", 0), out)
+
+    def test_the_contract_read_fails_when_task_hub_moves_the_card(self):
+        n, cards, c = self.cleaning()
+        self.env["TASK_CHANGE_REMOVAL_SECOND_TRYS"] = "600"
+        self.look()
+        subprocess.run([str(self.root / "gh"), "pr", "merge", self.pr_of(c)["url"], "--merge"], env=self.env, check=True)
+        self.fails_once(f"issue view {n} ")
+        (self.root / "armed").write_text("")
+        out = self.look(3)
+        self.assertTrue((self.root / "failed").exists())
+        self.assertEqual((self.status(c), self.gh()["issues"][n]["state"]), ("Done", "CLOSED"), out)
+
+    def test_a_revert_and_a_second_try_that_nobody_looked_at_before_the_yes(self):
+        n, cards = self.overlap("B mate/pay", "B mate/report")
+        self.revert("mate/pay", cards["B mate/pay"], 'Revert "x"\n\nThis reverts commit {sha}, reversing\nchanges')
+        self.commit("mate/pay", {"amounts.py": READS_BOTH}, "second try")
+        self.says(n, "tanaka", "confirmed: mate/pay")
+        self.task("change", "clean", n, "--unused", "x")
+        self.reverts("HEAD")
+        self.task("change", "clean", n, "--unused", "x", code=1)
+
+    def test_a_second_try_in_other_files_deleted_without_a_word(self):
+        n, _ = self.confirmed({"amounts.py": READS_BOTH})
+        self.commit("mate/pay", {"other.txt": "1\n"}, "something else")
+        self.task("change", "clean", n, "--unused", "x")
+        self.commit("mate/pay", {"amounts.py": None}, "tidy up")
+        self.task("change", "clean", n, "--unused", "x", code=1)
+
+    def test_the_first_fix_put_back_after_a_yes_is_fine(self):
+        """The revert was before the yes; that it is reverted itself is no loss."""
+        n, _ = self.confirmed({"amounts.py": READS_BOTH})
+        self.reverts("HEAD~1")
+        self.task("change", "clean", n, "--unused", "x")
+
+    def test_a_contract_that_stays_unreadable_is_given_up_after_a_day(self):
+        n, cards, c = self.cleaning()
+        self.by_github(c)
+        self.edit_db(lambda db: db.update(broken_repos=["mate/pay"]))
+        self.look(2)
+        self.assertEqual((self.gh()["issues"][n]["state"], self.marks(n, "gone")), ("OPEN", []))
+        f = self.root / ".local/state/task-hub/change-ended.json"
+        left = json.loads(f.read_text())
+        left[c]["since"] -= 90000
+        f.write_text(json.dumps(left))
+        self.look(2)
+        self.assertEqual((self.gh()["issues"][n]["state"], len(self.marks(n, "gone")), json.loads(f.read_text())), ("OPEN", 1, {}))
 
 
 if __name__ == "__main__":
