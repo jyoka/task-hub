@@ -1,5 +1,6 @@
 # The tests of macos.yml through tests/fast.py on four Macs side by side (docs/fast-tests.md). Beside macos.yml, not
-# instead of it: nothing waits for this one, and the branch rules and the merge queue still wait for `macos / test`.
+# instead of it: `macos / test` stays the required one. A merge queue with [merge] checks = all waits for this one too
+# on a pull request that runs it. Run it by hand on a branch, not on main: the queue reads main's runs after a merge.
 # On a pull request it runs only when the fast runner itself changes: GitHub gives this account five Macs at a time.
 name: macos-fast
 on:
@@ -25,8 +26,8 @@ defaults:
   run:
     shell: bash  # includes pipefail, so tee never hides a test failure
 concurrency:
-  group: macos-fast-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: macos-fast-${{ github.event.pull_request.number || 'by-hand' }}  # one run by hand at a time: it takes four Macs
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   ROUNDS: ${{ inputs.rounds || '1' }}
   SEED: ${{ inputs.seed }}
@@ -130,7 +131,6 @@ jobs:
   linux-trial:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,7 +144,8 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.com
           python3 tests/ci/probe.py | tee evidence/probe-linux.json
-          python3 tests/fast.py -j 8 test_task. --without test_durable_runner_ --json evidence/linux.json 2>&1 | tee evidence/python-linux.log
+          python3 tests/fast.py -j 8 test_task. --without test_durable_runner_ --json evidence/linux.json 2>&1 | tee evidence/python-linux.log \
+            || echo "::notice::some of the board's tests fail on Linux: see the log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -152,7 +153,8 @@ jobs:
           path: evidence/
           retention-days: 14
 
-  # one answer for the four Macs: every test ran, on exactly one of them, and no more were skipped than on macos.yml
+  # one answer for the four Macs: every test ran, on exactly one of them, and none was skipped but
+  # for a reason that macos.yml skips it for too
   result:
     needs: [python, rust-and-node]
     if: always()
@@ -168,7 +170,9 @@ jobs:
           merge-multiple: true
           path: evidence
       - name: Every test ran once, and none was skipped that was not before
-        run: python3 tests/fast.py --check --skips 74 evidence/part-*.json
+        run: >-
+          python3 tests/fast.py --check evidence/part-*.json --may-skip
+          '^(Windows (on x64 )?only|changes the user PATH and Task Scheduler|no Rex Server|ACLs as|needs a sandbox user|\[sandbox\])'
       - name: Every job passed
         if: always()
         env:

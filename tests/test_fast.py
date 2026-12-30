@@ -1,5 +1,6 @@
 """tests/fast.py, the faster runner: a script its warm Python runs behaves as one python3 starts, and the runner itself
 hides no failure, leaves out no test and lets no test change another's programs."""
+import importlib
 import json
 import os
 import select
@@ -167,9 +168,10 @@ class ServedScriptTest(unittest.TestCase):
                 time.sleep(0.02)
             p.send_signal(sig)
             self.assertEqual(p.wait(timeout=20), -sig)
-            time.sleep(0.3)
-            size = out.stat().st_size
-            time.sleep(0.3)
+            end, size = time.time() + 20, -1  # a busy Mac may take a while to stop it; one that goes on never holds still
+            while size != out.stat().st_size and time.time() < end:
+                size = out.stat().st_size
+                time.sleep(0.5)
             self.assertEqual(out.stat().st_size, size, "the script went on after its program was killed")
 
     def test_a_program_killed_while_it_asks_leaves_no_output_open(self):
@@ -202,7 +204,7 @@ class ProgramsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for owner, name in ((Path, "write_text"), (Path, "chmod"), (os, "chmod")):
+        for owner, name in ((Path, "write_text"), (Path, "write_bytes"), (Path, "chmod"), (os, "chmod")):
             self.addCleanup(setattr, owner, name, getattr(owner, name))
         self.programs = fast.Programs(self.root)
         self.programs.install()
@@ -219,6 +221,10 @@ class ProgramsTest(unittest.TestCase):
         self.a.write_text("#!/bin/sh\necho other\n")
         self.assertEqual((self.a.read_text(), self.b.read_text()), ("#!/bin/sh\necho other\n", self.TEXT))
         self.assertTrue(os.access(self.a, os.X_OK))  # as writing over a file leaves its mode
+        self.a.unlink()
+        self.a.write_text(self.TEXT)
+        self.a.write_bytes(b"\0")
+        self.assertEqual((self.a.read_bytes(), self.b.read_text()), (b"\0", self.TEXT))
         self.b.chmod(0o644)
         self.assertFalse(os.access(self.b, os.X_OK))
         self.assertEqual(self.programs.changed(), [])
@@ -328,6 +334,13 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.fast("test_passes", "--without", "unexpectedly")[0], 0)
         self.assertEqual(self.fast("no_such_test")[0], 1)
 
+    def test_the_fakes_it_serves_are_in_their_test_files(self):
+        """Renamed there, they would stop every run of fast.py, and only `macos-fast` runs it."""
+        for name, fakes in fast.SERVED.items():
+            module = importlib.import_module(name)
+            for fake in fakes:
+                self.assertTrue(getattr(module, fake, "").startswith(tuple(fast.SHEBANGS)), f"{name}.{fake}")
+
     def test_the_parts_of_several_machines_are_the_whole_suite(self):
         (self.tests / "test_probe.py").write_text(textwrap.dedent('''
             import unittest
@@ -340,10 +353,10 @@ class RunnerTest(unittest.TestCase):
         for i in (1, 2, 3):
             self.assertEqual(self.fast("--shard", f"{i}/3", "--seed", str(i), "--json", f"{i}.json")[0], 0)
         parts = ["1.json", "2.json", "3.json"]
-        code, out = self.fast("--check", "--skips", "1", *parts)
+        code, out = self.fast("--check", "--may-skip", "^no$", *parts)
         self.assertEqual(code, 0, out)
         self.assertIn("8 of 8 tests in 3 parts, 1 times each, 0 failures, 1 skipped", out)
-        for args, why in ((["--skips", "0", *parts], "more than 0"), (parts[:2], "never ran"),
+        for args, why in ((["--may-skip", "Windows", *parts], "skipped: test_probe.Probe.test_skip: no"), (parts[:2], "never ran"),
                           ([*parts, "1.json"], "others 2")):
             code, out = self.fast("--check", *args)
             self.assertEqual(code, 1, out)

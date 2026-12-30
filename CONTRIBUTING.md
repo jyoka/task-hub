@@ -114,7 +114,7 @@ GitHub Actions の `macos` は `-j 4` で動かします。手元の既定の 2 
 - 名前を渡すと、その文字を含むテストだけを動かします(例: `python3 tests/run.py test_task`)。このときは待ちません
 
 同じテストを少ない CPU で動かす `python3 tests/fast.py` もあります(試し中)。指定のしかたは `run.py` と同じです。
-必須のチェックは、今も `run.py` を使う `macos / test` です。`fast.py` は `macos-fast` で動き、どのチェックも待ちません。
+必須のチェックは、今も `run.py` を使う `macos / test` です。`fast.py` は `macos-fast` で動きます。必須ではありません。
 仕組み、測った数字、まだ届いていない所は [docs/fast-tests.md](docs/fast-tests.md) にあります。
 
 - 新しい偽物を足すときは、`#!/usr/bin/env python3` で始めます。温めた Python で動かしてよいもの(すぐ終わり、テストが kill や `ps` で見ないもの)だけを、

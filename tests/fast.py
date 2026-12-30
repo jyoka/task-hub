@@ -23,7 +23,7 @@ Without a name it runs all the tests, and waits while another full run (run.py's
 --without  leave out the tests whose id contains this (may be repeated), for the machine that runs them instead
 --limit    how many seconds one test may take
 --check    add up the --json files of several machines instead of running: fails unless every test ran exactly once, as
-           often as the others, and no more were skipped than --skips
+           often as the others, and none was skipped for a reason --may-skip does not match
 --seed     shuffle the order with this seed, to find tests that depend on it
 --repeat   run the chosen tests this many times
 --json     also write each test's result and time to this file
@@ -38,7 +38,7 @@ import itertools
 import json
 import os
 import random
-import resource
+import re
 import select
 import shutil
 import signal
@@ -177,7 +177,7 @@ class Programs:
     def __init__(self, folder):
         self.folder = Path(folder) / "programs"
         self.folder.mkdir()
-        self.write_text, self.chmod = Path.write_text, os.chmod
+        self.write_text, self.write_bytes, self.chmod = Path.write_text, Path.write_bytes, os.chmod
 
     def link(self, path, text):
         kept = self.folder / hashlib.sha256(text.encode()).hexdigest()
@@ -205,7 +205,7 @@ class Programs:
         """A copy in the link's place."""
         text = Path(path).read_bytes()
         os.unlink(path)
-        Path(path).write_bytes(text)
+        self.write_bytes(Path(path), text)
         self.chmod(path, self.MODE)
 
     def install(self):
@@ -223,12 +223,17 @@ class Programs:
                     pass  # another disk, no such folder: the real one says what is wrong
             return self.write_text(path, data, *args, **kw)
 
+        def write_bytes(path, data):
+            if self.shared(path):
+                self.own(path)
+            return self.write_bytes(path, data)
+
         def chmod(path, mode, **kw):
             if mode != self.MODE and self.shared(path):
                 self.own(path)
             return self.chmod(path, mode, **kw)
 
-        Path.write_text, os.chmod = write_text, chmod
+        Path.write_text, Path.write_bytes, os.chmod = write_text, write_bytes, chmod
         Path.chmod = lambda path, mode, **kw: os.chmod(path, mode, **kw)
 
     def changed(self):
@@ -518,15 +523,16 @@ def choose(ids, names=(), without=(), shard=None):
     return wanted
 
 
-def check(files, skips):
-    """Whether the parts that several machines ran are the whole suite: nothing left out, nothing more skipped."""
-    ran, failed, skipped = collections.Counter(), [], set()
+def check(files, may_skip):
+    """Whether the parts that several machines ran are the whole suite: nothing left out, and nothing
+    skipped but for a reason that may_skip matches: a count would be out of date with every new Windows test."""
+    ran, failed, skipped = collections.Counter(), [], {}
     for f in files:
         for t in json.loads(Path(f).read_text())["tests"]:
             ran[t["id"]] += 1
             failed += [t["id"]] * t["failed"]
             if t["skipped"]:
-                skipped.add(t["id"])
+                skipped[t["id"]] = "; ".join(t["skipped"])
     os.chdir(TESTS)
     sys.path.insert(0, str(TESTS))
     every = {t.id() for t in tests_of(unittest.defaultTestLoader.discover(str(TESTS)))}
@@ -534,8 +540,8 @@ def check(files, skips):
     wrong = ([f"never ran: {i}" for i in sorted(every - set(ran))] + [f"not in tests/: {i}" for i in sorted(set(ran) - every)]
              + [f"ran {ran[i]} times, others {often}: {i}" for i in sorted(ran) if ran[i] != often]
              + [f"failed: {i}" for i in failed])
-    if skips is not None and len(skipped) > skips:
-        wrong += [f"{len(skipped)} skipped, more than {skips}:"] + [f"skipped: {i}" for i in sorted(skipped)]
+    if may_skip is not None:
+        wrong += [f"skipped: {i}: {why}" for i, why in sorted(skipped.items()) if not re.search(may_skip, why)]
     print(*wrong, f"{len(ran)} of {len(every)} tests in {len(files)} parts, {often} times each, {len(failed)} failures, "
           f"{len(skipped)} skipped", sep="\n")
     return 1 if wrong else 0
@@ -592,11 +598,11 @@ def main(argv):
     p.add_argument("--without", action="append", default=[])
     p.add_argument("--limit", type=float, default=TEST_SECONDS)
     p.add_argument("--check", action="store_true")
-    p.add_argument("--skips", type=int)
+    p.add_argument("--may-skip", metavar="REGEX")
     p.add_argument("names", nargs="*")
     o = p.parse_args(argv)
     if o.check:
-        return check(o.names, o.skips)
+        return check(o.names, o.may_skip)
     o.json = o.json and os.path.abspath(o.json)
     if os.name == "nt":
         sys.exit("tests/fast.py needs fork, which Windows has not: use tests/run.py")
@@ -683,6 +689,7 @@ def report(wanted, results, o, began, ready, stop):
     seed = f", seed {o.seed}" if o.seed is not None else ""
     took = time.time() - began
     stop()  # now, so that what it used is counted
+    import resource  # not at the top: Windows has none, and must get as far as `use tests/run.py`
     used = resource.getrusage(resource.RUSAGE_CHILDREN)
     print(f"CPU: {used.ru_utime + used.ru_stime:.0f}s, before the first test: {ready:.1f}s")
     print(f"{len(wanted)} tests, {len(failed)} failed, {skipped} skipped, {took:.0f}s with {o.j} jobs{seed}")

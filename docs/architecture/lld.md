@@ -1756,7 +1756,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
   ハードリンクにし(macOS の検査を 1 回にする)、終わりに中身を照合する。`git_first` はボードのテストだけに、xcrun を通さない git を
   見せる。全部のテストのロックは `run.py` と同じものを取る。費用の内訳と届いていない所は [fast-tests.md](../fast-tests.md)
 - `.github/workflows/macos-fast.yml`: `fast.py` を Mac 4 台で動かす。`result` が `fast.py --check` で、全部のテストが 1 回ずつ動き、
-  skip が 74 件より増えていないことを確かめる。必須ではない
+  決めた理由(Windows、Linux、Rex のない Mac)のほかで飛ばしたテストがないことを確かめる。必須ではない
 - `tests/faults.py`: `run.py` と `fast.py` の見つける力を比べる。`score` は種から作った隠した不具合、`past` は `tests/past_bugs.json` の
   過去の不具合を、`/tmp` の使い捨ての clone に入れて動かす。macOS では `sandbox-exec` の中で動かす。テストではない
 - `tests/bench.py`: 弱い PC 向けの計測。使い捨ての HOME と偽物の `gh` で、1 度に 1 プロセスずつ動かす([benchmark.md](../benchmark.md))。テストではない
