@@ -12,6 +12,8 @@ task-rs's and the docs tests for task-rs alone.
   macos.yml does, in its order, and never passes without a tool it needs.
 - The release workflow attaches the board extension's VSIX and the Mac task-gpui binary to each published release
   (docs/release.md), with its actions pinned to a commit, as a workflow that can write should.
+- The task-rs-linux workflow tests the static Linux binary of task-rs and attaches it to a published task-rs-v*
+  pre-release only, under the name rust/README.md downloads (test_task_rs.ReadmeTest reads that file).
 - The workflows keep the jobs the branch rules and the merge queue wait for (macos test, windows test and
   standard-user): never skipped as a whole, never left out by a path filter, and each step runs on the changes STEPS
   says.
@@ -513,6 +515,48 @@ class ReleaseWorkflowTest(unittest.TestCase):
             if "cargo build" in s or "upload" in s:
                 with self.subTest(s.split("\n", 1)[0]):
                     self.assertIn("env.SKIP != 'true'", s)
+
+
+class TaskRsLinuxWorkflowTest(unittest.TestCase):
+    """.github/workflows/task-rs-linux.yml: task-rs for Linux on its own pre-releases (rust/README.md, docs/release.md)."""
+    text = (WORKFLOWS / "task-rs-linux.yml").read_text(encoding="utf-8")
+    BIN = "task-rs-x86_64-unknown-linux-musl"
+
+    def steps(self, job):
+        return "\n".join(jobs("task-rs-linux.yml")[job]).split("\n      - ")[1:]
+
+    def test_it_runs_on_a_task_rs_change_and_never_on_main(self):
+        on = self.text.split("\njobs:\n", 1)[0]
+        self.assertIn('paths: ["rust/**", "tests/test_task_rs.py", ".github/workflows/task-rs-linux.yml"]', on)
+        self.assertNotIn("push:", on)
+        # the merge queue reads main's runs: one by hand on main does nothing. Nor does a release of task-hub itself
+        self.assertIn("    if: github.ref != 'refs/heads/main' && (github.event_name != 'release' || "
+                      "startsWith(github.ref, 'refs/tags/task-rs-v'))", jobs("task-rs-linux.yml")["build"])
+
+    def test_the_binary_is_static_and_is_the_one_the_tests_run(self):
+        self.assertIn(f"  BIN: {self.BIN}\n", self.text)
+        self.assertIn("  TARGET: x86_64-unknown-linux-musl\n", self.text)
+        self.assertIn("RUSTFLAGS: -C target-feature=+crt-static", self.text)
+        steps = self.steps("build")
+        [build] = [i for i, s in enumerate(steps) if "cargo build" in s]
+        [static] = [i for i, s in enumerate(steps) if "readelf" in s]
+        [terminal] = [i for i, s in enumerate(steps) if "tests/run.py" in s]
+        self.assertLess(build, static)
+        self.assertLess(static, terminal)
+        self.assertIn('TASK_RS_BIN="$PWD/$BIN" python3 tests/run.py -j 4 test_task_rs.', steps[terminal])
+
+    def test_only_a_task_rs_tag_gets_it_after_the_tests(self):
+        attach = jobs("task-rs-linux.yml")["attach"]
+        self.assertTrue(any(line.startswith("    needs: build") for line in attach))
+        self.assertIn("    if: startsWith(github.ref, 'refs/tags/task-rs-v')", attach)
+        self.assertIn('gh release upload "$GITHUB_REF_NAME" "$BIN" --clobber', "\n".join(attach))
+        self.assertRegex(self.text, r"\npermissions:\n  contents: read\n")  # write only for the job that uploads
+        self.assertEqual(self.text.count("contents: write"), 1)
+        self.assertIn("contents: write", "\n".join(attach))
+        for u in re.findall(r"uses: (\S+)", self.text):
+            with self.subTest(u):
+                self.assertRegex(u, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+
 
 if __name__ == "__main__":
     unittest.main()

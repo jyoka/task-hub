@@ -81,6 +81,74 @@ task-hub の変更は、1 コミットごとではなく 1 リリースごとに
                                                          # task-gpui-aarch64-apple-darwin があること
    ```
 
+## task-rs を出す(実験)
+
+task-rs(`rust/`)は、task-hub とは別の版とタグ(`task-rs-v<版>`)の pre-release で配ります。`task update` は入れません。
+付けるバイナリは 2 つです。
+
+| バイナリ | 対象 | 作る人 |
+|---|---|---|
+| `task-rs-aarch64-apple-darwin` | Apple シリコンの Mac | 持ち主が手で作る |
+| `task-rs-x86_64-unknown-linux-musl` | Linux x86-64 | GitHub Actions の `task-rs-linux`(`.github/workflows/task-rs-linux.yml`) |
+
+1. **版を上げる PR を出して、マージします。** `rust/Cargo.toml`、`rust/Cargo.lock`、`rust/README.md`(Mac の入れ方のタグと、
+   `hello` の行の版)を直します。`rust/` が変わるので、PR で `task-rs-linux` が動きます。緑であることを確かめます。
+2. **main の CI が緑になり、マージキューがそのマージを見終わるまで待ちます。** タグも公開もその後です。マージキューは、
+   マージしたコミットの実行を全部読み、新しく赤くなったものがあれば取り消しの PR を作ってキューを止めます。公開で動く `release` と
+   `task-rs-linux` も同じコミットの実行に入るので、見ている間に落ちると、版を上げた PR を取り消す PR ができます。
+
+   ```
+   git fetch origin
+   sha=$(git rev-parse origin/main)                       # タグを付けるコミット
+   git show "$sha:rust/Cargo.toml" | grep '^version'      # 新しい版が出ること
+   gh run list -R jyoka/task-hub --commit "$sha" --json workflowName,status,conclusion
+                                                          # macos と windows があり、全部 completed で success か skipped
+   python3 -m json.tool ~/.local/state/task-hub/merge-queue.json
+                                                          # 親のマシンで。watch に、sha がこのコミットのものと、空のものがないこと
+   ```
+
+   緑になっても、`watch` から消えるのは `task watch` の次の確認のときです。残っていれば待ちます。キューを使わずに
+   マージしたときは `watch` に入りません。`macos` が cancelled なら、次のマージの実行に替わっています。`git fetch` から
+   やり直し、新しい main のコミットで確かめます。
+3. **Mac 用のバイナリを作ります。** 2 で確かめたコミットで、Apple シリコンの Mac で作ります。
+
+   ```
+   (cd rust && cargo build --release --locked)
+   cp rust/target/release/task-rs task-rs-aarch64-apple-darwin
+   ```
+
+4. **タグと pre-release を作ります。** タグの版と `rust/Cargo.toml` の版は一致させます。違うと `task-rs-linux` が失敗し、
+   Linux 用は付きません。
+
+   ```
+   git tag -a task-rs-v0.4.5 -m "task-rs v0.4.5" <2 で確かめたコミット>
+   git push origin task-rs-v0.4.5
+   gh release create task-rs-v0.4.5 -R jyoka/task-hub --verify-tag --prerelease \
+     --title "task-rs v0.4.5 (実験)" --notes-file notes.md task-rs-aarch64-apple-darwin
+   ```
+
+   `--prerelease` は必ず付けます。付けないと、task-hub の最新のリリースとして出ます。
+5. **Linux 用が付くのを待ちます。** 公開すると `task-rs-linux` がタグのコードから作り、テストが通ったものだけを付けます。
+   Mac 用のバイナリには触りません。
+
+   ```
+   gh release view task-rs-v0.4.5 -R jyoka/task-hub --json assets -q '.assets[].name'    # 2 つ出ること
+   ```
+
+`task-rs-linux` が失敗したら、その実行の画面で Re-run failed jobs を押します。手で走らせるときは、`--ref` にタグを渡します。
+
+```
+gh workflow run task-rs-linux.yml -R jyoka/task-hub --ref task-rs-v0.4.5    # 作って、テストして、付ける
+gh workflow run task-rs-linux.yml -R jyoka/task-hub --ref <ブランチ>          # 作って、テストするだけ。artifact に残る
+```
+
+- **`--ref` を省かないでください。** 省くと main で動きます。マージキューは main の実行の結果を読むためです。`task-rs-linux` は
+  main では何もせずに飛ばしますが、ほかの workflow はそうではありません。
+- `task-rs-v0.4.4` までのタグには、この workflow がありません。前の版には Linux 用を付けられないので、次の版から付きます。
+- 公開すると `release` も動きます。`task-rs-v*` は task-hub のリリースのタグの形でないので、何も付けずに失敗します
+  (v0.4.0 は failure、v0.4.1 から v0.4.4 は途中で cancelled)。task-rs の配布には影響しません。ただし、マージキューが
+  そのコミットを見ている間に失敗すると、取り消しの PR ができます。手順 2 で待つのはこのためです。
+
 ## Windows を本物のボードで確かめる
 
 Windows の PC を借りなくても、GitHub Actions の Windows で、本物の GitHub のボードのカードを 1 枚、PR まで進められます
