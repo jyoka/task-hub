@@ -120,8 +120,11 @@ exit "$code"
 
 
 def build():
-    """The task-rs binary, built once per process (cargo is quick when nothing changed)."""
+    """The task-rs binary, built once per process (cargo is quick when nothing changed), or the one TASK_RS_BIN names:
+    task-rs-linux.yml tests the file it attaches to a release."""
     global _built
+    if _built is None and os.environ.get("TASK_RS_BIN"):
+        _built = Path(os.environ["TASK_RS_BIN"]).resolve(strict=True)
     if _built is None:
         env = {**os.environ, "CARGO_TARGET_DIR": str(RUST / "target")}
         r = subprocess.run(["cargo", "build", "--locked", "--quiet"], cwd=RUST, env=env, capture_output=True,
@@ -1616,6 +1619,25 @@ class ActionsTest(DecisionViewCase):
         self.assertIn("\x1b[?1000l", self.out[self.mark:])
         self.assertEqual(self.quit(), 0)
 
+    def test_b_opens_the_browser_with_the_systems_opener_and_says_when_there_is_none(self):
+        # Linux without xdg-utils, say. The PATH of the tests has no opener until one is made
+        url = "https://github.com/someone/tasks/issues/5"
+        self.start()
+        self.press("b")
+        self.wait_screen(f"cannot open {url}: ", self.status)
+        name, other = ("open", "xdg-open") if sys.platform == "darwin" else ("xdg-open", "open")
+        for opener in (name, other):
+            fake = self.bin / opener
+            fake.write_text(f'#!/bin/sh\necho "{opener} $@" >> "{self.tmp}/opened"\n')
+            fake.chmod(0o755)
+        self.press("b")
+        self.wait_screen(f"opened {url}", self.status)
+        opened, end = self.tmp / "opened", time.time() + 10
+        while not (opened.exists() and opened.read_text().endswith("\n")) and time.time() < end:
+            self.read(0.1)
+        self.assertEqual(opened.read_text(), f"{name} {url}\n")
+        self.assertEqual(self.quit(), 0)
+
     def test_a_paste_never_approves_and_never_opens_lazygit(self):
         self.run_file(5, self.worktree(5))
         self.install_fake()
@@ -3020,6 +3042,17 @@ class ClosedPipeTest(TuiCase):
                 self.assertEqual(r.returncode, code)  # a signal (the panic's abort) would be negative
                 if stream == "stderr":  # the note on stderr is lost, never the board on stdout
                     self.assertIn(b"counts: Backlog=0, Ready=1", r.stdout)
+
+
+class ReadmeTest(unittest.TestCase):
+    """rust/README.md, "Install the binary". Here, not next to the workflow's tests in test_ci: a rust-only PR runs this
+    file. Needs no cargo."""
+
+    def test_it_downloads_both_binaries_by_their_names(self):
+        readme = (RUST / "README.md").read_text(encoding="utf-8")
+        for name in ("task-rs-x86_64-unknown-linux-musl", "task-rs-aarch64-apple-darwin"):
+            with self.subTest(name):
+                self.assertIn(f"-R jyoka/task-hub -p '{name}' \\\n  -O ~/.local/bin/task-rs.new --clobber", readme)
 
 
 if __name__ == "__main__":
