@@ -602,6 +602,14 @@
    差し戻さないのは、変更のせいでない失敗(前から壊れている CI、付かない runner)があるためです。`slow` には今していることを
    道具の名前で添えます。コマンドはキーを含みうるので出しません。設定なしなのは決定事項 19 と同じ理由です。
    Claude Code が 30 秒ごとに出す「まだ動いている」の行は、watchdog の「出力」に数えません。数えると、固まったコマンドが止まりません。
+49. **1 つのボードを複数のマシンで使うとき、カードの担当は Project の `Runs on` 欄に持ち、始めてよいかは「書いてから読む」で決めます。**
+    各マシンは担当が自分のカードだけを始め、再開し、Blocked にします。マージやトリガーのようにボードで 1 回だけのことは、親の 1 台が行います。
+    担当を欄にするのは、スマートフォンからも見えて選べるためです。Project の欄には「まだ空なら書く」がないので、欄だけでは
+    取り合いを防げません。そこで、始めるマシンは、動かしているカードを先に GitHub へ書き、そのあとでほかのマシンの分を読みます。
+    どちらが先でも、片方が必ず相手を見ます。親も同じ形で 1 台にします。人がいつ何を変えても 2 台で動かないので、操作に決まりは
+    ありません。「自分のカードか」は `mine(t)`、「今の親か」は `leading()`、「信じてよい書き手か」は `trusted(login)` だけが決めます。
+    `[machine]` を書かなければ何も変わりません。自動の割り当てと、親の自動の交代は、まだありません
+    ([設計メモ](architecture/designs/multi-machine.md))。
 
 ### 1 タスクあたりの時間とトークンの上限(第 1 段階まで実装)
 
@@ -653,6 +661,7 @@ stateDiagram-v2
     WaitForMerge --> Ready: task send-back
     Ready --> Ready: task start --agent
     Ready --> InProgress: launch
+    InProgress --> Ready: given to another machine while it started
     Blocked --> InProgress: usage limit reset
     Ready --> Blocked: launch failed
     InProgress --> Blocked: setup failed, finish, run stopped
@@ -759,8 +768,18 @@ Python 3 の標準ライブラリだけを使い、あとは git、gh、そし�
   `[merge] queue = on` のときは、In review の PR が競合したことを `conflict` の出来事で知らせ、承認した PR は
   マージキューが競合を解いてからマージします(決定事項 26)。既定(オフ)では検知しません(GitHub の PR の画面で分かります)。
 - 実行中の情報はマシンごとです。あるマシンで In progress のカードを別のマシンの `task` が見ると、
-  「このマシンでは動いていない」として Blocked にします。1 つの Project は 1 台のマシンで使ってください。
-  トリガー([triggers.md](triggers.md))の記録もマシンごとなので、2 台の `task watch` は同じことにカードを 2 枚作ります。
+  「このマシンでは動いていない」として Blocked にします。トリガー([triggers.md](triggers.md))の記録もマシンごとなので、
+  2 台の `task watch` は同じことにカードを 2 枚作ります。2 台以上で使うときは、すべてのマシンに `[machine]` を書いてください
+  ([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine))。どちらも起きなくなります。
+- `[machine]` を使うときに残る制限です。
+  - v0.20.0 までの task-hub は `[machine]` を知らず、ほかのマシンのカードを Blocked にします。新しい版からは止められません。
+  - 動いている `task watch` は Project の欄を読み直しません。`[machine]` のないマシンは、`Runs on` 欄を作ったあとに再起動するまで
+    (またはそのマシンの `task list` などが欄を読むまで)、1 台のつもりで動きます。
+  - 担当のマシンが止まったままでも、ほかのマシンは引き取りません。人が担当を変えて Ready に移せば始まります。
+  - 親が止まっている間、マージ、トリガー、空のカードの開始は待ちます。ほかのマシンへ自動では替わりません。
+  - ほかのマシンで終わったカードは、このマシンでは通知しません。`task list` の待ち時間と理由も分かりません。
+  - 開始の数秒の間に担当を変えて戻すと、どちらのマシンも始めず、約 2 分後に Blocked になることがあります。
+  - 「書いた直後に読むと新しい値が返る」ことを前提にしています。本物の GitHub では未確認です。
 - Rex から外(スマートフォンなど)に出る通知はまだありません。`[notify] ntfy` を使います。Rex の表示役は Windows では使いません
   (Rex の Windows 版を確かめていないため)。
 - Rex のアプリの設定や、macOS の「通知」で Rex の通知を切っていると、Blocked と In review の通知がこの Mac に出ません。

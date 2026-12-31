@@ -133,7 +133,7 @@ iPad やもう 1 台の Mac からは、Rex で「task-hub が動いている Ma
 
 | しないこと | 理由 |
 |---|---|
-| 2 台目のマシンで `task watch` や引数なしの `task` を動かす | 1 つの Project は 1 台で使う決まりのため。2 台目は、1 台目で実行中のカードを Blocked にします([design.md](design.md#既知の制限)) |
+| `[machine]` を書かずに、2 台目のマシンで `task watch` や引数なしの `task` を動かす | 2 台目が、1 台目で実行中のカードを Blocked にするため。2 台で動かすなら、先に [setup.md の手順](setup.md#2-台以上で-1-つのボードを使うmachine)で設定します |
 | `rex run --host` で、task-hub を別のマシンで動かす | 上と同じで、2 台で動かすことになるため |
 
 この形は、カード #463 の調べものをもとにしています。結論は公開の Issue

@@ -125,7 +125,7 @@ agent = claude
 文書だけを変えた PR は、Goal と差分だけを読む軽い確かめにします。`light_review = off` なら全部を読むレビューにします
 ([詳しく](docs/task-format.md#docs-だけの変更の軽い確かめrunner-light_review))。
 PR のコメントは、あなたと `[comments] from` に書いた人の分だけがエージェントに渡ります([詳しく](docs/task-format.md#聞く人を決めるcomments))。
-GitHub Project の準備(列と欄)、スキルのインストール、常駐のさせ方は [docs/setup.md](docs/setup.md) にあります。
+GitHub Project の準備(列と欄)、スキルのインストール、常駐のさせ方、2 台以上で 1 つのボードを使う設定(`[machine]`)は [docs/setup.md](docs/setup.md) にあります。
 
 ## 使い方
 
@@ -202,6 +202,7 @@ Kiro や Claude Code なら、チャットで言えば済みます(「これを�
 | `task open <番号>` | worktree を IDE で開く(`[ide] open`) |
 | `task events [--follow \| --next]` | 最近の出来事(列の移動、仕分け、長引いている実行) |
 | `task stats [--flaky-days N]` | 実行の集計(レビュー、差し戻し、Blocked の理由、トークン数、費用)と、マージキューが CI を走らせ直したときに落ちたテスト([ときどき落ちるテスト](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |
+| `task machine` | 1 つのボードを使うマシンと、それぞれが動かしているカードの一覧([setup.md](docs/setup.md#2-台以上で-1-つのボードを使うmachine)) |
 | `task digest [--since 24h]` | 終わったもの、レビュー待ち、Blocked、実行中のまとめ(`[digest] at` で毎日 ntfy に送る) |
 | `task merge [<番号>] [--cancel] [--resume <owner/name>]` | PR をマージキューに入れる(`[merge] queue = on`。既定はオフ)。`task watch` が base に追いつかせ、競合はエージェントが解き、チェックが通ったらリポジトリごとに 1 つずつマージする。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める(`--resume` で再開)。GitHub の runner が付かなかった CI は、失敗に数えずもう一度動かす([operations.md](docs/operations.md#マージキュー)) |
 | `task done <番号>` | 手で閉じる・取り消す |

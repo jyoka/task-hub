@@ -14,7 +14,7 @@ GitHub Project をかんばんにして、そのカードをコーディング�
 PR、止まったときの仕分け、後片付けを task-hub が行います。人が選んだタスクは、チームの GitHub(組織のリポジトリの Issue と
 Project)にも写せます(`task share`。写す向きは個人 → チームだけ)。
 
-範囲外: タスクの中身を決めること(人と `/chief`)、コードの品質の最終判断(人のレビュー)、複数マシンの調停。
+範囲外: タスクの中身を決めること(人と `/chief`)、コードの品質の最終判断(人のレビュー)。
 
 ## 2. システムの文脈(C4 レベル 1)
 
@@ -24,7 +24,7 @@ flowchart LR
     chat["エージェントの会話<br/>Claude Code / Kiro / Codex / Pi<br/>/task、/chief"]
     slack["Slack のスレッド<br/>コピーして ⌃⌥S"]
     phone["スマートフォン<br/>ntfy のトピックに送る"]
-    th["task-hub<br/>あなたの Mac で動く"]
+    th["task-hub<br/>あなたの Mac で動く<br/>(任意で 2 台目以降も)"]
     gh[("GitHub<br/>Issue、Project、PR")]
     team[("チームの GitHub<br/>組織のリポジトリ、Project")]
     agents["エージェントの CLI<br/>claude -p、codex、pi、kiro-cli"]
@@ -68,6 +68,7 @@ flowchart TB
     subgraph core["task-hub の本体: bin/task と bin/task_hub.py(Python 標準ライブラリだけ)"]
         cli["CLI<br/>コマンドの表 COMMANDS"]
         sync["同期と開始<br/>sync、launch"]
+        machines["複数のマシン(任意)<br/>machine_check、mine、leading、claim_run"]
         board["ボードの読み書き<br/>board、tasks、set_status"]
         notify["出来事と通知<br/>emit、notify"]
         trig["トリガー<br/>check_triggers(task watch だけ)"]
@@ -113,6 +114,9 @@ flowchart TB
     cli --> sync
     cli --> trig
     cli --> check
+    sync --> machines
+    machines -- "Runs on 欄" --> board
+    machines -- "返事、共通の設定" --> gh
     sync -- "[runner] pre_start_check" --> check
     check -- "起動(Goldfish)" --> agents
     check -- "判定のコメント、Pre-start check 欄" --> board
@@ -151,6 +155,7 @@ flowchart TB
 | 部品 | 役割 | 書いてよいもの |
 |---|---|---|
 | `bin/task`(ランチャー)と `bin/task_hub.py`(本体) | `bin/task` は `task_hub.py` を読み込むだけ(バイトコードを `__pycache__` に残し、起動を速くする。[lld.md](lld.md) の 1 章)。本体は CLI、同期、開始、ボードの読み書き、通知、トリガーのカード([triggers.md](../triggers.md))。In progress で `task _run` が死んだカードを、1 回だけ再開する(`relaunch`)。2 回目は Blocked | GitHub のボード、手元の状態、作業場所 |
+| 複数のマシン(`[machine]` があるときだけ) | 1 つのボードを複数のマシンで使うとき、カードがどのマシンのものかを Project の `Runs on` 欄で決める。各マシンは自分のカードだけを始め、再開し、Blocked にする(`mine`)。マージ、トリガー、オートパイロット、整理、まとめは親の 1 台だけが行う(`leading`)。各マシンは、動いている印と動かしているカードを「返事」としてマシンの Issue に書き、毎回の確認でほかの返事を読む(`machine_check`)。開始、再開、競合の解消、replanner の前に、自分の返事に書いてから、ほかの返事を読む。ほかのマシンが動かしていればエージェントを起動しない(`claim_run`、`claim_beside`)([設計メモ](designs/multi-machine.md)) | カードの `Runs on` 欄(空のとき、実行中に変えられたとき、`--machine`)、マシンの Issue(最初の 1 回)と自分のコメント、`machine.json`、`machines.json`、`unowned.json`、カードの Issue のコメント |
 | 表示役(`Display`。`HerdrDisplay`、`RexDisplay`) | 実行の様子を見せる場所。herdr はタブの中で実行を動かし、Rex はバックグラウンドの実行のログとカードの状態を見せるタブだけを開く(中身は `task _view`)。Rex のアプリが Blocked と In review の通知を出せたときは、このマシンの通知を省く。どちらを使うかは、頼んだ場所の記録(`asked/<番号>.json`)で決まる。記録がなければ、動いている Rex、herdr の順に使う。使えなくても実行は止めない | 自分が開いたタブだけを閉じる。`asked/<番号>.json` |
 | `task _run <番号>` | 1 回の実行(準備、エージェント、レビュー、PR、仕分け)。In review で herdr のタブを閉じる(Rex のタブは Done まで残す)。エージェントと `[setup]` のコマンドを、それぞれ自分のプロセスグループで動かし、止められたとき(Ctrl-C、`task stop`、SIGHUP、SIGTERM)はグループごと止める。出力も CPU もなく黙って止まったコマンドは watchdog が止める。記録の段階(`resume_stage`)から続ける。エージェントが外から kill されたとき、watchdog がエージェントを止めたときは、その場で 1 回だけ再開する。エージェントを起動する前に、前のエージェントが残したツールのコマンドのグループを止める(`stop_left_commands`) | そのタスクの worktree、実行の記録、GitHub のそのタスク |
 | つなぎ先(`task share`、`to_team`、つなぎ手) | 選んだタスクをチームの GitHub に写し、個人の Issue につなぎ先を記録する。そのあとも、task-hub が Status を変えたとき、実行を始めるとき、Report や仕分けを書いたとき、閉じたときにチームへ写す(失敗しても止めない)。つなぎ手は共有先の種類ごとの部品で、今はチームの GitHub(`TeamGitHub`)だけ | チームの Issue(本文、コメント、閉じる)とカード、個人の Issue のつなぎ先のコメント、開いている PR の `Closes` |
@@ -472,7 +477,12 @@ flowchart TB
         bin["~/.local/bin/task → lib/bin/task"]
         dev["開発用の clone<br/>(テストとブランチ)"]
     end
+    subgraph linux["2 台目以降(任意。[machine])"]
+        watch2["task watch<br/>担当が自分のカードだけ<br/>(親なら、親だけの処理も)"]
+    end
     launchd --> bin
+    launchd -- "同じボード、Runs on 欄" --> board[("GitHub Project")]
+    watch2 -- "同じボード、Runs on 欄" --> board
     bin --> lib
     lib -- "task update(リリース)" --> origin[("github.com/jyoka/task-hub")]
     dev -- "PR" --> origin
@@ -489,7 +499,10 @@ flowchart TB
   `windows\uninstall.ps1`(インストーラが記録したものだけを消す)。拡張のない Kiro にボードの拡張を入れるのも、
   `task _kiro-extension --install-missing`(Mac と同じ処理。PowerShell には書き直さない)で、入れたことは
   `install-manifest.json` の `kiro-extension` に残る
-- 複数マシンで同じボードを動かすことは想定していません(実行の記録が手元にしかないため)
+- 複数のマシンで同じボードを動かすときは、すべてのマシンに `[machine]` を書き、Project に `Runs on` 欄を作ります。実行の記録は
+  手元にしかないので、担当でないマシンは In progress のカードに触りません。マシンどうしは直接話さず、GitHub だけを通します。
+  親は 1 台で、止まっても自動では替わりません
+  ([setup.md](../setup.md#2-台以上で-1-つのボードを使うmachine))
 
 ## 8. 品質の目標
 
