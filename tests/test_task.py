@@ -15321,12 +15321,14 @@ sys.exit(code)
 
     def at_each_wait(self, hub, steps):
         """time.sleep for watch_loop: between two checks it does the next of steps, and after the last it ends the watch.
-        Other waits (subprocess waits with time.sleep too) are left alone."""
+        Only the watch's own waits count: hub.time is the real time module, so the short sleeps in which subprocess waits
+        for a child that is slow to exit come here too, and they really sleep (as in list_watch)."""
         real = time.sleep
 
         def sleep(seconds):
-            if seconds != hub.WATCH_SECONDS:
+            if seconds < 1:  # not "!= WATCH_SECONDS": a watch that sleeps for the wrong time must fail, not really wait
                 return real(seconds)
+            self.assertEqual(seconds, hub.WATCH_SECONDS)
             try:
                 next(steps)()
             except StopIteration:
