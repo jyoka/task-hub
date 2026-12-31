@@ -240,7 +240,7 @@ elif cmd == ["project", "item-edit"]:
         for name, runs in then.pop("answers", {}).items():  # ... in a machine's answer too
             for c in db["issues"][db["machines_issue"]]["comments"]:
                 said = json.loads(re.search(r"\{.*\}", c["body"])[0])
-                if said["name"] == name:
+                if said["name"] == name and "beat" in said:
                     c["body"] = "<!-- task-hub machine -->\n" + json.dumps({**said, "beat": said["beat"] + 1, "runs": runs})
         db["items"][opt("--id")]["values"].update(then)
     touch(opt("--id"))
@@ -312,7 +312,7 @@ elif cmd == ["pr", "view"]:
            "headRefName": key.split(" ", 1)[1], "baseRefName": pr.get("base") or "main",
            "headRefOid": head_sha(key, pr)}
     if "mergeCommit" in (opt("--json") or ""):
-        out["mergeCommit"] = {"oid": pr["merge_sha"]} if pr.get("merge_sha") else None
+        out["mergeCommit"] = {"oid": pr["merge_sha"]} if pr.get("merge_sha") and not db.get("merge_unnamed") else None
     if "mergeStateStatus" in (opt("--json") or ""):
         state = merge_state(key, pr) if pr["state"] == "OPEN" else "UNKNOWN"
         out.update(mergeStateStatus=state, mergeable="CONFLICTING" if state == "DIRTY" else "MERGEABLE")
@@ -14448,9 +14448,21 @@ sys.exit(code)
     def answers(self):
         """What each machine's comment on that Issue says now, by name."""
         db = self.gh()
-        found = [json.loads(re.search(r"\{.*\}", c["body"])[0]) for c in db["issues"][db["machines_issue"]]["comments"]]
+        found = [json.loads(re.search(r"\{.*\}", c["body"])[0]) for c in self.answer_comments(db)]
         self.assertEqual(len({a["name"] for a in found}), len(found), found)
         return {a["name"]: a for a in found}
+
+    @staticmethod
+    def answer_comments(db):
+        """The machines' comments on that Issue, without what the parent leaves for the next one."""
+        return [c for c in db["issues"][db["machines_issue"]]["comments"] if c["body"].startswith("<!-- task-hub machine -->")]
+
+    def handover(self):
+        """What the parent left for the next one, as it is on GitHub now; None before there is any."""
+        db = self.gh()
+        found = [c for c in db["issues"][db["machines_issue"]]["comments"] if c["body"].startswith("<!-- task-hub handover -->")]
+        self.assertLess(len(found), 2, found)
+        return json.loads(re.search(r"\{.*\}", found[0]["body"])[0]) if found else None
 
     def tasks_made(self):
         return len(self.gh()["items"])
@@ -14930,7 +14942,7 @@ sys.exit(code)
     def linux_says(self, tid, stage):
         """linux's answer names the card at that stage (None: no card); its beat moves on, as with every write."""
         db = self.gh()
-        for c in db["issues"][db["machines_issue"]]["comments"]:
+        for c in self.answer_comments(db):
             a = json.loads(re.search(r"\{.*\}", c["body"])[0])
             if a["name"] == "linux":
                 a.update(beat=a["beat"] + 1, runs=[{"id": tid, "stage": stage}] if stage else [])
@@ -15188,10 +15200,11 @@ sys.exit(code)
         self.env.update(TASK_NO_ANSWER_CHECKS="3", TASK_COUNT_SECONDS="0")
         with self.on_linux():
             self.watch_once()
-        machine = self.linux / ".local/state/task-hub/machine.json"
+        machine, mac = self.linux / ".local/state/task-hub/machine.json", self.state_file("machine.json")
         for _ in range(4):
             self.watch_once()
             self.watch_once()
+            mac.write_text(json.dumps({**json.loads(mac.read_text()), "beat_at": time.time() - 61}))
             machine.write_text(json.dumps({**json.loads(machine.read_text()), "beat_at": time.time() - 301}))
             with self.on_linux():
                 self.watch_once()
@@ -15207,50 +15220,108 @@ sys.exit(code)
         with self.on_linux():
             self.assertIn("the parent is mac", self.watch_once())
         self.assertEqual({n: (a["leading"], a["parents"], a["protocol"]) for n, a in self.answers().items()},
-                         {"mac": (True, ["mac"], 2), "linux": (False, ["mac"], 2)})
+                         {"mac": (True, ["mac"], 3), "linux": (False, ["mac"], 3)})
         self.assertEqual(self.tasks_made(), 0)  # it is on no board
         self.assertEqual(self.task("machine").splitlines(), [
             "machines[2]{name,answers,parent,runs,paused,room_mb,load}:", '  linux,yes,no,-,no,16000,"0.1"',
             '  mac (this one),yes,yes,-,no,16000,"0.1"', "parents: mac", "take_over: ask", "phone: none has [notify] ntfy",
             "settings: https://github.com/jyoka/tasks/issues/1"])
 
-    def test_the_parent_is_read_when_the_watch_starts(self):
-        """Another `parents` counts from each watch's next start; one that does not read leaves the last that did."""
-        self.two_machines()
-        for on in (contextlib.nullcontext, self.on_linux):
-            with on():
-                self.watch_once()
-        self.machines_issue("linux, mac")
-        self.task()
-        self.assertTrue(self.answers()["mac"]["leading"])
-        self.assertIn("note: this machine goes on with parents = mac, linux until its `task watch` starts again",
-                      self.task("machine"))
-        with self.on_linux():  # started again alone, against the instructions: it waits for mac to step down
-            self.assertIn("error: machine: mac is the parent too (its parents: mac, linux; here: linux, mac); linux waits "
-                          "until it has stepped down", self.watch_once())
-        self.assertIn("mac leaves it to that machine", self.task())  # by name: they read different ones
-        with self.on_linux():
-            self.assertNotIn("error:", self.watch_once())
-        self.watch_once()
-        self.assertEqual({n: a["leading"] for n, a in self.answers().items()}, {"mac": False, "linux": True})
-        self.machines_issue("linux, my mac!")
-        with self.on_linux():
-            self.assertRegex(self.watch_once(), r"error: machine: the shared settings .* do not read: parents takes machine "
-                                                r"names.*; going on with parents = linux, mac")
-            self.assertIn("linux (this one),yes,yes,-", self.task("machine"))
+    def other(self, **seen):
+        """What this machine noted of the other one: same (it stopped answering that many checks ago), steady (it has gone
+        on answering over that many)."""
+        f = self.state_file("machines.json")
+        known = json.loads(f.read_text())
+        self.assertEqual(len(known["seen"]), 1)
+        for x in known["seen"].values():
+            x.update(seen)
+        f.write_text(json.dumps(known))
 
-    def test_a_first_parent_that_is_no_machines_name_is_told(self):
-        """Nobody merges, runs triggers or starts the cards that name no machine then: not in silence."""
+    def leaders(self):
+        """Who says on GitHub that it is the parent, and who really is it."""
+        there = []
+        for on in (contextlib.nullcontext, self.on_linux):
+            with on(), unittest.mock.patch.dict(os.environ, self.env):
+                hub = self.load_bin()
+                there += [hub.machine_config()["name"]] * hub.leading()
+        return [n for n, a in sorted(self.answers().items()) if a["leading"]], there
+
+    def test_the_parent_changes_while_the_watches_run(self):
+        """`task machine parent`, and `parents` edited on the phone: the parent steps down at its next check, the other
+        machine takes over at its own. One that only just came back is waited for first."""
+        self.two_machines()
+        self.both_check()
+        self.both_check()
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        self.assertIn("machine: linux comes first in parents now", self.task("machine", "parent", "linux"))
+        self.assertIn("linux comes first in parents already (no-op)", self.task("machine", "parent", "linux"))
+        self.assertIn("parents: linux, mac\n", self.task("machine"))
+        body = self.gh()["issues"][self.gh()["machines_issue"]]["body"]
+        self.assertIn("parents = linux, mac  ; the first is it\n", body)
+        with self.on_linux():  # first: mac still says that it is the parent
+            self.watch_once()
+        self.watch_once()
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))  # linux has not answered for long enough yet
+        self.other(steady=14)
+        self.watch_once()
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        self.other(steady=15)
+        self.assertIn("machine: mac is not the parent any more (parents: linux, mac)", self.watch_once())
+        self.assertEqual(self.leaders(), ([], []))
+        with self.on_linux():
+            said = self.watch_once()
+            self.assertIn("machine: linux is the parent now\nmachine: linux goes on from what mac left", said)
+            self.assertIn("the parent is linux (parents: linux, mac)", said)
+        self.assertEqual((self.leaders(), self.handover()["name"]), ((["linux"], ["linux"]), "linux"))
+        self.machines_issue("mac, linux")  # the other way, by hand
+        with self.on_linux():
+            self.other(steady=15)
+            self.watch_once()  # mac's answer still has the old order: they do not agree yet
+        self.assertEqual(self.leaders(), (["linux"], ["linux"]))
+        self.watch_once()
+        with self.on_linux():
+            self.other(steady=15)
+            self.watch_once()
+        self.assertIn("machine: mac is the parent now", self.watch_once())
+        self.assertEqual((self.leaders(), self.handover()["name"]), ((["mac"], ["mac"]), "mac"))
+        for bad, code in ((("parent", "moon"), 2), (("parent",), 2), (("lead", "mac"), 2)):
+            self.task("machine", *bad, code=code)
+        self.machines_issue("linux, my mac!")
+        self.assertRegex(self.watch_once(), r"error: machine: the shared settings .* do not read: parents takes machine "
+                                            r"names.*; going on with parents = mac, linux")
+        self.assertIn("nothing was changed", self.task("machine", "parent", "linux", code=1))
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        self.machines_issue("mac")  # one name: it is never replaced
+        with self.on_linux():
+            self.watch_once()
+        self.mac_stops()
+        with self.on_linux():
+            said = self.watch_once()
+            self.assertEqual(said.count("error: machine: nobody is the parent: mac does not answer"), 1, said)
+            self.assertNotIn("nobody is the parent", self.task())  # once
+        self.assertEqual(self.leaders(), (["mac"], []))
+        self.watch_once()
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+
+    def test_a_name_in_parents_that_is_no_machines_is_told_and_passed_over(self):
         self.two_machines()
         self.machines_issue("mca, linux")
-        said = "error: machine: nobody is the parent: no machine named mca has answered yet (parents: mca, linux)"
+        said = "error: machine: the shared settings: parents names mca, which the Project's Runs on field does not have"
         self.assertIn(said, self.watch_once())
+        self.assertNotIn(said, self.task())  # once, until the watch starts again
         with self.on_linux():
             self.assertIn(said, self.watch_once())
-        self.machines_issue("mac, linux")
-        self.assertNotIn("error:", self.watch_once())
+        self.assertEqual(self.leaders(), (["linux"], ["linux"]))
+
+    def test_a_first_machine_that_never_answered_is_waited_for_before_the_next_one_begins(self):
+        self.two_machines()
+        self.linux_is_gone(checks=3)
         with self.on_linux():
-            self.assertNotIn("error:", self.watch_once())
+            said = self.watch_once()
+            self.assertIn("note: machine: nobody is the parent yet: mac never answered; linux takes its place after 3 checks", said)
+            self.watch_once()
+            self.assertEqual(self.answers()["linux"]["leading"], False)
+            self.assertIn("machine: linux is the parent now", self.watch_once())
 
     def test_two_machines_with_one_name_never_both_run_cards(self):
         """A config copied with its name: the one that was there goes on, the other starts and blocks nothing."""
@@ -15311,13 +15382,13 @@ sys.exit(code)
         self.watch_once()
         db = self.gh()
         c = db["issues"][db["machines_issue"]]["comments"][0]
-        c["body"] = c["body"].replace('"protocol": 2', '"protocol": 3')
+        c["body"] = c["body"].replace('"protocol": 3', '"protocol": 4')
         self.save_db(db)
         tid = self.new("ok", "Add hello", "jyoka/app", "--machine", "linux")
         self.move(tid, "Ready")
         with self.on_linux():
-            self.assertIn("error: machine: mac, the parent, runs a task-hub that reads the cards differently (protocol 3, "
-                          "here 2)", self.watch_once())
+            self.assertIn("error: machine: mac, the parent, runs a task-hub that reads the cards differently (protocol 4, "
+                          "here 3)", self.watch_once())
         self.assertEqual((self.status(tid), self.agent_calls()), ("Ready", []))
 
     def test_only_your_own_comments_are_answers(self):
@@ -15505,7 +15576,7 @@ sys.exit(code)
         reads, said = self.watch_while(linux_joins, lambda: None)
         self.assertEqual([(self.runs_on(t), self.status(t)) for t in cards], [("linux", "Ready")] * 2, said)
         self.assertNotIn("has no option", said)
-        self.assertEqual(reads, [1, 1, 0])  # read again once, not for each card
+        self.assertEqual(reads, [2, 1, 0])  # at the start `parents` names linux in vain; then once, not for each card
 
     def test_a_machine_added_while_the_watch_runs_can_be_paused(self):
         self.two_machines()
@@ -15517,7 +15588,7 @@ sys.exit(code)
             lambda: (known(), self.share_settings("paused = linx")), known)
         self.assertEqual(paused, [["linux"]] * 2, said)  # a name that is really missing: the last ones stay
         self.assertEqual(said.count("paused names"), 1, said)
-        self.assertEqual(reads, [1, 1, 1, 1])  # the mistake costs one read per check while it is there
+        self.assertEqual(reads, [2, 1, 1, 1])  # at the start `parents` names linux in vain; the mistake costs one read per check while it is there
 
     def test_a_card_a_person_gives_to_a_machine_added_meanwhile_that_never_answers_is_told(self):
         self.two_machines()
@@ -15531,7 +15602,7 @@ sys.exit(code)
             self.runs_on(cards[0], "linux")
         reads, said = self.watch_while(choose, *[lambda: None] * 4)
         self.assertEqual(said.count("linux, chosen for it, has not answered for 2 min"), 1, said)
-        self.assertEqual((self.runs_on(cards[0]), reads), ("linux", [1, 1, 0, 0, 0, 0]))
+        self.assertEqual((self.runs_on(cards[0]), reads), ("linux", [2, 1, 0, 0, 0, 0]))
 
     def test_a_config_that_does_not_agree_with_the_project_starts_nothing(self):
         self.two_machines()
@@ -15598,7 +15669,7 @@ sys.exit(code)
     def linux_answers(self, **values):
         """linux wrote its answer once, with these values in it (a new beat, as with every write)."""
         db = self.gh()
-        for c in db["issues"][db["machines_issue"]]["comments"]:
+        for c in self.answer_comments(db):
             a = json.loads(re.search(r"\{.*\}", c["body"])[0])
             if a["name"] == "linux":
                 a.update(beat=a["beat"] + 1, **values)
@@ -16411,7 +16482,8 @@ sys.exit(code)
         self.assertIn("  status: In review", self.task("merge", tid, "--cancel"))
         self.save_db({**self.gh(), "checks": {}})
         self.machines_issue("linux, mac")
-        self.watch_once()  # mac's watch starts again: it steps down
+        self.other(steady=15)
+        self.watch_once()  # it steps down
         for _ in range(3):
             with self.on_linux():
                 self.watch_once()
@@ -16532,6 +16604,576 @@ sys.exit(code)
         self.both_check()
         self.env["TASK_WATCH_ONCE"] = "1"  # watch_once took it away
         self.assertIn("intake: linux listens to the phone", self.task("intake"))
+
+    # --- the parent stops, or steps down, and the next one goes on (multi-machine.md, 5/6) ---
+
+    def both_lead(self, more="", triggers="tidy = daily 00:00 jyoka/app Tidy up.", autopilot="jyoka/web"):
+        """Two machines whose configs ask the parent for the same: a merge queue, triggers, autopilot and a digest. mac is
+        the parent."""
+        jobs = f"\n[merge]\nqueue = on\n[autopilot]\nrepos = {autopilot}\n[triggers]\n{triggers}\n[digest]\nat = 00:00\n{more}"
+        self.env["TASK_TRIGGER_SECONDS"] = "0"
+        self.told_machines(mac=jobs, linux=jobs)
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+
+    def mac_stops(self):
+        """mac's lid is closed: it does nothing from now on, and linux has read its answer in vain for long enough. What
+        mac wrote last stays there, `leading: true` too."""
+        beat = self.answers()["mac"]["beat"]
+        with self.on_linux():
+            self.other(same=99)
+            f = self.state_file("machines.json")
+            known = json.loads(f.read_text())
+            for x in known["seen"].values():
+                x["answer"]["beat"] = beat
+            f.write_text(json.dumps(known))
+        self.was_away()
+
+    def linux_yields(self):
+        """mac is back, and has gone on answering for long enough: linux steps down, and mac takes over. Returns what
+        mac said."""
+        self.watch_once()
+        with self.on_linux():
+            self.watch_once()
+            self.other(steady=15)
+            self.assertIn("machine: linux is not the parent any more", self.watch_once())
+        return self.watch_once()
+
+    def parents_state(self, name):
+        return json.loads(self.state_file(name).read_text())
+
+    def pending(self, tid):
+        """The PR's checks have not finished: it stays in the queue."""
+        self.save_db({**self.gh(), "checks": {self.pr(tid)["url"]: [{"name": "ci", "bucket": "pending"}]}})
+
+    def test_when_the_parent_stops_the_next_machine_assigns_merges_and_triggers_once(self):
+        self.both_lead()
+        made = self.tasks_made()
+        self.assertEqual((made, self.handover()["digest"]), (1, datetime.date.today().isoformat()))
+        self.assertEqual(self.handover()["triggers"], [f"every:tidy:{datetime.date.today().isoformat()}"])
+        tid = self.new("ok\n\nAutopilot: off", "Add hello", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        self.on_linux_again(tid)
+        self.pending(tid)
+        self.task("merge", tid)
+        self.watch_once()
+        waiting = self.ready_card("--machine", "linux", mode="docsonly")
+        self.runs_on(waiting, "")
+        self.save_db({**self.gh(), "checks": {}})
+        with self.on_linux():
+            for _ in range(3):  # mac still counts as there
+                self.assertNotIn("digest:", self.watch_once())
+        self.assertEqual((self.status(tid), self.status(waiting), self.gh().get("merged_order")), ("wait for merge", "Ready", None))
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        self.mac_stops()
+        with self.on_linux():
+            said = self.watch_once()
+            self.assertIn("machine: linux is the parent now\nmachine: linux goes on from what mac left", said)
+            self.assertIn("started[1]", said)
+            for _ in range(3):
+                said += self.watch_once()
+            self.assertNotIn("digest:", said)  # mac sent today's
+            self.assertNotIn("triggered[", said)
+            self.assertEqual(self.wait(waiting), "In review", self.task("log", waiting))
+            self.wait_ended(waiting)
+        self.assertEqual(self.leaders(), (["linux", "mac"], ["linux"]))  # mac's comment still says so
+        self.assertEqual((self.status(tid), self.gh()["merged_order"]), ("Done", [self.pr(tid)["url"]]))
+        self.assertEqual(self.tasks_made(), made + 2)
+        # mac is back: it reads first, and leaves the board to linux until it has answered for a while
+        said = self.watch_once()
+        self.assertNotIn("is the parent now", said)
+        self.assertIn("the parent is linux", said)
+        self.assertEqual(self.leaders(), (["linux"], ["linux"]))
+        self.assertEqual(self.gh()["merged_order"], [self.pr(tid)["url"]])
+        self.assertEqual(self.tasks_made(), made + 2)
+
+    def test_a_first_machine_that_comes_and_goes_does_not_take_the_board_back_each_time(self):
+        self.two_machines()
+        self.both_check()
+        self.mac_stops()
+        with self.on_linux():
+            self.watch_once()
+        self.env.update(TASK_NO_ANSWER_CHECKS="4", TASK_COUNT_SECONDS="0")
+        for _ in range(3):  # back for one check, then away for long enough to count as gone
+            self.was_away()
+            self.watch_once()
+            for _ in range(6):
+                with self.on_linux():
+                    self.watch_once()
+                    f = self.state_file("machine.json")  # linux goes on answering
+                    f.write_text(json.dumps({**json.loads(f.read_text()), "beat_at": time.time() - 90}))
+                self.assertEqual(self.leaders()[1], ["linux"])
+        self.assertEqual(self.answers()["linux"]["beat"] > 9, True)
+        for n in range(6):  # it stays: linux steps down once mac has answered over 4 checks
+            f = self.state_file("machine.json")
+            f.write_text(json.dumps({**json.loads(f.read_text()), "beat_at": time.time() - 61}))
+            self.watch_once()
+            with self.on_linux():
+                self.watch_once()
+            if n < 3:
+                self.assertEqual(self.leaders()[1], ["linux"], n)
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+
+    PAUSED = {"jyoka/web": {"id": "77", "repo": "jyoka/web", "base": "main", "sha": "a" * 40, "revert": "https://github.com/jyoka/web/pull/9",
+                            "pr": "https://github.com/jyoka/web/pull/8", "since": "2026-12-01T00:00:00Z",
+                            "reason": "main went red after #77 (https://github.com/jyoka/web/pull/9)"}}
+
+    def test_a_paused_queue_and_the_watch_after_a_merge_go_on_on_the_next_parent(self):
+        self.both_lead("[notify]\nevents = Done\n")
+        tid = self.new("ok\n\nAutopilot: off", "Add hello", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        self.on_linux_again(tid)
+        self.task("merge", tid)
+        self.assertIn("merged", self.task())
+        sha = self.pr(tid)["merge_sha"]
+        parent = self.on_origin(f"{sha}^1", "rev-parse").strip()
+        state = self.parents_state("merge-queue.json")
+        self.assertEqual([w["sha"] for w in state["watch"]], [sha])
+        self.state_file("merge-queue.json").write_text(json.dumps({**state, "paused": self.PAUSED}))
+        self.ci_runs((sha, "test", None), (parent, "test", "success"))
+        self.watch_once()
+        self.assertEqual((self.handover()["paused"], [w["sha"] for w in self.handover()["watch"]]), (self.PAUSED, [sha]))
+        self.mac_stops()
+        with self.on_linux():
+            self.assertIn("waiting for the main CI of its merge: test", self.watch_once())
+            self.assertEqual(self.parents_state("merge-queue.json")["paused"], self.PAUSED)
+        self.ci_runs((sha, "test", "failure"), (parent, "test", "success"))
+        with self.on_linux():
+            self.assertIn("opened the revert PR", self.watch_once())
+            self.watch_once()
+        self.assertEqual(len(self.revert_prs()), 1)
+        self.assertEqual(sorted(self.handover()["paused"]), ["jyoka/app", "jyoka/web"])
+        # a person lets one go on, and mac comes back with files that still say it is paused
+        with self.on_linux():
+            self.assertIn("the queue of jyoka/web goes on", self.task("merge", "--resume", "jyoka/web"))
+        self.assertEqual(sorted(self.handover()["paused"]), ["jyoka/app"])
+        self.assertIn("machine: mac is the parent now\nmachine: mac goes on from what linux left", self.linux_yields())
+        state = self.parents_state("merge-queue.json")
+        self.assertEqual((sorted(state["paused"]), state["watch"]), (["jyoka/app"], []))
+        self.assertEqual(len(self.revert_prs()), 1)
+
+    def merged_without_a_name(self):
+        """mac's queue merged a PR, and GitHub has not named the merge commit yet: (the card, the commit)."""
+        tid = self.linux_ran("ok\n\nAutopilot: off")
+        self.task("merge", tid)
+        self.save_db({**self.gh(), "merge_unnamed": True})
+        self.assertIn("merged", self.watch_once())
+        self.assertEqual([(w["id"], w["sha"]) for w in self.handover()["watch"]], [(tid, "")])
+        return tid, self.pr(tid)["merge_sha"]
+
+    def test_a_merge_whose_commit_github_has_not_named_yet_is_watched_by_the_next_parent(self):
+        self.both_lead("[notify]\nevents = Done\n")
+        tid, sha = self.merged_without_a_name()
+        other = self.linux_ran("docsonly\n\nAutopilot: off", title="Write the docs")
+        self.task("merge", other)
+        made = self.tasks_made()
+        self.mac_stops()
+        with self.on_linux():
+            f = self.root / ".config" / "task-hub" / "config.ini"  # a job that mac did not do
+            f.write_text(f.read_text().replace("[triggers]\n", "[triggers]\nsweep = daily 00:00 jyoka/app Sweep.\n"))
+            said = self.watch_once() + self.watch_once()
+            self.assertIn("machine: linux goes on from what mac left", said)
+            self.assertNotIn("error:", said)
+            self.assertIn("waiting for GitHub to name the merge commit", said)
+            self.assertEqual((self.status(other), self.tasks_made()), ("Done", made + 1), said)
+            db = self.gh()
+            db.pop("merge_unnamed")
+            self.save_db(db)
+            parent = self.on_origin(f"{sha}^1", "rev-parse").strip()
+            self.ci_runs((sha, "test", None), (parent, "test", "success"))
+            self.assertIn(f"task {tid}: waiting for the main CI of its merge: test", self.watch_once())
+            self.assertIn((tid, sha), [(w["id"], w["sha"]) for w in self.handover()["watch"]])
+            self.ci_runs((sha, "test", "failure"), (parent, "test", "success"))
+            self.assertIn("opened the revert PR", self.watch_once())
+        self.assertEqual(list(self.revert_prs()), [f"task-hub/revert-{sha[:12]}"])
+
+    def test_a_merge_without_a_name_stops_neither_a_parent_that_slept_nor_one_that_steps_down(self):
+        self.both_lead(triggers="")
+        self.merged_without_a_name()
+        self.was_away()
+        said = self.watch_once()
+        self.assertIn("machine: mac is the parent now", said)
+        self.assertNotIn("error:", said)
+        self.task("machine", "parent", "linux")
+        self.other(steady=15)  # linux has gone on answering for long enough
+        said = [x for _ in range(2) for x in self.both_check()]
+        self.assertEqual(self.leaders(), (["linux"], ["linux"]))
+        self.assertIn("machine: linux goes on from what mac left", "".join(said))
+        self.assertNotIn("error:", "".join(said))
+        self.assertEqual([w["sha"] for w in self.handover()["watch"]], [""])
+
+    def test_a_parent_never_leaves_what_the_next_one_could_not_read(self):
+        """Its own file is broken: the last good handover stays, and it does not step down until the file is right."""
+        self.both_lead(triggers="")
+        before = self.handover()
+        row = {"id": "7", "repo": "jyoka/app", "pr": "https://github.com/jyoka/app/pull/1", "since": "2026-12-01T00:00:00Z"}
+        self.state_file("merge-queue.json").write_text(json.dumps({"queue": [], "watch": [row], "paused": self.PAUSED}))
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            self.assertIn("could not be written: the next parent could not read it: no watch in it", "".join(hub.share_handover()))
+            self.assertEqual(self.handover(), before)
+            with hub.file_lock(hub.MACHINE_LOCK, wait=True):
+                me = hub.own_machine()
+                self.assertIn("could not read it", hub.hand_over(me, hub.known_machines()))
+            self.assertEqual((me["parent"], me["handed"]), (True, True))
+            old = {k: v for k, v in self.PAUSED["jyoka/web"].items() if k != "repo"}  # the key says which one it is
+            self.state_file("merge-queue.json").write_text(json.dumps({"queue": [], "watch": [], "paused": {"jyoka/web": old}}))
+            self.assertEqual(hub.share_handover(), [])
+        self.assertEqual(self.handover()["paused"], self.PAUSED)
+
+    def test_the_next_parent_does_nothing_again_that_a_person_undid(self):
+        """A merge taken out of the queue by hand on GitHub, and a card put back to Backlog: nothing on the Issue says
+        so, and linux looked at neither in between."""
+        self.both_lead(triggers="", autopilot="jyoka/app")
+        self.save_db({**self.gh(), "checks": {"https://github.com/jyoka/app/pull/1": [{"name": "ci", "bucket": "pending"}]}})
+        with self.on_linux():
+            self.watch_once()
+        merged = self.new("ok", "merged", "jyoka/app", "--machine", "mac")
+        self.watch_once()  # autopilot starts it
+        self.assertEqual(self.wait(merged), "In review")
+        self.wait_ended(merged)
+        self.watch_once()
+        self.assertEqual((self.status(merged), self.autopilot_events(merged)), ("wait for merge", ["ready", "merge"]))
+        self.move(merged, "In review")
+        back = self.new("ok", "back", "jyoka/app", "--machine", "mac")
+        self.move(back, "In progress")
+        self.save_db({**self.gh(), "checks": {}})
+        self.env["TASK_SETTLE_SECONDS"] = "0"
+        for _ in range(3):
+            self.watch_once()
+        self.assertEqual(self.status(back), "Blocked")
+        self.move(back, "Backlog")
+        self.watch_once()
+        self.runs_on(back, "")
+        sha = self.origin_sha(merged)
+        self.assertEqual((self.handover()["decided"], self.handover()["left"]), ({merged: [sha]}, [merged, back]))
+        self.mac_stops()
+        for _ in range(3):
+            with self.on_linux():
+                self.watch_once()
+        self.assertEqual(self.leaders()[1], ["linux"])
+        with self.on_linux():
+            self.assertEqual(self.autopilot_events(merged) + self.autopilot_events(back), [])
+        self.assertEqual((self.status(merged), self.status(back), self.gh().get("merged_order")), ("In review", "Backlog", None))
+        self.assertEqual((self.handover()["decided"], self.handover()["left"]), ({merged: [sha]}, [merged, back]))
+
+    def test_a_card_put_back_to_backlog_after_the_parent_stopped_stays_there(self):
+        """[autopilot] moved it to Ready, no machine took it, and the person takes it back: the next parent saw none of that."""
+        self.both_lead(triggers="", autopilot="jyoka/app")
+        for name in ("mac", "linux"):
+            self.task("machine", "pause", name)
+        self.both_check()
+        tid = self.new("ok", "one", "jyoka/app")
+        self.watch_once()
+        self.assertEqual((self.status(tid), self.handover()["left"]), ("Ready", [tid]))
+        self.mac_stops()
+        self.move(tid, "Backlog")
+        for _ in range(3):
+            with self.on_linux():
+                self.watch_once()
+        self.assertEqual((self.leaders()[1], self.status(tid), self.handover()["left"]), (["linux"], "Backlog", [tid]))
+
+    def test_a_merge_is_left_to_the_next_parent_at_once(self):
+        """The machine stops in the middle of the check that merged: the next parent watches main's CI all the same."""
+        self.both_lead(triggers="")
+        tid = self.linux_ran("ok\n\nAutopilot: off")
+        self.task("merge", tid)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            with unittest.mock.patch.object(hub, "close_merged", side_effect=KeyboardInterrupt), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                hub.sync()
+        self.assertEqual([(w["id"], w["sha"]) for w in self.handover()["watch"]], [(tid, self.pr(tid)["merge_sha"])])
+
+    def test_a_parent_that_stepped_down_while_it_waited_leaves_the_handover_alone(self):
+        self.both_lead(triggers="")
+        before = self.handover()
+        self.state_file("merge-queue.json").write_text(json.dumps({"queue": [], "watch": [], "paused": self.PAUSED}))
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            with unittest.mock.patch.object(hub, "handed", side_effect=[True, False]):
+                self.assertEqual(hub.share_handover(), [])
+            self.assertEqual(self.handover(), before)
+            self.assertEqual(hub.share_handover(), [])
+        self.assertEqual(self.handover()["paused"], self.PAUSED)
+
+    def test_a_parent_that_comes_back_does_not_bring_its_old_records_back(self):
+        self.both_lead()
+        self.mac_stops()
+        with self.on_linux():
+            self.watch_once()
+            seen = [f"every:tidy:{datetime.date.today().isoformat()}", "issue:jyoka/app#5"]
+            self.state_file("triggers.json").write_text(json.dumps({"seen": {k: {"at": "", "issue": ""} for k in seen}}))
+            self.watch_once()
+        self.assertEqual(self.handover()["triggers"], seen)
+        old = {"queue": [{"id": "1", "repo": "jyoka/app", "pr": "https://github.com/jyoka/app/pull/1"}], "paused": self.PAUSED,
+               "watch": [{"id": "1", "repo": "jyoka/app", "pr": "https://github.com/jyoka/app/pull/1", "base": "main", "sha": ""}]}
+        self.state_file("merge-queue.json").write_text(json.dumps(old))
+        known = self.parents_state("machines.json")
+        self.state_file("machines.json").write_text(json.dumps({**known, "chosen": {"1": ["linux"]}, "taken": ["1"]}))
+        self.state_file("triggers.json").write_text(json.dumps({"seen": {"issue:jyoka/app#4": {"at": "", "issue": ""}}}))
+        self.linux_yields()
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        self.assertEqual(self.parents_state("merge-queue.json"), {"queue": [], "watch": [], "paused": {}})
+        self.assertEqual(sorted(self.parents_state("triggers.json")["seen"]), seen)
+        known = self.parents_state("machines.json")
+        self.assertEqual((known["chosen"], known["taken"]), (self.handover()["chosen"], []))
+        self.assertNotIn("1", known["chosen"])
+        self.assertEqual((self.handover()["paused"], self.handover()["triggers"]), ({}, seen))
+
+    def test_the_first_handover_is_made_from_the_parents_own_records(self):
+        """Just updated from a version without it: nothing stops, and nothing is made twice."""
+        self.both_lead()
+        db = self.gh()
+        comments = db["issues"][db["machines_issue"]]["comments"]
+        comments[:] = self.answer_comments(db)
+        self.save_db(db)
+        me = self.parents_state("machine.json")
+        me.pop("handed")
+        self.state_file("machine.json").write_text(json.dumps(me))
+        self.state_file("merge-queue.json").write_text(json.dumps({"queue": [], "watch": [], "paused": self.PAUSED}))
+        tid = self.linux_ran("ok\n\nAutopilot: off")
+        self.task("merge", tid)
+        said = self.watch_once()
+        self.assertNotIn("error:", said)
+        self.assertEqual((self.status(tid), self.tasks_made()), ("Done", 2))
+        self.assertEqual((self.handover()["name"], self.handover()["paused"], len(self.handover()["triggers"])), ("mac", self.PAUSED, 1))
+
+    def handover_is(self, text):
+        db = self.gh()
+        for c in db["issues"][db["machines_issue"]]["comments"]:
+            if c["body"].startswith("<!-- task-hub handover -->"):
+                c["body"] = f"<!-- task-hub handover -->\n{text}"
+        self.save_db(db)
+
+    def test_a_handover_that_does_not_read_stops_merges_and_triggers_and_is_told(self):
+        self.both_lead("[notify]\nevents = Done\n", triggers="tidy = daily 00:00 jyoka/app Tidy up.\nsweep = daily 00:00 jyoka/app Sweep.")
+        made = self.tasks_made()
+        self.handover_is("```json\n{\"name\": \"mac\"}\n```")
+        self.assertNotIn("error:", self.watch_once())  # mac has been the parent all along: it knows, and writes it again
+        self.assertEqual(self.handover()["name"], "mac")
+        tid = self.linux_ran("ok\n\nAutopilot: off")
+        self.task("merge", tid)
+        self.handover_is("oops")
+        self.mac_stops()
+        ready = self.ready_card()
+        for _ in range(2):
+            with self.on_linux():
+                said = self.watch_once()
+                self.assertIn("error: machine: what the last parent left (a comment on the machines' Issue) does not read", said)
+                self.assertNotIn("digest:", said)
+        with self.on_linux():
+            self.assertIn("error: machine: nothing is merged and no trigger runs", self.task("list"))
+            self.assertIn("does not know yet what the last one left", self.task("merge", "--resume", "jyoka/app", code=1))
+            self.assertEqual(self.wait(ready), "In review")  # cards are given to machines all the same
+            self.wait_ended(ready)
+            shown = [n for n in map(json.loads, Path(self.env["TASK_TEST_NOTIFY"]).read_text().splitlines())
+                     if "task-hub: nothing is merged" in str(n)]
+            self.assertEqual(len(shown), 1)
+        self.assertEqual((self.status(tid), self.tasks_made(), self.gh().get("merged_order")), ("wait for merge", made + 2, None))
+        db = self.gh()
+        comments = db["issues"][db["machines_issue"]]["comments"]
+        comments[:] = self.answer_comments(db)  # a person deletes it
+        self.save_db(db)
+        with self.on_linux():
+            self.state_file("triggers.json").write_text(json.dumps({"seen": {
+                f"every:{n}:{datetime.date.today().isoformat()}": {} for n in ("tidy", "sweep")}}))
+            said = self.watch_once() + self.watch_once() + self.task("list")
+        self.assertEqual((self.status(tid), self.handover()["name"], self.tasks_made()), ("Done", "linux", made + 2), said)
+
+    def test_a_handover_of_another_shape_is_one_that_does_not_read(self):
+        self.both_lead(triggers="")
+        good, row = self.handover(), {"id": "7", "repo": "jyoka/app", "pr": "https://github.com/jyoka/app/pull/1", "base": "main", "sha": "a"}
+        with unittest.mock.patch.dict(os.environ, self.env):
+            read = lambda **parts: self.load_bin().read_handover(
+                [{"id": 1, "body": f"```json\n{json.dumps({**good, **parts})}\n```"}])["error"]
+            self.assertEqual((read(), read(watch=[row]), read(watch=[{**row, "sha": ""}]), read(paused=self.PAUSED)), ("", "", "", ""))
+            for bad in ({"watch": [{**row, "id": ["7"]}]}, {"watch": [{k: v for k, v in row.items() if k != "base"}]}, {"watch": ["7"]},
+                        {"watch": [{k: v for k, v in row.items() if k != "sha"}]}, {"watch": [{**row, "sha": None}]},
+                        {"watch": [{**row, "no_runner": "x"}]}, {"watch": [{**row, "id": "7; x"}]}, {"paused": {"jyoka/app": {"id": "7"}}},
+                        {"paused": {"jyoka/app": {"id": "7", "repo": "x", "reason": 3}}}, {"triggers": [1]}, {"chosen": {"1": "mac"}},
+                        {"decided": []}, {"n": "2"}, {"left": None}):
+                self.assertIn(f"does not read: no {next(iter(bad))} in it", read(**bad))
+        self.handover_is(f"```json\n{json.dumps({**good, 'watch': [{**row, 'id': ['7']}]})}\n```")
+        self.linux_answers(jobs=[{}, "[slides]"])
+        with self.on_linux():  # it wrote that itself
+            f = self.state_file("machine.json")
+            f.write_text(json.dumps({**json.loads(f.read_text()), "beat": self.answers()["linux"]["beat"]}))
+        self.assertNotIn("goes on", self.watch_once())  # mac is the parent, and writes it again
+        self.assertEqual(self.handover()["watch"], [])
+        self.assertIn("machine: [slides] waits", self.task("list"))
+        self.handover_is(f"```json\n{json.dumps({**good, 'watch': [{**row, 'id': ['7']}]})}\n```")
+        self.mac_stops()
+        with self.on_linux():
+            self.assertIn("does not read: no watch in it", self.watch_once())
+
+    def test_the_last_parent_of_an_older_version_is_waited_for_until_it_left_what_it_knows(self):
+        """linux is updated first, and mac, still the parent with the older one, sleeps: linux does not know what was
+        done. mac wakes up, is updated too, and says so."""
+        self.both_lead()
+        today = [f"every:tidy:{datetime.date.today().isoformat()}"]
+        made = self.tasks_made()
+        self.mac_stops()
+        db = self.gh()
+        comments = db["issues"][db["machines_issue"]]["comments"]
+        comments[:] = self.answer_comments(db)
+        for c in comments:
+            if '"name": "mac"' in c["body"]:
+                c["body"] = c["body"].replace('"protocol": 3', '"protocol": 2')
+        self.save_db(db)
+        with self.on_linux():
+            for _ in range(2):
+                said = self.watch_once()
+                self.assertIn("mac, the last parent, left nothing: its task-hub is of another version. linux, the parent now, gives "
+                              "cards to machines, but merges nothing and runs no trigger.", said)
+        self.assertEqual((self.leaders()[1], self.handover(), self.tasks_made()), (["linux"], None, made))
+        me = self.parents_state("machine.json")
+        me.pop("handed")
+        self.state_file("machine.json").write_text(json.dumps(me))
+        self.assertNotIn("is the parent now", self.watch_once())
+        self.assertEqual((self.handover()["name"], self.handover()["triggers"]), ("mac", today))
+        with self.on_linux():
+            self.assertIn("machine: linux goes on from what mac left", self.watch_once())
+            self.watch_once()
+        self.assertEqual((self.leaders(), self.handover()["name"], self.tasks_made()), ((["linux"], ["linux"]), "linux", made))
+
+    def test_parents_that_name_no_machine_at_all_leave_the_last_ones(self):
+        self.two_machines()
+        self.both_check()
+        self.machines_issue("linx")
+        self.assertIn("parents names linx, which the Project's Runs on field does not have; going on with parents = mac, linux",
+                      self.watch_once())
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+
+    def test_a_mistake_in_merge_stops_the_watchs_start_only_with_machine(self):
+        """With one machine it is told at each check, as before; the watch goes on once it is corrected."""
+        self.write_config("\n[merge]\nqueue = yes\n")
+        self.assertIn("watch: checking", self.watch_once())
+        self.told_machines(mac="\n[merge]\nqueue = on\n")
+        self.write_config("\n[machine]\nname = mac\n[merge]\nqueue = yes\n")
+        self.assertIn("[merge] queue", self.task("watch", code=1))
+
+    def test_a_parent_whose_config_does_not_read_for_long_steps_down(self):
+        self.both_lead()
+        cfg = self.root / ".config/task-hub/config.ini"
+        good = cfg.read_text()
+        cfg.write_text(good.replace("[runner]", "[runner]\nparallel = many", 1))
+        f = self.state_file("machine.json")
+
+        def fails(**me):
+            f.write_text(json.dumps({**json.loads(f.read_text()), **me}))
+            with unittest.mock.patch.dict(os.environ, self.env):
+                self.load_bin().keep_answering()
+        fails(beat_at=time.time() - 301)
+        self.assertEqual((self.answers()["mac"]["leading"], self.answers()["mac"]["stopped"]), (True, True))
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))  # for a moment: someone edits it
+        fails(stopped=time.time() - 601)
+        self.assertEqual(self.leaders(), ([], []))
+        with self.on_linux():
+            self.assertIn("machine: linux is the parent now\nmachine: linux goes on from what mac left", self.watch_once())
+        cfg.write_text(good)
+        f.write_text(json.dumps({**json.loads(f.read_text()), "beat_at": time.time() - 61}))
+        self.watch_once()
+        with self.on_linux():
+            self.other(steady=15)
+            self.watch_once()
+        self.assertIn("machine: mac is the parent now", self.watch_once())
+
+    def test_what_a_parent_without_the_handover_gave_away_stays_its_choice(self):
+        self.both_lead(triggers="")
+        good = self.handover()
+        self.handover_is("oops")
+        self.mac_stops()
+        tid = self.ready_card(mode="docsonly")
+        with self.on_linux():
+            self.watch_once()
+            self.assertEqual(self.parents_state("machines.json")["chosen"], {tid: ["linux"]})
+            self.wait(tid)
+            self.wait_ended(tid)
+        self.handover_is(f"```json\n{json.dumps({**good, 'chosen': {'99': ['mac']}})}\n```")
+        with self.on_linux():
+            self.assertIn("goes on from what mac left", self.watch_once())
+        self.assertEqual(self.handover()["chosen"].get(tid), ["linux"])
+
+    def test_what_the_parent_leaves_has_no_secret_and_nothing_of_a_goal(self):
+        secret = "s3cret-phone-0123456789"
+        self.both_lead(f"[notify]\nntfy = http://127.0.0.1:9/my-topic\nntfy_token = tk_secret\n[intake]\ntopic = phone\nsecret = {secret}\n",
+                       triggers="tidy = daily 00:00 jyoka/app GOALWORDS and more.\nissues = jyoka/app")
+        tid = self.linux_ran("ok GOALWORDS", title="TITLEWORDS")
+        self.watch_once()
+        reason = f"main went red after #{tid} (no revert PR: pushing failed: https://x:ghp_abcdefghijklmnopqrstu@github.com {self.root}/wt)"
+        state = {"queue": [], "watch": [{"id": tid, "title": "TITLEWORDS", "repo": "jyoka/app", "base": "main", "sha": "b" * 40,
+                                        "pr": "https://github.com/jyoka/app/pull/1", "since": "2099-01-01T00:00:00Z"}],
+                 "paused": {"jyoka/web": {**self.PAUSED["jyoka/web"], "reason": reason, "note": "GOALWORDS"}}}
+        self.state_file("merge-queue.json").write_text(json.dumps(state))
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            key = hub.action_key()
+            text = json.dumps(hub.handover_data(hub.own_machine(), hub.known_machines(), {tid: "In review"}))
+        self.assertIn("main went red after", text)
+        self.assertIn("b" * 40, text)
+        whole = text + json.dumps(self.handover())
+        for word in (secret, "tk_secret", "my-topic", "GOALWORDS", "TITLEWORDS", "ghp_", str(self.root), str(key)):
+            self.assertNotIn(word, whole)
+
+    def test_a_long_record_of_the_triggers_loses_its_oldest_but_no_open_issue(self):
+        self.write_config("\n[machine]\nname = mac\n")
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub, asked = self.load_bin(), []
+            data = {"triggers": [*(f"issue:jyoka/app#{n}" for n in (1, 2, 3)), *(f"every:tidy:{n:04d}" for n in range(60)),
+                                 *(f"ci:jyoka/app:{n:04d}" for n in range(60)), "every:tidy:now"]}
+
+            def gh_json(*args):
+                asked.append(args[1])
+                if gone:
+                    raise RuntimeError("gh: Not Found (HTTP 404)")
+                return [{"number": 1}, {"number": 9}]
+            gone = False
+            with unittest.mock.patch.object(hub, "gh_json", gh_json):
+                for limit, first, issues, asks in ((9999, "every:tidy:0000", 3, 0), (2000, "ci:jyoka/app:0000", 3, 0), (45, None, 1, 1)):
+                    known = {}
+                    with unittest.mock.patch.object(hub, "HANDOVER_MAX", limit):
+                        kept = hub.fit_handover(data, known)["triggers"]
+                    self.assertEqual((sum(k.startswith("issue:") for k in kept), len(asked)), (issues, asks), limit)
+                    self.assertLessEqual(len(json.dumps({"triggers": kept})), limit)
+                    self.assertIn(first, [*kept, None])
+                self.assertEqual((kept[0], known["closed"]), ("issue:jyoka/app#1", ["issue:jyoka/app#2", "issue:jyoka/app#3"]))
+                with unittest.mock.patch.object(hub, "HANDOVER_MAX", 10), self.assertRaises(RuntimeError):
+                    hub.fit_handover(data, known)
+                with unittest.mock.patch.object(hub, "HANDOVER_MAX", 45):  # those seen closed are not asked for again
+                    known, before = {"closed": ["issue:jyoka/app#2", "issue:jyoka/app#3"]}, len(asked)
+                    self.assertEqual((hub.fit_handover(data, known)["triggers"], len(asked)), (["issue:jyoka/app#1"], before))
+                with unittest.mock.patch.object(hub, "HANDOVER_MAX", 20):  # the repo is gone
+                    gone = True
+                    self.assertEqual(hub.fit_handover(data, {})["triggers"], [])
+
+    def test_what_only_another_machines_config_has_is_said_to_wait(self):
+        """`task list` on each machine: the triggers are set on linux alone, and mac is the parent."""
+        self.told_machines(mac="\n[merge]\nqueue = on\n", linux="\n[merge]\nqueue = on\n[triggers]\ntidy = daily 00:00 jyoka/app Tidy.\n")
+        said = "machine: [triggers] waits: only the parent does it, and that is mac now; it is set on linux"
+        self.both_check()
+        for on in (contextlib.nullcontext, self.on_linux):
+            with on():
+                self.assertEqual([x for x in self.task("list").splitlines() if x.startswith("machine:")], [said])
+        self.mac_stops()
+        with self.on_linux():
+            self.watch_once()
+            self.assertNotIn("waits: only the parent", self.task("list"))
+
+    def test_the_parent_ends_its_conflict_fix_before_it_steps_down(self):
+        tid = self.in_review_from_linux("ok FIX=gated")
+        self.push_to_main("hello.txt", "other\n")
+        self.task("merge", tid)
+        self.task()
+        self.wait_for(lambda: "fixing" in self.task("log", tid))
+        self.machines_issue("linux, mac")
+        self.other(steady=15)
+        self.assertIn(f"machine: mac goes on as the parent until its conflict fix of task {tid} has ended", self.watch_once())
+        self.assertEqual(self.leaders(), (["mac"], ["mac"]))
+        Path(self.env["TASK_TEST_AGENT_CALLS"] + ".fix").touch()
+        self.fix_ended(tid)
+        self.assertIn("pushed the merge of", self.task("log", tid, "--full"))
+        self.assertIn("machine: mac is not the parent any more", self.watch_once())
+        self.assertEqual(self.parents_state("merge-queue.json")["queue"], [])
 
     def test_the_line_for_other_machines_is_in_comments_only_with_machine_and_stays_out_of_the_rest(self):
         with unittest.mock.patch.dict(os.environ, self.env):

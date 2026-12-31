@@ -113,10 +113,12 @@ REVIEW_VERDICTS = ["pass", "needs changes", "blocked"]  # its options; a run wit
 MACHINE_FIELD = "Runs on"  # the Project's single-select field that says which machine runs a card ([machine] name)
 MACHINE_NAME = r"(?!any$)[a-z0-9][a-z0-9-]*"  # [machine] name; `--machine any` leaves the choice to the parent
 MACHINE_MARK = "<!-- task-hub machine -->"  # a machine's answer: its one comment on the machines' Issue (write_beat)
+HANDOVER_MARK = "<!-- task-hub handover -->"  # what the parent leaves for the next one, a comment there too (write_handover)
 MACHINE_LABEL = "task-hub-machines"  # the label of that Issue, whose body has the shared settings (shared_settings)
 # how machines read each other's cards and answers; raised only when that changes, not with a release. 2: an answer says
-# how long its machine may be silent (no_answer); one that does not read that would take its cards over too early
-PROTOCOL = 2
+# how long its machine may be silent (no_answer); one that does not read that would take its cards over too early. 3: the
+# parent changes by itself; an earlier version would become it without what the last one left (take_handover)
+PROTOCOL = 3
 # the second line of a comment that moves a card, with [machine] only: what the other machines take in of it (run_line)
 RUN_LINE = "<!-- task-hub run: "
 RUN_REASON = 1000  # characters of the reason in it
@@ -144,8 +146,9 @@ WATCH_SECONDS = 60
 NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, " \
                 "over budget, agent fallback, runs on"
 # told whatever [notify] events says: the merge queue undid a merge that turned the base red, or could not learn
-# whether a merge did, since GitHub had no runner for the base's CI
-ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
+# whether a merge did, since GitHub had no runner for the base's CI; the new parent cannot read what the last one left,
+# so nothing is merged
+ALWAYS_NOTIFY = {"reverted", "base-unchecked", "handover"}
 # a line of the Goal that keeps [autopilot] off this one card, both its start and its merge (a note, a PRD, a step
 # only a human can do). Also as a list item, in emphasis or code, with a period: a miss would start the card.
 # Patterns like this one are kept as strings for re.search and the like, which compile one the first time it is used
@@ -287,6 +290,7 @@ MEM_SECONDS = float(os.environ.get("TASK_MEM_SECONDS") or 60)  # how often a run
 AWAY = STATE / "away"  # <id>.json: what this machine took in of each open card (import_results)
 AWAY_LOCK = STATE / "away.lock"  # held while it takes something in, so two task-hubs here never tell it twice
 ASSIGN_LOCK = STATE / "assign.lock"  # held while the parent gives cards to machines (assign)
+TRIGGERS_LOCK = STATE / "triggers.lock"  # held while TRIGGERS and the cards it notes are made (check_triggers, adopt)
 UNOWNED = STATE / "unowned.json"  # {task id: UNIX time}: In progress cards of this machine it has no live run of (settled)
 # how long such a card is left before it goes Blocked, with [machine] only: the machine whose card was given to this one
 # by a hand on GitHub while it ran takes it back at its own next check (keep_running_card)
@@ -1226,11 +1230,19 @@ def must_lead():
         raise RuntimeError("this machine is not the parent any more, so it left this to the one that is")
 
 
+def handed():
+    """Whether this machine is the parent and its files say what the last parent knew: which merge queue is paused, what
+    the triggers made, what a person took back (take_handover). Only then it merges, runs the triggers, goes on with
+    [autopilot] and sends the digest; a parent without it only gives cards to machines."""
+    return leading() and (not machine_config() or read_json(MACHINE).get("handed") is True)
+
+
 def parent_here():
-    """Whether this machine is the one the shared settings make the parent, also while it is not leading (its watch is
-    stopped, say): its files have the merge queue and the triggers."""
+    """Whether this machine was the parent when it last wrote its answer, also while it is not leading (its watch is
+    stopped, say): its files have the merge queue."""
     m = machine_config()
-    return not m or (known_machines()["parents"] or [""])[0] == m["name"]
+    me = read_json(MACHINE) if m else {}
+    return not m or me.get("leading") is True and me.get("name") == m["name"]
 
 
 def trusted(login):
@@ -2194,6 +2206,8 @@ def notification(e):
     """An event's notification (title, body), built from the event and its digest: no LLM, no GitHub."""
     if e["event"] == "update":  # task-hub's own new release, not a task's event
         return f"task-hub {e['version']}", e["reason"]
+    if e["event"] == "handover":  # the parent machine's, not a task's either
+        return "task-hub: nothing is merged", e["reason"]
     d = {**{k: e[k] for k in ("reason", "decision", "pr") if e.get(k)}, **(e.get("digest") or {})}
     body = [f"{k}: {v}" for k in DIGEST_KEYS if k != "pr" for v in (d.get(k) if isinstance(d.get(k), list) else [d.get(k)])
             if v]
@@ -7711,6 +7725,7 @@ def merge_ci(t, e, pr, settings):
         queue_drop(t["id"])
         if settings["revert"]:
             watch_merge(t, e, pr)
+        share_handover()  # now: whoever is the parent next has to watch it too, whatever happens to this machine
         emit(t, "merged", pr=e["pr"], reason=f"merged into {pr['baseRefName']} by the merge queue"
              + (f"; {mine['workflow']}/{mine['check']} was tested on this machine" if tested else ""))
         close_merged(t, {"merged": True, "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]}})
@@ -8651,6 +8666,7 @@ def revert_merge(w, failed):
         state["paused"][repo.lower()] = paused
         state["watch"][:] = [x for x in state["watch"] if not (x["id"] == w["id"] and x.get("since") == w.get("since"))]
     change_merge_state(record)
+    share_handover()
     emit(t, "reverted", pr=revert_pr, reason=reason if revert_pr else f"{reason}; no revert PR: {why}")
     return f"{reason}; " + (f"opened the revert PR {revert_pr}" if revert_pr else f"no revert PR: {why}") + \
         f"; the queue of {repo} is paused"
@@ -8876,9 +8892,9 @@ take_over = ask
 phone =
 ```
 
-- `parents`: the machine whose name comes first does what is done once per board (merges, triggers, giving cards to \
-machines, ...). A machine reads it when its `task watch` starts: stop every machine's watch before you change it, then \
-start them again.
+- `parents`: one machine at a time, the parent, does what is done once per board (merges, triggers, giving cards to \
+machines, ...): the first of these that answers. When it stops answering, the next one takes over by itself; a machine \
+that is not named here never does. Read at every check (`task machine parent <name>` puts a name first).
 - `paused`: the machines that start no new card, with commas. What runs there goes on. Read at every check \
 (`task machine pause <name>`, `task machine resume <name>`).
 - `take_over`: what becomes of a card whose machine stopped answering while it ran. `ask`: you are told, and decide. A \
@@ -8886,7 +8902,7 @@ time, such as `3h`: the parent starts it on another machine after that, once per
 - `phone`: the one machine that sends notifications to the phone (`[notify] ntfy`) and listens to it (`task intake`). \
 Empty: the first of `parents` that has `ntfy`. Read at every check.
 
-Each comment below is one machine's answer, which it rewrites itself.
+Each comment below is one machine's answer, which it rewrites itself; one more is what the parent leaves for the next one.
 """
 
 
@@ -8945,18 +8961,20 @@ def with_setting(body, key, value):
 
 def own_machine():
     """This machine's record of its own answer (MACHINE): {id, name, beat, beat_at, back_at, no_answer, short, leading,
-    parent, comment, published}. id: made once, so two machines with the same name in a copied config are told apart.
+    parent, handed, comment, published}. id: made once, so two machines with the same name in a copied config are told apart.
     beat: raised with every write, so an idle machine's answer changes too. beat_at: when the last one was written, as
     this machine's clock says; back_at: when it answered again after it had been silent too long (was_silent).
-    no_answer: what the last one said. stopped: its config does not read now (keep_answering). short: {id: since when} of its Ready cards it has no room for (note_short).
-    leading: what the answer claims; parent: that it claimed it and then saw no one else claim it. published: the rest
+    no_answer: what the last one said. stopped: since when its config does not read (keep_answering).
+    short: {id: since when} of its Ready cards it has no room for (note_short).
+    leading: what the answer claims; parent: that it claimed it and then saw no one else claim it; handed: that its files
+    have what the last parent knew (handed()). published: the rest
     of what the answer says now, {} when that is not known."""
     me, name = read_json(MACHINE), machine_config()["name"]
     if not me.get("id"):
         import uuid
         me = {"id": uuid.uuid4().hex, "beat": 0}
     if me.get("name") != name:  # renamed: it has to claim anew under the new name
-        me.update(name=name, parent=False, published={})
+        me.update(name=name, parent=False, handed=False, published={})
     return me
 
 
@@ -8987,18 +9005,23 @@ def was_silent(t):
 
 def known_machines():
     """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, phone, settings_error, phone_said,
-    seen, absent, counted_at, told, chosen, waiting, gone_told, taken}. seen: {id: {answer, same}}, each other machine's answer and
-    how many checks in a row it stayed the same; absent: {name: checks} of the field's names nobody answers under.
+    seen, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
+    adopted, parent_said}. seen: {id: {answer, same, steady}}, each other machine's answer, how many checks in a row it
+    stayed the same, and over how many it has gone on answering (note_answers); absent: {name: checks} of the field's names
+    nobody answers under.
     told: the cards that name no machine and that the person was told of. The parent's: chosen: {id: names} it gave
     each card to itself, [name], or [the last one, the new one] while it is not known whether GitHub took the new one
     (any other name on a card is a person's choice); waiting: {id: why} no machine can take it now;
-    gone_told: {id: machine} the person was told is gone; taken: the cards it took over once (take_over)."""
+    gone_told: {id: machine} the person was told is gone; taken: the cards it took over once (take_over).
+    handover: {comment, data, error}, what the parent leaves for the next one, as last read or written; decided and left:
+    what this machine took over of it (handover_data); adopted: chosen as it was then (adopt); parent_said:
+    what was said last of why nobody is the parent."""
     known, repo = read_json(MACHINES), board_config()[2]
     if known.get("repo") != repo:
         known = {"repo": repo}
     for key, empty in (("parents", list), ("paused", list), ("seen", dict), ("absent", dict), ("told", list),
                        ("chosen", dict), ("waiting", dict), ("gone_told", dict), ("taken", list), ("take_over", int),
-                       ("phone", str)):
+                       ("phone", str), ("handover", dict), ("decided", dict), ("left", list), ("adopted", dict)):
         if not isinstance(known.get(key), empty):
             known[key] = empty()
     known["chosen"] = {i: names for i, names in known["chosen"].items() if isinstance(names, list) and names}
@@ -9079,19 +9102,28 @@ def machine_issue(known, search=False, make=True):
     return numbers[0]
 
 
-def read_settings(known, make=True, parents=True):
+def read_settings(known, make=True, search=True):
     """Read the shared settings into known; returns the lines about it. What does not read leaves the last ones that
-    did. RuntimeError when there never were any: then nobody knows who the parent is.
-    parents: False at a check, which takes the rest over but not who the parent is, and says an error once."""
+    did, and is said once (with search each time). RuntimeError when there never were any: then nobody knows who the parent is.
+    search: look for the Issue by its label again; not at every check."""
     try:
-        i = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known, search=parents, make=make)}")
+        i = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known, search=search, make=make)}")
         read = shared_settings(i.get("body") or "")
         for key, names in (("paused", read["paused"]), ("phone", [read["phone"]] * bool(read["phone"]))):
             options = machine_options(*names)
             if options and (bad := [n for n in names if n not in options]):
                 raise ValueError(f"{key} names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not have")
-        known.update(read if parents else {k: v for k, v in read.items() if k != "parents"}, settings_error="")
-        return []
+        # not refused, as those are: the machine may be gone for good, and the others in the line go on
+        told, options = known.get("settings_error"), (board().get("runs_on") or {}).get("options") or {}
+        if options and set(read["parents"]) - set(options) - set(known["parents"]):  # a new one: maybe added meanwhile
+            options = machine_options(*read["parents"])
+        bad = [n for n in read["parents"] if options and n not in options]
+        if len(bad) == len(read["parents"]):  # nobody would be the parent
+            raise ValueError(f"parents names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not have")
+        known.update(read, settings_error=f"parents names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not "
+                                          "have; passed over" if bad else "")
+        return [f"error: machine: the shared settings: {known['settings_error']}"] \
+            if bad and (search or told != known["settings_error"]) else []
     except (RuntimeError, ValueError) as e:
         where = f"the shared settings (the body of {known['repo']}#{known.get('issue', '?')}) do not read: {e}"
         if not known["parents"]:
@@ -9099,7 +9131,7 @@ def read_settings(known, make=True, parents=True):
         told, known["settings_error"] = known.get("settings_error"), str(e)
         return [f"error: machine: {where}; going on with parents = {', '.join(known['parents'])}, paused = "
                 f"{', '.join(known['paused'])}, take_over = {period(known['take_over'])}, phone = {known['phone']}"
-                ] if parents or told != str(e) else []
+                ] if search or told != str(e) else []
 
 
 def period(n):
@@ -9108,8 +9140,8 @@ def period(n):
 
 
 def read_answers(known):
-    """Every machine's answer on the machines' Issue: {id: {..., comment: the comment's id}}. Only what a trusted
-    login wrote counts."""
+    """Every machine's answer on the machines' Issue: {id: {..., comment: the comment's id}}; and into known what the
+    parent left there for the next one (read_handover). Only what a trusted login wrote counts."""
     rows, page = [], 1
     try:
         while True:
@@ -9122,6 +9154,8 @@ def read_answers(known):
         if re.search(r"\b(404|410)\b|Not Found", str(e)):
             known.pop("issue", None)  # deleted: the next check looks for it again
         raise
+    known["handover"] = read_handover([c for c in rows if (c.get("body") or "").startswith(HANDOVER_MARK)
+                                       and trusted((c.get("user") or {}).get("login"))])
     found = {}
     for c in rows:
         m = re.match(re.escape(MACHINE_MARK) + r"\s*(?:```json\s*)?(\{.*\})", c.get("body") or "", re.S)
@@ -9142,7 +9176,8 @@ def read_answers(known):
 
 def note_answers(known, answers, me, count=False):
     """Keep the others' answers just read. count: this is a check of `task watch`, so an answer that stayed the same
-    is one check nearer to counting as gone."""
+    is one check nearer to counting as gone. steady: the checks from when it was first seen, or was back, to its last new
+    answer: not to now, or one answer of a machine that then goes away would look like a machine that stays."""
     since = time.time() - (known.get("counted_at") or 0)
     count = count and not 0 <= since < COUNT_SECONDS
     seen = {}
@@ -9150,8 +9185,12 @@ def note_answers(known, answers, me, count=False):
         if id_ == me["id"]:
             continue
         last = known["seen"].get(id_)
-        same = last["same"] + count if last and last["answer"].get("beat") == a["beat"] else 0
-        seen[id_] = {"answer": a, "same": same}
+        if last and last["answer"].get("beat") == a["beat"]:
+            seen[id_] = {**last, "answer": a, "same": last["same"] + count}
+            continue
+        # back_at only says that it was away meanwhile, by its own clock: never compared with this one's
+        stayed = last and last["same"] < gone_after(last["answer"]) and last["answer"].get("back_at") == a.get("back_at")
+        seen[id_] = {"answer": a, "same": 0, "steady": last.get("steady", 0) + last["same"] + count if stayed else 0}
     known["seen"] = seen
     if count:
         known["counted_at"] = time.time()
@@ -9181,13 +9220,14 @@ def runs_said(runs):
 
 def write_answer(me, known, leads):
     """Write this machine's answer; NotWritten when GitHub did not take it. leads: whether it claims to be the parent.
+    Returns whether it had been silent too long before, or was by the time GitHub had this one.
     The caller holds MACHINE_LOCK. A machine that was silent too long (answering) may have been replaced meanwhile: it
     is not the parent any more until machine_check says so again, and it looks first whether its comment is still its
     own."""
     back = bool(me.get("beat_at")) and not answering(me)
     try:
         if not answering(me):
-            me["parent"] = False
+            me.update(parent=False, handed=False)
             save_machine(me)
             note_answers(known, answers := read_answers(known), me)
             if same_name(known):
@@ -9195,14 +9235,15 @@ def write_answer(me, known, leads):
             me["comment"] = (answers.get(me["id"]) or next(
                 (x["answer"] for x in known["seen"].values() if x["answer"]["name"] == me["name"]), {})).get("comment")
         elif not leads and me.get("parent"):
-            me["parent"] = False
+            me.update(parent=False, handed=False)
             save_machine(me)  # before the answer says so: leading() here ends before another machine may begin
         runs, about = own_runs(), about_machine(me)
         me["beat"] = int(me.get("beat") or 0) + 1
         at = time.time()  # before it is sent: the others see it later than this, never earlier
         answer = {"name": me["name"], "id": me["id"], "leading": leads, "parents": known["parents"],
-                  "protocol": PROTOCOL, "beat": me["beat"], **about, "room": own_room(), "runs": runs}
-        me["published"] = {}  # until GitHub said yes
+                  "protocol": PROTOCOL, "beat": me["beat"], **about, "room": own_room(), "runs": runs,
+                  "back_at": now() if back else me.get("back_at") or ""}
+        me["published"], before = {}, dict(me)  # until GitHub said yes
         save_machine(me)
         body = f"{MACHINE_MARK}\n```json\n{json.dumps(answer)}\n```"
         repo, made = f"repos/{known['repo']}/issues", None
@@ -9219,8 +9260,11 @@ def write_answer(me, known, leads):
     me.update(comment=made["id"], beat_at=at, leading=leads, no_answer=about["no_answer"],
               published={"parents": known["parents"], "runs": runs_said(runs), "about": about})
     if back:
-        me["back_at"] = now()
+        me["back_at"] = answer["back_at"]
+    if late := not answering(before):  # it took so long that another machine may have become the parent before it came
+        me.update(parent=False, handed=False)
     save_machine(me)
+    return back or late
 
 
 def still_claims(me):
@@ -9254,12 +9298,14 @@ def comes_first(name, parents, other):
 def machine_check(watching=False, restarted=False):
     """With several machines, at the start of every check: read the others' answers, write this one's when it is due,
     and settle who the parent is. Returns (why this machine must start, resume and block nothing now, or "", the lines
-    for the output). watching: a check of `task watch`; restarted: its first one, which reads the shared settings.
+    for the output). watching: a check of `task watch`; restarted: its first one, which looks for the machines' Issue again.
 
-    The parent is the first of `parents`. It claims it (leading: true in its answer), reads the answers again, and
-    begins only when no other machine that answers claims it too. When one does, the later of the two in `parents`
-    steps down, and the earlier waits until it has. A machine that stopped answering is not waited for, though its
-    comment still says `leading: true`: it stopped by itself before anyone could count it as gone (leading)."""
+    The parent is the first of `parents` that answers (should_lead). It claims it (leading: true in its answer), reads the
+    answers again, and begins only when no other machine that answers claims it too. When one does, the later of the two
+    in `parents` steps down, and the earlier waits until it has. A machine that stopped answering is not waited for,
+    though its comment still says `leading: true`: it stopped by itself before anyone could count it as gone (leading).
+    A parent that steps down leaves what it knows for the next one first (hand_over), and the next one begins with that
+    (take_handover)."""
     if not machine_config():
         return "", []
     _options_read.clear()
@@ -9278,19 +9324,51 @@ def machine_check(watching=False, restarted=False):
     return why, lines + ([f"error: machine: {why}; no card is started or resumed here meanwhile"] if why else [])
 
 
+def claimers(known):
+    """The other machines that answer and say that they are the parent."""
+    return [a for a in others(known) if a.get("leading") is True]
+
+
+def can_lead(a):
+    """Whether the machine of answer a takes its turn in `parents`. Not one whose config does not read (keep_answering):
+    it answers, but would never claim it."""
+    return a.get("protocol") == PROTOCOL and not a.get("stopped") and a["name"] in a["parents"]
+
+
+def should_lead(me, known, rivals):
+    """Whether this machine claims to be the parent, or goes on claiming it. It begins to when no machine before it in
+    `parents` answers and nobody claims it. It stops when one before it has gone on answering for as long as a silent one
+    is waited for (steady): one that comes back for a moment changes nothing. rivals: claimers(known)."""
+    name, order = me["name"], known["parents"]
+    if name not in order:
+        return False
+    ahead = [x for x in known["seen"].values() if x["same"] < gone_after(x["answer"]) and can_lead(x["answer"])
+             and not comes_first(name, order, x["answer"])]
+    if me.get("leading") and answering(me):
+        return not any(x.get("steady", 0) >= gone_after(x["answer"]) for x in ahead) \
+            and all(comes_first(name, order, a) for a in rivals)
+    # one that never answered is waited for as long as one that stopped: it may only not have started yet
+    options, there = (board().get("runs_on") or {}).get("options") or {}, {x["answer"]["name"] for x in known["seen"].values()}
+    return not rivals and not ahead and all(known["absent"].get(n, 0) >= NO_ANSWER_CHECKS for n in order[:order.index(name)]
+                                            if n in options and n not in there)
+
+
 def settle_parent(me, known, watching, restarted):
     """machine_check under its lock. Changes me and known; RuntimeError when GitHub cannot be asked."""
     name, lines = me["name"], []
-    lines += read_settings(known, parents=restarted or not known["parents"])
+    lines += read_settings(known, search=restarted or not known["parents"])
     answers = read_answers(known)
     if (answers.get(me["id"]) or {}).get("beat", 0) > int(me.get("beat") or 0):
         # someone else writes this machine's answer: its files were copied to another machine, the id with them. A new
         # id makes them two machines with one name, which same_name stops
         import uuid
-        me.update(id=uuid.uuid4().hex, beat=0, beat_at=0, parent=False, published={}, comment=None)
+        me.update(id=uuid.uuid4().hex, beat=0, beat_at=0, parent=False, handed=False, published={}, comment=None)
     note_answers(known, answers, me, count=watching)
-    me["comment"] = (answers.get(me["id"]) or {}).get("comment") or me.get("comment")
-    rivals = [a for a in others(known) if a.get("leading") is True]
+    own = answers.get(me["id"]) or {}
+    me["comment"] = own.get("comment") or me.get("comment")
+    if me.get("leading") and own.get("leading") is not True:  # someone removed its comment: nobody sees its claim
+        me["leading"] = False
+    rivals = claimers(known)
     why = ""
     if same_name(known):  # it does not answer either: the one that was there first goes on
         why = f"another machine is named {name} too ([machine] name in {home(CONFIG)}); give each its own name. After " \
@@ -9299,35 +9377,347 @@ def settle_parent(me, known, watching, restarted):
         why = f'several machines share this board, but the Project has no single-select field "{MACHINE_FIELD}": add ' \
               "it, with one option per machine"
     if why:
-        me["parent"] = False
+        me.update(parent=False, handed=False)
         return why, lines
-    first = known["parents"][0] == name
-    leads = first and all(comes_first(name, known["parents"], a) for a in rivals)
+    # whether it has been the parent all along: whoever claims it meanwhile sees that, and waits
+    went_on = me.get("parent") is True and bool(me.get("leading")) and answering(me)
+    leads = should_lead(me, known, rivals)
+    if went_on and not leads:
+        if until := hand_over(me, known):
+            leads = True
+            lines.append(f"machine: {name} goes on as the parent until {until}")
+        else:
+            lines.append(f"machine: {name} is not the parent any more (parents: {', '.join(known['parents'])})")
+    if me.get("leading") and not went_on and not leads and not known["handover"]:
+        # it was the last parent, before there were handovers: whoever leads now waits for one (take_handover)
+        write_handover(me, known)
     if answer_due(me, known, leads):
         claimed = leads and bool(me.get("leading")) and answering(me)
-        write_answer(me, known, leads)
-        if leads and not claimed:  # write, then read: of two that claim it at once, at least one sees the other
+        back = write_answer(me, known, leads)
+        went_on = went_on and claimed and not back
+        if leads and (back or not claimed):  # write, then read: of two that claim it at once, at least one sees the other
             note_answers(known, read_answers(known), me)
-            rivals = [a for a in others(known) if a.get("leading") is True]
-    me["parent"] = leads and not rivals and not same_name(known)
-    if first and rivals:
-        lines.append(f"error: machine: {rivals[0]['name']} is the parent too (its parents: "
-                     f"{', '.join(map(str, rivals[0]['parents']))}; here: {', '.join(known['parents'])}); "
-                     + (f"{name} waits until it has stepped down" if leads else f"{name} leaves it to that machine")
-                     + "; stop `task watch` on both, then start both again")
-    named = next((a for a in others(known) if a["name"] == known["parents"][0]), None)
-    if named and not rivals and named["parents"][:1] != [named["name"]]:  # it read other settings: nobody claims it
-        lines.append(f"error: machine: nobody is the parent: {named['name']} still goes by other shared settings (parents: "
-                     f"{', '.join(map(str, named['parents']))}); start its `task watch` again")
-    if not first and not rivals and known["parents"][0] not in {x["answer"]["name"] for x in known["seen"].values()}:
-        lines.append(f"error: machine: nobody is the parent: no machine named {known['parents'][0]} has answered yet "
-                     f"(parents: {', '.join(known['parents'])}); start its `task watch`, or correct parents in the "
-                     "machines' Issue (`task machine` shows it) and start `task watch` again")
+            rivals = claimers(known)
+    me["parent"] = leads and (went_on or not rivals) and not same_name(known)
+    if me["parent"]:
+        if not went_on:
+            lines.append(f"machine: {name} is the parent now")
+            known["adopted"] = dict(known["chosen"])
+        lines += take_handover(me, known, went_on and me.get("handed") is True)
+    else:
+        me["handed"] = False
+        if rivals and read_queue():  # from an earlier time as the parent: the one there now has its own, from the column
+            change_queue(lambda q: q.clear())
+        if leads:
+            lines.append(f"machine: {rivals[0]['name']} says that it is the parent too; {name} waits until it has stepped down")
+    lines += nobody_leads(me, known, leads, rivals, restarted)
     parent = rivals[0] if rivals else None
     if parent and not me["parent"] and parent.get("protocol") != PROTOCOL:
         why = f"{parent['name']}, the parent, runs a task-hub that reads the cards differently (protocol " \
               f"{parent.get('protocol')}, here {PROTOCOL}): `task update` on both"
     return why, lines
+
+
+def nobody_leads(me, known, leads, rivals, again):
+    """Why nobody is the parent, once while it stays so (again: once more): nobody merges, runs the triggers or gives
+    cards away then."""
+    name, order, said = me["name"], known["parents"], ""
+    if not leads and not rivals and not any(can_lead(a) and a["name"] in order for a in others(known)):
+        there = {x["answer"]["name"] for x in known["seen"].values()}
+        missing = [n for n in order if n != name and n not in there]
+        said = f"error: machine: nobody is the parent: {', '.join(order)} {'does' if len(order) == 1 else 'do'} not answer; " \
+               f"start `task watch` there, or put another machine first (`task machine parent {name}`)" if name not in order \
+            else f"note: machine: nobody is the parent yet: {', '.join(missing)} never answered; {name} takes its place " \
+                 f"after {NO_ANSWER_CHECKS} checks without it" if missing else ""
+    before, known["parent_said"] = known.get("parent_said"), said
+    return [said] if said and (again or said != before) else []
+
+
+def parent_name(known):
+    """The machine that is the parent, as far as this one knows; "" when nobody is."""
+    return machine_config()["name"] if leading() else next((a["name"] for a in claimers(known)), "")
+
+
+def parent_jobs():
+    """What this machine's config asks for that only the parent does, as names of the config."""
+    c = config()
+    return [name for name, there in (("[triggers]", c.has_section("triggers") and any(v.strip() for v in c["triggers"].values())),
+                                     ("[merge] queue", c["merge"].get("queue", "").strip().lower() == "on"),
+                                     ("[autopilot]", bool(autopilot_repos())),
+                                     ("[digest]", bool(c["digest"].get("at", "").strip()))) if there]
+
+
+def parent_lines():
+    """`task list`: what waits because of who the parent is, from what this machine last read. A job that only another
+    machine's config has goes on once that one is the parent; and nothing is merged while the handover does not read."""
+    if not machine_config():
+        return []
+    known, name = known_machines(), machine_config()["name"]
+    lines = [f"error: machine: nothing is merged and no trigger runs: {known['handover']['error']}"] \
+        if known["handover"].get("error") and leading() and not handed() else []
+    jobs = {name: parent_jobs()}
+    for a in (x["answer"] for x in known["seen"].values()):
+        if isinstance(a.get("jobs"), list) and a["name"] in known["parents"]:
+            jobs[a["name"]] = [j for j in a["jobs"] if isinstance(j, str)]
+    parent = parent_name(known)
+    for job in dict.fromkeys(j for n in sorted(jobs) for j in jobs[n] if parent in jobs and j not in jobs[parent]):
+        who = [n for n in jobs if job in jobs[n]]
+        lines.append(f"machine: {job} waits: only the parent does it, and that is {parent} now; it is set on {', '.join(who)}")
+    return lines
+
+
+# ---------- several machines: what the parent leaves for the next one ----------
+
+HANDOVER_MAX = COMMENT_MAX  # characters of its JSON; GitHub takes GITHUB_MAX in a comment
+HANDOVER_PARTS = {"name": str, "id": str, "n": int, "chosen": dict, "taken": list, "paused": dict, "watch": list,
+                  "triggers": list, "decided": dict, "left": list, "digest": str}
+PAUSED_KEYS = ("id", "repo", "base", "sha", "pr", "revert", "since", "reason")
+WATCH_KEYS = ("id", "repo", "pr", "base", "sha", "since", "rerun_at", "no_runner")
+
+
+def misread(data):
+    """The parts of a handover that are not as handover_data makes them; [] when the next parent can go on from it."""
+    texts = lambda x: isinstance(x, list) and all(isinstance(i, str) for i in x)
+
+    def row(x, *needs):  # a merge that is watched, or a paused queue
+        return isinstance(x, dict) and all(isinstance(v, dict if k == "no_runner" else str) for k, v in x.items()) \
+            and all(x.get(k) for k in needs) and x["id"].isdigit() and re.fullmatch(r"[\w.-]+/[\w.-]+", x["repo"])
+    return [k for k, kind in HANDOVER_PARTS.items() if not isinstance(data.get(k), kind)] or [
+        k for k in ("taken", "triggers", "left") if not texts(data[k])] or [
+        k for k in ("chosen", "decided") if not all(map(texts, data[k].values()))] or [
+        k for k, there in (("paused", all(row(x, "id", "repo") for x in data["paused"].values())),
+                           # sha is "" until GitHub names the merge commit (watch_merge): watch_step asks for it
+                           ("watch", all(row(x, "id", "repo", "pr", "base") and "sha" in x for x in data["watch"]))) if not there]
+
+
+def read_handover(comments):
+    """The handover among the machines' Issue's comments: {comment: its id, data, error: why it does not read}, {} when
+    there is none yet. One that does not read is never passed over for another: it may be the newer one."""
+    found = []
+    for c in comments:
+        try:
+            m = re.search(r"```json\s*(\{.*\})\s*```", c["body"], re.S)
+            data = json.loads(m[1]) if m else {}
+            if bad := misread(data):
+                raise ValueError(f"no {', '.join(bad)} in it")
+        except ValueError as e:
+            return {"comment": c.get("id"), "data": {}, "error": f"what the last parent left (a comment on the machines' "
+                                                                 f"Issue) does not read: {e}"}
+        found.append({"comment": c.get("id"), "data": data, "error": ""})
+    return max(found, key=lambda x: (x["data"]["n"], x["comment"] or 0), default={})
+
+
+def cached_statuses():
+    """{card: Status} of the open cards as this machine last read the board; {} when it did not."""
+    data = read_json(BOARD_CACHE)
+    items = data.get("items") if data.get("key") == list(board_config()) and isinstance(data.get("items"), list) else []
+    return {str(i["content"]["number"]): canonical((i.get("status") or {}).get("name") or "") for i in items
+            if (i.get("content") or {}).get("number")}
+
+
+def autopilot_decided():
+    """{card: [commits]}: the reviewed commits whose merge was decided here: [autopilot] or a person queued it (and may have
+    taken it out again), or [autopilot] left it to the person. By commit, since two machines' clocks are never compared."""
+    commit, found = {}, {}
+    for e in all_events():
+        if e["event"] == IN_REVIEW and e.get("sha"):
+            commit[e.get("id")] = e["sha"]
+        elif e["event"] == "queued" or e["event"] == "autopilot" and e.get("action") in ("merge", "skip"):
+            if (sha := commit.get(e.get("id"))) and sha not in found.setdefault(e["id"], []):
+                found[e["id"]].append(sha)
+    return {i: shas for i, shas in found.items() if shas}
+
+
+def handover_data(me, known, statuses):
+    """What the next parent needs of this one, without its number: {chosen, taken: as in known_machines; paused, watch: as in
+    MERGE_QUEUE, not its queue, which the wait for merge column has; triggers: the keys of TRIGGERS, the oldest first;
+    decided: autopilot_decided; left: the open cards that ever left Backlog; digest: the day of the last one}. Only
+    the keys named above: no secret, no path, no Goal and no title. statuses: {card: Status} of the open cards."""
+    merge = read_merge_state()
+    said = lambda text: clip(without_secrets(str(text)).replace(str(Path.home()), "~"), 500)
+    decided = {i: list(shas) for i, shas in known["decided"].items()}
+    for i, shas in autopilot_decided().items():
+        decided[i] = [*decided.get(i, []), *(x for x in shas if x not in decided.get(i, []))]
+    is_in = lambda i, *where: not statuses or statuses.get(i) in (where or statuses.values())
+    moved = {i for i, status in statuses.items() if status and status != BACKLOG}  # back in Backlog, it is the person's
+    sent = read_json(DIGEST_SENT).get("sent")
+    seen = read_json(TRIGGERS).get("seen")
+    return {"name": me["name"], "id": me["id"], "chosen": known["chosen"], "taken": known["taken"],
+            "paused": {repo: {k: said(p[k]) if k == "reason" else p[k] for k in PAUSED_KEYS if k in p}
+                       for repo, p in ((repo, {"repo": repo, **p}) for repo, p in merge["paused"].items())},
+            "watch": [{k: w[k] for k in WATCH_KEYS if k in w} for w in merge["watch"]],
+            "triggers": list(seen) if isinstance(seen, dict) else [],
+            "decided": {i: shas for i, shas in decided.items() if is_in(i, IN_REVIEW, WAIT_FOR_MERGE)},
+            "left": sorted(i for i in {*left_backlog(), *known["left"], *moved} if i and is_in(i)),
+            "digest": sent if isinstance(sent, str) else ""}
+
+
+def open_issues(repo):
+    """The numbers of repo's open Issues; none when the repo is not there any more."""
+    found, page = set(), 1
+    try:
+        while True:
+            got = gh_json("api", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
+            found |= {i["number"] for i in got}
+            if len(got) < 100:
+                return found
+            page += 1
+    except RuntimeError as e:
+        if re.search(r"\b(404|410)\b|Not Found", str(e)):
+            return set()
+        raise
+
+
+def fit_handover(data, known):
+    """data, short enough for a comment: what the triggers made longest ago goes first. An `issue:` key goes last, and only
+    once its Issue is closed: while it is open, its card would be made a second time (known["closed"]: those seen closed)."""
+    left = len(json.dumps(data)) - HANDOVER_MAX
+    keys, closed = data["triggers"], set(known.get("closed") or [])
+
+    def drop(key):
+        nonlocal left
+        left -= len(json.dumps(key)) + 2
+        gone.add(key)
+    gone = set()
+    for kind in ("every:", "ci:"):  # a past period never comes again; a run may still be its workflow's last one
+        for key in keys:
+            if left > 0 and key.startswith(kind):
+                drop(key)
+    issues = {k: m[1] for k in keys if (m := re.fullmatch(r"issue:([\w.-]+/[\w.-]+)#\d+", k))}
+    for repo in ("", *dict.fromkeys(issues.values())):  # first those already seen closed: asked for once
+        if repo and left > 0:
+            there = open_issues(repo)
+            closed |= {k for k, r in issues.items() if r == repo and int(k.rpartition("#")[2]) not in there}
+        for key in issues:
+            if left > 0 and key in closed and key not in gone:
+                drop(key)
+    known["closed"] = sorted(closed & gone)
+    if left > 0:
+        raise RuntimeError("what the next parent needs is too long for a comment")
+    return {**data, "triggers": [k for k in keys if k not in gone]}
+
+
+def write_handover(me, known, statuses=None):
+    """Write what the next parent needs on the machines' Issue, when it changed. The caller holds MACHINE_LOCK, is the
+    parent, and has just read what was there (known["handover"]). RuntimeError, and what was there stays, when the next
+    parent could not read it."""
+    last = known["handover"]
+    data = fit_handover(handover_data(me, known, cached_statuses() if statuses is None else statuses), known)
+    known["left"] = data["left"]  # also what only the board said: this machine has no event of it
+    before = last.get("data") or {}
+    if {k: v for k, v in before.items() if k != "n"} == data:
+        return
+    data["n"] = int(before.get("n") or 0) + 1
+    if bad := misread(data):  # a file of this machine is broken
+        raise RuntimeError(f"the next parent could not read it: no {', '.join(bad)} in it, from the files in {home(STATE)}")
+    body = f"{HANDOVER_MARK}\nWhat the next parent needs to go on. The parent rewrites it; please leave it as it is.\n\n" \
+           f"```json\n{json.dumps(data)}\n```"
+    where = f"repos/{known['repo']}/issues"
+    made = gh_json("api", f"{where}/comments/{last['comment']}", "-X", "PATCH", "-f", f"body={body}") if last.get("comment") \
+        else gh_json("api", f"{where}/{machine_issue(known)}/comments", "-X", "POST", "-f", f"body={body}")
+    known["handover"] = {"comment": made["id"], "data": data, "error": ""}
+
+
+def share_handover(statuses=None):
+    """The parent's, after it changed something the next one needs: write it now (write_handover). Never raises; the
+    next check writes what did not get there. Returns the lines about it."""
+    if not machine_config() or not handed():
+        return []
+    try:
+        with file_lock(MACHINE_LOCK, wait=True) as held:
+            if held and handed():  # it may have stepped down while this waited
+                known = known_machines()
+                write_handover(own_machine(), known, statuses)
+                write_cache(MACHINES, json.dumps(known, indent=1))
+    except (RuntimeError, OSError) as e:
+        return [f"error: machine: what the next parent needs could not be written: {e}; trying again at the next check"]
+    return []
+
+
+def hand_over(me, known):
+    """This machine stops being the parent: first by its own record, so that no task-hub here changes anything more, then
+    what the next one needs goes to GitHub. Its answer says so after this. Returns "", or until when it goes on:
+    nothing that only the parent does is cut short, and nobody else begins before its answer says so."""
+    if fixes := [r["id"] for r in own_runs() if r["stage"] == "conflict-fix"]:
+        return f"its conflict fix of task {', '.join(fixes)} has ended"
+    with file_lock(MERGE_WORK_LOCK) as merges, file_lock(ASSIGN_LOCK) as assigns, file_lock(TRIGGERS_LOCK) as triggers:
+        if not (merges and assigns and triggers):
+            return "another task-hub on this machine has done its part"
+        had = me.get("handed") is True
+        me.update(parent=False, handed=False)
+        save_machine(me)
+        try:
+            if had or not known["handover"]:  # else what is there is another machine's, or does not read
+                write_handover(me, known)
+        except (RuntimeError, OSError) as e:
+            me.update(parent=True, handed=had)
+            save_machine(me)
+            return f"what the next one needs is written ({e})"
+        change_queue(lambda q: q.clear())  # a test of it on this machine stops with it (local_ci_wanted)
+    return ""
+
+
+def take_handover(me, known, went_on):
+    """This machine is the parent: see that its files say what the parent before it knew, then that the handover is its
+    own, and only then let it merge and run the triggers (me["handed"]). Its own handover: nobody was the parent since, so
+    its files are right. Another machine's: its files are from an earlier time, and are replaced, never added to. None
+    yet: this machine is the first one, and its files are what there is. One that does not read: a person has to look.
+    went_on: it was the parent with the right files all along, whatever the comment says now. Returns the lines."""
+    last = known["handover"]
+    theirs = not last or last.get("error") or last["data"]["id"] != me["id"]
+    if went_on and not theirs:
+        return []
+    lines, where = [], f"https://github.com/{known['repo']}/issues/{known.get('issue')}"
+    bad, fix = last.get("error"), "Correct that comment, or delete it: then {0} goes on from its own records"
+    old = [x["answer"]["name"] for x in known["seen"].values() if x["answer"].get("leading") is True
+           and x["answer"].get("protocol") != PROTOCOL]
+    if not last and old:
+        bad = f"{old[0]}, the last parent, left nothing: its task-hub is of another version"
+        fix = f"`task update` and `task watch` there: then it leaves what it knows. If {old[0]} is gone for good, delete its " \
+              "comment: then {0} goes on from its own records"
+    if bad and not went_on:
+        me["handed"] = False
+        why = f"{bad}. {me['name']}, the parent now, gives cards to machines, but merges nothing and runs no " \
+              f"trigger. {fix.format(me['name'])} ({where})"
+        if known.get("handover_told") != bad:
+            known["handover_told"] = bad
+            notify({"event": "handover", "reason": why})
+        return [f"error: machine: {why}"]
+    known["handover_told"] = ""
+    try:
+        if last and not went_on and theirs:
+            adopt(last["data"], known)
+            lines.append(f"machine: {me['name']} goes on from what {last['data']['name']} left")
+        write_handover(me, known)
+    except (RuntimeError, OSError) as e:
+        me["handed"] = went_on
+        return [f"error: machine: {me['name']} merges nothing and runs no trigger yet: {e}"]
+    me["handed"] = True
+    return lines
+
+
+def adopt(data, known):
+    """Put what another parent left in place of what this machine's files say."""
+    titles = {i: e.get("title", "") for i, e in newest_status_events().items()}
+    began = now()  # by this machine's clock: how long a merge's CI may take is counted anew
+    watch = [{**w, "title": titles.get(w["id"], ""), "since": began, **({"rerun_at": began} if w.get("rerun_at") else {})}
+             for w in data["watch"]]
+    change_merge_state(lambda state: state.update(queue=[], watch=watch, paused=dict(data["paused"])))
+    with file_lock(TRIGGERS_LOCK) as held:
+        if not held:  # not waited for: it may be waiting for MACHINE_LOCK, which is held here
+            raise RuntimeError("another task-hub on this machine runs the triggers")
+        state = read_json(TRIGGERS)
+        if data["triggers"] or state:
+            seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+            state.update(seen={k: seen.get(k) or {"at": "", "issue": ""} for k in data["triggers"]}, checked_at=0)
+            write_atomic(TRIGGERS, json.dumps(state))
+    if data["digest"] or DIGEST_SENT.exists():
+        write_atomic(DIGEST_SENT, json.dumps({"sent": data["digest"], "time": began}))
+    # what this machine gave away since it is the parent stays its choice (it does that without these records)
+    since = {i: names for i, names in known["chosen"].items() if known["adopted"].get(i) != names}
+    known.update(chosen={**data["chosen"], **since}, adopted=dict(data["chosen"]),
+                 taken=list(data["taken"]), decided=dict(data["decided"]), left=list(data["left"]),
+                 waiting={}, gone_told={}, told=[])
 
 
 # ---------- which machine takes a card: room, the parent's choice, machines that stopped answering ----------
@@ -9417,6 +9807,7 @@ def about_machine(me):
     """What this machine's answer says for the parent's choice, but for its room, which changes all the time."""
     m = machine_settings()
     return {"no_answer": m["no_answer"], "parallel": 0 if me.get("stopped") else parallel(strict=False),
+            "stopped": bool(me.get("stopped")), "jobs": parent_jobs(),
             "agent": config()["runner"]["agent"].strip().lower(),
             "agents": own_agents(), "repos": m["repos"], "prepared": prepared_repos(),
             "share": any(v.strip() for v in config()["share"].values()), "ntfy": ntfy_target() is not None,
@@ -9644,7 +10035,7 @@ def mind_gone(open_, changed):
         if given and not known["waiting"].get(t["id"]):  # assign moves it, or finds that no machine can take it
             continue
         silent = next((gone_after(x["answer"]) for x in known["seen"].values() if x["answer"]["name"] == on), NO_ANSWER_CHECKS)
-        if t["status"] == IN_PROGRESS and known["take_over"] and n >= known["take_over"] and t["id"] not in taken:
+        if t["status"] == IN_PROGRESS and known["take_over"] and n >= known["take_over"] and t["id"] not in taken and handed():
             back = still_on(t["id"], ask_machines())  # read again: this check may have taken long
             card = card_now(t)
             if back or gone_for(on, known_machines()) is None or card.get("status") != IN_PROGRESS \
@@ -9653,6 +10044,7 @@ def mind_gone(open_, changed):
             must_lead()
             taken.append(t["id"])
             keep_known(taken=taken)  # first: once per card, whatever fails after it
+            share_handover()
             set_runs_on(t, "")
             set_status(t, READY, reason=f"{on} has not answered for {silent + n} min; another machine takes it over")
             changed.append({"id": t["id"], "title": t["title"], "now": READY})
@@ -9751,16 +10143,22 @@ def ask_machines(write=False):
 
 def keep_answering():
     """After a check of `task watch` that a config which does not read stopped: this machine answers all the same, with no
-    slot (stopped), so nobody gives it a card and nobody takes its runs over. Never raises."""
+    slot (stopped), so nobody gives it a card and nobody takes its runs over. The parent steps down when that lasts as long
+    as a silence of its own may (silent_after): it does nothing of a parent meanwhile. Never raises."""
     with contextlib.suppress(RuntimeError, OSError, SystemExit):
         if machine_config():
             with file_lock(MACHINE_LOCK, wait=True) as held:
                 if held:
                     me, known = own_machine(), known_machines()
-                    me["stopped"] = True
+                    since = me.get("stopped")
+                    me["stopped"] = since if isinstance(since, (int, float)) and since > 1 else time.time()
                     save_machine(me)
-                    if known["parents"] and answer_due(me, known, still_claims(me)):
-                        write_answer(me, known, still_claims(me))
+                    leads = still_claims(me)
+                    if leads and time.time() - me["stopped"] >= silent_after(me):
+                        leads = bool(me.get("parent") and hand_over(me, known))  # what it says it waits for
+                    if known["parents"] and answer_due(me, known, leads):
+                        write_answer(me, known, leads)
+                    write_cache(MACHINES, json.dumps(known, indent=1))
 
 
 def tell_machines():
@@ -10021,9 +10419,9 @@ class Unowned:
             write_cache(UNOWNED, json.dumps(self.now))
 
 
-def change_paused(what, name):
-    """`task machine pause|resume <name>`: the machine's name in or out of `paused` in the shared settings, which every
-    machine reads at its next check. Returns what changed as one line."""
+def change_shared(what, name):
+    """`task machine parent|pause|resume <name>`: the machine first in `parents`, or in or out of `paused`, in the shared
+    settings, which every machine reads at its next check. Returns what changed as one line."""
     options = (board().get("runs_on") or {}).get("options") or {}
     name = name.strip().lower()
     if name not in options:
@@ -10031,34 +10429,39 @@ def change_paused(what, name):
     known = known_machines()
     where = f"repos/{known['repo']}/issues/{machine_issue(known, search=True, make=False)}"
     body = gh_json("api", where).get("body") or ""
+    key = "parents" if what == "parent" else "paused"
     try:
-        paused = shared_settings(body)["paused"]
-        if (name in paused) == (what == "pause"):
+        names = shared_settings(body)[key]
+        if what == "parent" and names[0] == name:
+            return f"{name} comes first in parents already (no-op)"
+        if what != "parent" and (name in names) == (what == "pause"):
             return f"{name} is {'paused already' if what == 'pause' else 'not paused'} (no-op)"
-        body = with_setting(body, "paused", ", ".join([*paused, name] if what == "pause" else [x for x in paused if x != name]))
+        rest = [x for x in names if x != name]
+        body = with_setting(body, key, ", ".join([name, *rest] if what == "parent" else [*rest, name] if what == "pause" else rest))
     except ValueError as e:
         fail(f"the shared settings do not read: {e}", f"correct the body of https://github.com/{known['repo']}/issues/"
                                                       f"{known['issue']} first; nothing was changed")
     gh("api", where, "-X", "PATCH", "-f", f"body={body}")
-    return f"{name} starts no new card from its next check on; what runs there goes on" if what == "pause" else \
-        f"{name} starts cards again from its next check on"
+    return {"parent": f"{name} comes first in parents now: it becomes the parent within a few checks, once it has answered for a "
+                      "while and the parent now has stepped down",
+            "pause": f"{name} starts no new card from its next check on; what runs there goes on",
+            "resume": f"{name} starts cards again from its next check on"}[what]
 
 
 def cmd_machine(a):
-    """The machines that share the board, as their answers say now; with pause or resume and a name, that first."""
+    """The machines that share the board, as their answers say now; with parent, pause or resume and a name, that first."""
     what, name = a.get("what"), a.get("name")
-    if what and (what not in ("pause", "resume") or not name):
-        fail("task machine takes pause or resume, and a machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
+    if what and (what not in ("parent", "pause", "resume") or not name):
+        fail("task machine takes parent, pause or resume, and a machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
     if not this_machine():
         fail("this machine has no [machine]", f"it is for several machines on one board: see docs/setup.md, then set "
                                               f"[machine] name in {home(CONFIG)}")
-    did = change_paused(what, name) if what else ""
+    did = change_shared(what, name) if what else ""
     with file_lock(MACHINE_LOCK, wait=True):
         me, known = own_machine(), known_machines()
         lines = read_settings(known, make=False)
-        parents, answers = known["parents"], read_answers(known)
+        answers = read_answers(known)
         note_answers(known, answers, me)
-        known["parents"] = known_machines()["parents"] or parents  # what counts here is read when `task watch` starts
         write_cache(MACHINES, json.dumps(known, indent=1))
     rows = []
     for id_, x in sorted(answers.items(), key=lambda x: x[1]["name"]):
@@ -10072,11 +10475,9 @@ def cmd_machine(a):
     out(*([f"machine: {did}"] if did else []),
         *(table("machines", rows, ["name", "answers", "parent", "runs", "paused", "room_mb", "load"]) if rows else
           ["machines: none has answered yet: start `task watch`"]),
-        f"parents: {', '.join(parents)}", f"take_over: {period(known['take_over'])}",
+        f"parents: {', '.join(known['parents'])}", f"take_over: {period(known['take_over'])}",
         f"phone: {phone_machine() or 'none has [notify] ntfy'}",
-        *([f"note: this machine goes on with parents = {', '.join(known['parents'])} until its `task watch` starts again"]
-          if known["parents"] != parents else []),
-        f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines)
+        f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines, *parent_lines())
 
 
 # ---------- several machines: what happened on another one, taken in here ----------
@@ -10210,9 +10611,9 @@ def sync(started_here=False):
     comments_from("", strict=True)
     this_machine()  # last: it reads the Project
     halted, lines = machine_check(watching=bool(_watching))
-    parent = leading()
-    merge = merge_config() if parent else {"queue": False}
-    autopilot = autopilot_config() if parent else set()
+    parent, whole = leading(), handed()
+    merge = merge_config() if whole else {"queue": False}
+    autopilot = autopilot_config() if whole else set()
     if merge["queue"] and several_machines() and queue_column() == IN_REVIEW:
         # an approved card would look like any In review card: a cancel or a send-back on another machine could not
         # reach the queue, and the PR would be merged all the same
@@ -10225,7 +10626,7 @@ def sync(started_here=False):
     open_ = tasks()
     if several_machines():  # a person chose a machine added meanwhile: from the next check on it is looked for (absent)
         machine_options(*(t["runs_on"] for t in open_))
-    if parent and not merge["queue"] and several_machines():  # `task merge` on another machine cannot know
+    if whole and not merge["queue"] and several_machines():  # `task merge` on another machine cannot know
         lines += [f"merge: task {t['id']} is in {WAIT_FOR_MERGE}, but [merge] queue is not on here, on the parent"
                   for t in open_ if t["status"] == WAIT_FOR_MERGE]
     queued = {e["id"] for e in read_queue()} if merge["queue"] else set()
@@ -10472,6 +10873,7 @@ def sync(started_here=False):
     if started:
         lines += table("started", started, ["id", "agent", "where"])
         lines += review_default_notice()
+    lines += share_handover({t["id"]: t["status"] for t in board_})
     return lines, board_
 
 
@@ -10552,7 +10954,7 @@ def autopilot_ready(board_, repos, lines, errors):
     candidates = [t for t in board_ if t["status"] == BACKLOG and (t.get("repo") or "").lower() in repos
                   and not t["waits_for"] and not t["running"] and not t.get("autopilot_off") and not t["closed"]
                   and not (RUNS / f"{t['id']}.json").exists()]
-    left = left_backlog() if candidates else set()
+    left = left_backlog() | set(known_machines()["left"] if machine_config() else ()) if candidates else set()
     for t in sorted(candidates, key=lambda t: int(t["id"])):
         if t["id"] in left:
             continue
@@ -10583,13 +10985,14 @@ def autopilot_merge(open_, repos, lines, changed, errors):
             done.discard(e.get("id"))
         elif e.get("event") == "queued" or (e.get("event") == "autopilot" and e.get("action") in ("merge", "skip")):
             done.add(e.get("id"))
+    before = known_machines()["decided"] if machine_config() else {}  # what the parents before this one decided
     for t in cards:
         last = statuses.get(t["id"]) or {}
         d = last.get("digest") or {}
         # an In review without a digest (a cancelled merge) has no verdict; no PR: a research task's report
         if last.get("event") != IN_REVIEW or d.get("verdict", "").lower() != "pass" or not d.get("pr"):
             continue
-        if t["id"] in done:
+        if t["id"] in done or last.get("sha") in before.get(t["id"], []):
             continue
         # its own run, or a conflict fix this check just started ([merge] prefix): t["running"] predates it
         if t["running"] or alive(load_run(t["id"])):
@@ -10805,13 +11208,20 @@ def check_triggers(open_):
     """Make the cards [triggers] asks for, each occurrence once, at most every TRIGGER_SECONDS: lines for the watch.
 
     open_: the open cards sync() just read. An occurrence is noted in TRIGGERS as soon as its Issue exists, so a
-    failure after that never makes a second card. Nothing in [triggers]: no GitHub call and no file."""
+    failure after that never makes a second card; with several machines the next parent is told of it then too
+    (share_handover). Nothing in [triggers]: no GitHub call and no file."""
     try:
         cfg = trigger_config()
     except ValueError as e:
         return [f"error: {e}"]
     if not cfg:
         return []
+    with file_lock(TRIGGERS_LOCK, wait=True) as held:
+        return make_triggered(cfg, open_) if held else []
+
+
+def make_triggered(cfg, open_):
+    """check_triggers under its lock."""
     state = read_json(TRIGGERS)
     state["seen"] = state.get("seen") if isinstance(state.get("seen"), dict) else {}
     last = state.get("checked_at")
@@ -10835,6 +11245,7 @@ def check_triggers(open_):
             def noted(url, o=o):  # before the card exists: never a second Issue for this occurrence
                 state["seen"].update({k: {"at": now(), "issue": url} for k in o["keys"]})
                 write_atomic(TRIGGERS, json.dumps(state))
+                share_handover()  # now: whoever is the parent after a crash here must not make it again
             t = None
             try:
                 must_lead()
@@ -11549,7 +11960,7 @@ def list_lines(board_):
                                for t in board_], cols)
               if board_ else ["tasks: 0 open tasks"]),
             f"needs_you: {StatusLifecycle.needs_user_count(counts)} (Backlog to approve, In review, Blocked)",
-            *limit_lines()]
+            *limit_lines(), *parent_lines()]
 
 
 CLEAR_SCREEN, MARK, UNMARK = "\033[H\033[2J", "\033[1;33m", "\033[0m"  # ANSI: home + clear, bold yellow, reset
@@ -11690,30 +12101,28 @@ def cmd_watch(_):
 
 def parents_only():
     """One line on what this machine's config asks for that only the parent does; none on the parent."""
-    c = config()
-    asked_ = [name for name, there in (("[triggers]", c.has_section("triggers") and bool(c.options("triggers"))),
-                                       ("[merge] queue", c["merge"].get("queue", "").strip().lower() == "on"),
-                                       ("[autopilot]", bool(autopilot_repos())),
-                                       ("[digest]", bool(c["digest"].get("at", "").strip()))) if there]
-    return [f"note: {', '.join(asked_)} in {home(CONFIG)} works only while this machine is the parent"] \
-        if asked_ and not parent_here() else []
+    jobs = parent_jobs()
+    return [f"note: {', '.join(jobs)} in {home(CONFIG)} works only while this machine is the parent"] \
+        if jobs and not parent_here() else []
 
 
 def watch_loop():
     m = this_machine()
     parallel(), comments_from("", strict=True)  # fail fast on a bad config
     said = machine_check(restarted=True)[1]
-    if parent_here():
+    if parent_here() or m and m["name"] in known_machines()["parents"]:  # its turn may come while the watch runs
         autopilot_config(), digest_at()
+        if m:
+            merge_config()
         try:
             trigger_config()
         except ValueError as e:
             fail(str(e), f"fix [triggers] in {home(CONFIG)} (see docs/triggers.md)")
     out(f"watch: checking {board()['url']} every {WATCH_SECONDS}s (Ctrl-C to stop)")
     if m:
-        parents = known_machines()["parents"]
+        known = known_machines()
         out(f"machine: {m['name']}, starts the cards whose {MACHINE_FIELD} is {m['name']}; the parent is "
-            f"{parents[0] if parents else 'not known yet'}", *said, *parents_only())
+            f"{parent_name(known) or 'not known yet'} (parents: {', '.join(known['parents'])})", *said, *parents_only())
     if watch_lines():  # the last check stays: a watch that dies before its first check, again and again, must not look alive
         mark = {k: v for k, v in read_json(WATCH_MARK).items() if k in ("started", "checked_at")}
     else:
@@ -11730,7 +12139,7 @@ def watch_loop():
         check, readable = UpdateCheck(), True
         try:
             lines, board_ = sync()
-            if leading():
+            if handed():
                 lines += check_triggers(board_)  # after the starts: a Ready card made now starts at the next check
         except RuntimeError as e:  # a GitHub hiccup must not end the watch
             lines = [f"error: {e}"]
@@ -11744,7 +12153,7 @@ def watch_loop():
         lines += update_notice(check)
         try:
             # readable: with a typo in [machine] this machine would take itself for the only one, so for the parent
-            lines += daily_digest() if readable and leading() else []
+            lines += daily_digest() if readable and handed() else []
         except SystemExit:  # [digest] at edited into a bad value: fail() said why; the next check reads it again
             pass
         except Exception as e:  # a digest that cannot be built must not end the watch; today's is not retried
@@ -11938,7 +12347,7 @@ def action_message(m):
     if token in used:
         return refuse(f"this button was already used ({used[token]})")
     try:
-        if action == "merge" and leading() and not merge_config()["queue"]:
+        if action == "merge" and handed() and not merge_config()["queue"]:
             return refuse("the merge queue is off ([merge] queue = on)")
         t = next((x for x in tasks() if x["id"] == tid), None)
         if not t:
@@ -11953,7 +12362,7 @@ def action_message(m):
             return refuse(f"the card's PR is {e['pr'] if e else 'none'}, not this one")
         queued = next((x for x in read_queue() if x["id"] == tid), None)
         if action == "merge":
-            if not leading():  # the parent queues it from its column
+            if not handed():  # the parent queues it from its column
                 hand_to_queue(t)
                 done = f"moved to {WAIT_FOR_MERGE} for the parent's merge queue"
                 reply(f"PR approved: {t['title']}", f"the parent machine queues it at its next check\n{url}")
@@ -12750,6 +13159,7 @@ def daily_digest():
         write_atomic(DIGEST_SENT, json.dumps({"sent": local.date().isoformat(), "time": now()}))
     except OSError as e:
         return [f"digest: not sent, could not write {home(DIGEST_SENT)}: {e}"]
+    share_handover()  # before it is sent: the next parent never sends it again
     _, headline, lines = digest_report(DIGEST_SECONDS)
     title = f"task-hub digest: {headline}"
     post = ntfy_message(title, clip_lines(lines, NTFY_MESSAGE_MAX), 3, board_url())
@@ -13125,8 +13535,10 @@ def cmd_merge(a):
     parent's: on another machine the card's column says it, and the parent reads that at its next check."""
     if machine_config() and not leading() and parent_here():  # its watch is stopped, say: it may still be the parent
         this_machine(), machine_check()
-    if not leading() and a.get("id") is not None:
+    if not handed() and a.get("id") is not None:
         return merge_from_here(a)
+    if leading() and not handed():
+        fail("this machine is the parent, but does not know yet what the last one left", "see `task machine`")
     if not parent_here():
         fail("the merge queue is on the parent machine, and this is another one", "run it there; `task merge <id>` "
              "and `task merge <id> --cancel` work here too")
@@ -13135,6 +13547,7 @@ def cmd_merge(a):
     if a.get("resume"):
         repo = a["resume"]
         p = change_merge_state(lambda state: state["paused"].pop(repo.lower(), None))
+        share_handover()  # the next parent goes on with it too
         out(f"merge: the queue of {repo} " + (f"goes on (it was paused: {p.get('reason', '')})" if p else
                                               "is not paused (no-op)"))
         return
@@ -13333,8 +13746,8 @@ COMMANDS = {
              "task list [--watch] [--max-age seconds]  # the open cards, read only: starts nothing (use `task` to start "
              f"Ready cards); --watch redraws them every {WATCH_SECONDS}s; the board read by any task-hub command in the "
              f"last --max-age seconds (default {LIST_MAX_AGE}) is shown without asking GitHub, 0 always asks"),
-    "machine": (cmd_machine, ["what?", "name?"], {}, "task machine [pause <name> | resume <name>]  # the machines that "
-                "share the board ([machine]), which one is the parent, and the room each has; pause: that machine starts no "
+    "machine": (cmd_machine, ["what?", "name?"], {}, "task machine [parent <name> | pause <name> | resume <name>]  # the machines that "
+                "share the board ([machine]), which one is the parent, and the room each has; parent: that machine becomes the parent; pause: that machine starts no "
                 "new card, and what runs there goes on"),
     "events": (cmd_events, [], {"follow": False, "next": False, "after": True, "only": True, "digest": False},
                "task events [--follow | --next [--after N] | --after N] [--only \"In review,Blocked\"] [--digest]  # what "
