@@ -52,7 +52,7 @@ task new --title "検索 API を使う画面" --repo owner/app --blocked-by 12 -
 |---|---|
 | 調べもの(コードを変えない)を頼む | `task new --research ...`、または `/task` や `/chief` に「調べて」と頼む。レポートが成果物になり、PR なしで In review になる。読み終えたら `task done` |
 | main ではなく作業中のブランチから始める | カードの Base branch 欄にブランチ名を書く(push 済みのもの)。PR もそのブランチに向けて出る |
-| どのマシンで動かすかを選ぶ(2 台以上で使うとき) | カードの `Runs on` を選ぶ、または `task start 12 --machine linux`。選ばなければ、メモリの余裕の大きいマシンに割り当たる。`task machine` で一覧を見る。`task machine pause mac` で休ませる。割り当てとマージを受け持つマシンは `task machine parent linux` で替える([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine)) |
+| どのマシンで動かすかを選ぶ(2 台以上で使うとき) | カードの `Runs on` を選ぶ、または `task start 12 --machine linux`。選ばなければ、メモリの余裕の大きいマシンに割り当たる。担当とマシンの様子は `task list` に出る。`task machine pause mac` で休ませる。割り当てとマージを受け持つマシンは `task machine parent linux` で替える([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine)) |
 | このタスクだけ別のエージェントを使う | カードの Agent 欄に書く、または `task start --agent kiro` |
 | 外出先のスマートフォンから登録する | `task intake` を常駐させ、ntfy アプリで `<合言葉> owner/name: やること` を送る。Backlog にでき、番号とリンクが返ってくる([operations.md](operations.md#スマートフォンからカードを作るtask-intake)) |
 | エージェントを使わない雑務を管理する | Project の「+ Add item」で下書きのカードを作る。Issue ではないカードを task-hub は無視する |
@@ -247,9 +247,10 @@ In review で終わったタブは自動で閉じ、Blocked のタブは中身�
 
 **実行を止める。** `task stop <番号>` を打ちます。herdr のタブ、Rex、バックグラウンドのどれで動いていても使えます。herdr のタブの
 Ctrl-C と同じ扱いで、途中までの変更は push され、カードは Blocked になります。動いていなければ何もしません。Windows では使えません。
+2 台以上で使うときは、動かしているマシンに送られます([setup.md](setup.md#ほかのマシンのログを読む止める))。
 詳しくは [operations.md](operations.md#実行中のタスクを止める) にあります。
 
-**手元の記録。** GitHub に載るのは Issue、コメント、PR だけです。実行中の情報はこのマシンにだけ残ります。
+**手元の記録。** GitHub に載るのは Issue、コメント、PR だけです。実行中の情報は、動かしたマシンにだけ残ります。
 
 | 内容 | 場所 |
 |---|---|

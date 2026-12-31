@@ -93,7 +93,7 @@ you need (a `digest: none` line, or an In review with neither `review:` nor `rep
   finish by itself (Blocked, closed as not planned) needs the user: say which.
 - **slow**: a run is taking much longer than usual for its agent (its `reason` says how long it has run and how
   long it usually takes). One line: the task, both times, and that if they want to stop it, Ctrl-C in that task's
-  herdr tab, or `task stop <id>` anywhere on this machine (not on Windows): its work so far is pushed and the card
+  herdr tab, or `task stop <id>` in any terminal (not on Windows): its work so far is pushed and the card
   goes Blocked. Do not stop it yourself.
 - **conflict**: an In review PR now conflicts with its base (only with `[merge] queue = on`). One line: the task
   and its PR, and that `task merge <id>` queues it, after which task-hub resolves the conflict and merges it once

@@ -1,8 +1,8 @@
 # 1 つのボードを 2 台以上のマシンで使う
 
-設計メモです(2026-12-31、v0.20.0 のコードをもとにした)。**5/6 まで作りました。** 作ったものとこのメモの違いは
-「[2/6](#26-で作ったものとの違い)」「[3/6](#36-で作ったものとの違い)」「[4/6](#46-で作ったものとの違い)」「[5/6](#56-で作ったものとの違い)」の「作ったものとの違い」にあります。使い方は [setup.md](../../setup.md#2-台以上で-1-つのボードを使うmachine) です。
-続くカード(6/6)は、このメモに従って作ります。人が決めることは末尾の「決めてほしいこと」にあります。
+設計メモです(2026-12-31、v0.20.0 のコードをもとにした)。**6/6 まで、全部作りました。** 作ったものとこのメモの違いは
+「[2/6](#26-で作ったものとの違い)」「[3/6](#36-で作ったものとの違い)」「[4/6](#46-で作ったものとの違い)」「[5/6](#56-で作ったものとの違い)」「[6/6](#66-で作ったものとの違い)」の「作ったものとの違い」にあります。使い方は [setup.md](../../setup.md#2-台以上で-1-つのボードを使うmachine) です。
+人が決めることは末尾の「決めてほしいこと」にあります。
 
 結論:
 
@@ -225,7 +225,8 @@ no_answer = 15m         ; 返事がこの時間なければ、止まったとみ
 card_mb = 3000          ; 1 枚分のメモリの見込み。省略すると、記録から計算する
 
 [machines]              ; ほかのマシンを操作する道
-linux.command = ssh -o BatchMode=yes -o ConnectTimeout=5 linux   ; このあとに task log 12 などを付けて動かす
+linux.command = ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 linux   ; このあとに task log 12 などを付けて動かす
+linux.task = ~/.local/bin/task   ; 相手の task の場所。省くとこの値
 ```
 
 - 必ず書くのは `name` だけです。`[machine]` に親か子かは書きません。共通の設定の順番と、返事で決まります
@@ -459,7 +460,7 @@ PR がなければ、今と同じ理由で Blocked にします。
 {"name": "linux", "id": "3f0c...", "leading": false, "parents": ["mac", "linux"], "no_answer": 15, "protocol": 3, "beat": 1234, "parallel": 3,
  "back_at": "", "stopped": false, "jobs": ["[merge] queue", "[triggers]"],
  "room": {"mem_mb": 21400, "load": 0.3}, "card_mb": {"": 2000, "you/app": 3500}, "limits": {},
- "agent": "claude", "agents": ["claude", "codex"], "repos": [], "prepared": {"you/app": ["env", "setup"]}, "share": false, "short": [],
+ "agent": "claude", "agents": ["claude", "codex"], "repos": [], "prepared": {"you/app": ["env", "setup"]}, "share": false, "short": [], "version": "0.21.0",
  "runs": [{"id": "12", "stage": "review", "started": "2026-12-31T05:00:00Z"}]}
 ```
 
@@ -720,7 +721,7 @@ sequenceDiagram
 |---|---|---|
 | 一覧、判断、差し戻し、マージの承認 | `task` をそのまま打つ | 同じ |
 | 相手のログを見る、止める | `task log`、`task stop`(`linux.command` で送る) | 同じ(`mac.command` で送る) |
-| 相手の端末を画面に出す | Rex のアプリで Linux につなぐ | `ssh mac` で入る。Mac の Rex のタブは、`rex -S` で読む、打つ、始めるまで |
+| 相手の端末を画面に出す | Rex のアプリで Linux につなぐ | `ssh mac` で入る。Mac の Rex のタブは、`rex -S` で読む、打つ、始めるまで(`task log` と `task stop` の道には使えない。[6/6 の違い](#66-で作ったものとの違い)) |
 | 終わったことを知る | Mac の通知 | Linux の通知(`notify-send`) |
 | 親にする | `task machine parent mac` | `task machine parent linux` |
 | 今いるマシンを軽くする | `task machine pause mac` | `task machine pause linux` |
@@ -1077,8 +1078,30 @@ GitHub の呼び出しは、`[machine]` がなければ増えません。`[machi
 
 決めること:
 
-- 例は SSH で書く。Rex を使わない人もいるため。Rex は Linux でもサーバーと `rex` コマンドが動く([公式の文書](https://www.superlogical.com/rex/docs/linux/installation))ので、`rex -S` も書ける
+- 例は SSH で書く。Rex を使わない人もいるため。Rex は Linux でもサーバーと `rex` コマンドが動く([公式の文書](https://www.superlogical.com/rex/docs/linux/installation))ので、`rex -S` も書ける(**作ってみると、そのままでは書けなかった。** 下の「違い」)
 - 相手の `task` が `PATH` にないときのために、相手で打つ `task` の場所も設定できるようにする(既定は `~/.local/bin/task`)
+
+### 6/6 で作ったものとの違い
+
+6/6 を作るときに変えた所と、決めた所です。
+
+| メモ | 作ったもの | 理由 |
+|---|---|---|
+| `command` のあとに `task log 12` を付けて送る | `task log 12 --for linux` を送る。`--for` は中だけで使う | 相手がさらに別のマシンへ送って、回り続けないため。着いたのが linux でなければ、読む前、止める前に断るため |
+| 結果の見分け方は書いていない | 相手の `task` が、始めと終わりに `here: {...}` の行を出す。終わりの行がなければ「不明」 | 終了コードだけでは、SSH 以外の命令で不明を成功と読むため |
+| `rex -S` も `command` に書ける | そのままでは書けない。コードは、後ろの命令を相手で動かして出力を返す命令なら何でも動く | `rex -S` に渡せるのは Rex のコマンドで、`rex run` の出力は相手のタブに出る(Rex 1.1.0-preview.4 の `--help`)。書いても「不明」になり、成功とは出ない |
+| 相手を 1 段ずつ確かめる方法(調べもの #535 から) | `task machine check <名前>` | 今の `task machine` に足すほうが、新しいコマンドより変更が少ない。`task machine` の出力には混ぜない。相手が眠っていると、一覧を見るたびに待つため |
+| `task list` にマシンの様子を出す | 1 台を 1 行で、表の下に出す。このマシンが最後に読んだ返事から作る | 空白 2 つで始まる行は、mod と Kiro の拡張がカードと読むため。GitHub の呼び出しを増やさないため |
+| 1 台のときは `machine` の列を出さない | `Runs on` の選択肢が 1 つだけのときも出さない | `[machine]` を先に書いた 1 台も、表示を変えないため |
+| 版を出す | 返事に `version` を足した。`protocol` は 3 のまま | 読む側は知らない項目を読み飛ばす。カードの読み方は変わらないため |
+| `task log` は担当に送る | 終わったカードは、最後に動かしたマシンに送る(`away/` の `ran`)。担当だけを先に変えたときのため。返事に「動かしている」とあるマシンが、担当より先 | 実行中に人が担当を変えることも、競合の解消のように担当でないマシンで動くこともある。担当だけを見ると、動いている実行を「動いていない」と言うため。レビューで見つけた |
+| `task merge --resume` だけは親に送る | 送らない。今までどおり、親で打つよう断る | このカードの「作るもの」は `log` と `stop` だけのため。`gh` が要るので、相手の `PATH` にも頼ることになる |
+| 時間の上限は書いていない | 1 回 30 秒(`MACHINE_SECONDS`)。`--full` は 120 秒 | つながった後に固まると、`ConnectTimeout` では切れないため |
+
+GitHub の呼び出しは、`[machine]` がなければ増えません。`[machine]` があると、手元で動いていないカードの `task stop` が、返事とボードを 1 回ずつ読みます。
+`task log` は、90 秒より古いときだけ読みます。どちらも、どのマシンに送るかを決めるためです。相手の側では GitHub を呼びません。
+
+本物の 2 台では、Mac から Linux への `task machine check` だけを確かめました。Linux は v0.20.0 で、「古い」と出て止まる所までです。
 
 ## HLD・LLD に入れる変更
 
