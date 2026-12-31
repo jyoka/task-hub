@@ -52,7 +52,7 @@ task new --title "検索 API を使う画面" --repo owner/app --blocked-by 12 -
 |---|---|
 | 調べもの(コードを変えない)を頼む | `task new --research ...`、または `/task` や `/chief` に「調べて」と頼む。レポートが成果物になり、PR なしで In review になる。読み終えたら `task done` |
 | main ではなく作業中のブランチから始める | カードの Base branch 欄にブランチ名を書く(push 済みのもの)。PR もそのブランチに向けて出る |
-| どのマシンで動かすかを選ぶ(2 台以上で使うとき) | カードの `Runs on` を選ぶ、または `task start 12 --machine linux`。`task machine` で一覧を見る([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine)) |
+| どのマシンで動かすかを選ぶ(2 台以上で使うとき) | カードの `Runs on` を選ぶ、または `task start 12 --machine linux`。選ばなければ、メモリの余裕の大きいマシンに割り当たる。`task machine` で一覧を見る。`task machine pause mac` で休ませる([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine)) |
 | このタスクだけ別のエージェントを使う | カードの Agent 欄に書く、または `task start --agent kiro` |
 | 外出先のスマートフォンから登録する | `task intake` を常駐させ、ntfy アプリで `<合言葉> owner/name: やること` を送る。Backlog にでき、番号とリンクが返ってくる([operations.md](operations.md#スマートフォンからカードを作るtask-intake)) |
 | エージェントを使わない雑務を管理する | Project の「+ Add item」で下書きのカードを作る。Issue ではないカードを task-hub は無視する |
@@ -90,7 +90,7 @@ you/app.from = bob           ; このリポジトリのカードだけで聞く
 you/app = uv venv -q .venv && uv pip install -q -r requirements.txt --python .venv/bin/python
 
 [notify]
-events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback   ; 通知を出す出来事(これが既定)。空にすると出さない
+events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback, runs on   ; 通知を出す出来事(これが既定)。空にすると出さない
 ntfy =                    ; https://ntfy.sh/<トピック> を書くと、スマートフォンにも送る(既定は空)
 
 [digest]
