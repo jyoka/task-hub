@@ -95,17 +95,32 @@ class Machine:
     def stub(self):
         hub, nothing = self.hub, lambda *a, **k: None
         hub._signed_in.append("jyoka")
+        # its clock stands still: what a machine does must not depend on how long this test takes
+        started = time.time()
+        hub.time = types.SimpleNamespace(**{**vars(time), "time": lambda: started})
+        read_settings = hub.read_settings
+
+        def reads(known, make=True, parents=True):
+            self.reads_parents = parents
+            return read_settings(known, make, parents)
         hub.__dict__.update(
-            gh=self.gh, gh_json=self.gh_json, graphql=self.graphql, board=lambda *a: BOARD, forget_board=nothing,
+            read_settings=reads, gh=self.gh, gh_json=self.gh_json, graphql=self.graphql, board=lambda *a: BOARD, forget_board=nothing,
             this_machine=hub.machine_config, now=lambda: "2030-01-01T00:00:00Z", seconds_since=lambda at: 9999 if at == LONG_AGO or self.late else 0,
             start_logged=self.begin, run=self.ps, move_to_top=nothing, to_team=nothing, notify=nothing,
             # what a start does on this machine before it asks GitHub about the card
             ensure_worktree=lambda t: self.worktree, copy_env_files=nothing, check_sandbox=nothing, write_rules=nothing,
             ready_agent=lambda name: (name, ""), check_ready=nothing, build_prompt=lambda *a: "do it",
             issue=lambda t: {"body": "", "reported": "", "research": False, "link": "", "link_project": ""},
+            give_way=self.stopped, measured_room=lambda: {"mem_mb": 16000, "load": 0.1},
             display_for=lambda t: None, close_display=nothing, stop_left_agent=nothing,
             remember_where_asked=nothing, readiness_gate=nothing, repo_setting_lines=lambda repos: [], tell_waiting=lambda *a: [],
             archive_overflow=lambda: [], human_comments=lambda *a: ([], {}), pr_merged=lambda t: (False, None))
+
+    def stopped(self, t):
+        """Both machines answer here, so no run that goes on is ever stopped for the other one's sake."""
+        if self.hub.load_run(t["id"]).get("pid"):  # else its start failed after all, and give_way does nothing
+            raise AssertionError(f"{self.name} would stop its run")
+        return []
 
     def begin(self, *_, **__):
         self.step("begin")
@@ -139,7 +154,8 @@ class Machine:
         if path.startswith("issues?labels="):
             return [{"number": 9, "user": {"login": "jyoka"}}]
         if path == "issues/9":
-            return {"body": f"parents = {self.step('settings')}"}
+            # a step only where the parents are read: the rest of the shared settings (paused, take_over) starts no card
+            return {"body": f"parents = {self.step('settings') if self.reads_parents else 'mac, linux'}"}
         if body is not None:
             self.step("answer", re.search(r"\{.*\}", body)[0])
             return {"id": NAMES.index(self.name)}
@@ -180,7 +196,7 @@ class Machine:
 
 
 def answer(name, parents, leading=False, runs=()):
-    return json.dumps({"name": name, "id": f"id-{name}", "leading": leading, "parents": parents, "protocol": 1,
+    return json.dumps({"name": name, "id": f"id-{name}", "leading": leading, "parents": parents, "protocol": 2,
                        "beat": 1, "runs": list(runs)})
 
 

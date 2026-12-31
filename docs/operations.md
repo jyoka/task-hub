@@ -191,7 +191,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 `event` は列の名前(`Backlog`、`Ready`、`In progress`、`In review`、`Blocked`、`Done`)か、replanner が仕分けたときの
 `replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、あなたを待っているカードの `reminder` と、そのチェックの `checks failed`、`checks passed`([止まっているものを知る](#止まっているものを知る))、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
-止まった実行を続けたときの `resumed`、実行中のカードの担当が変えられて元に戻したときと、担当も動かしているマシンもない In progress のカードを親が見つけたときの `runs on`([2 台以上で使う](setup.md#2-台以上で-1-つのボードを使うmachine))、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
+止まった実行を続けたときの `resumed`、マシンの担当のことを知らせる `runs on`(実行中のカードの担当を元に戻した、担当も動かしているマシンもない In progress がある、担当のマシンの返事がない、戻ったマシンが実行を譲った。[2 台以上で使う](setup.md#2-台以上で-1-つのボードを使うmachine))、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
 `ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))、片付けで変更を残したときの `cleanup`([片付けで残した変更](#片付けで残した変更))です。`reason`(Blocked の 1 行、`slow` では
 `running 40 min, usually 8 min for kiro` のような経過時間といつもの時間)、`pr`、`decision`、`digest` は、あるときだけ
 入ります。マシンごとのファイルで、そのマシンの task-hub が動かしたものだけが書かれます。
@@ -282,7 +282,7 @@ task-hub は出来事を書くその場で、同じ内容を通知として出�
 
 ```ini
 [notify]
-events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback   ; 既定。列の名前か replan、slow、reminder、checks failed、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
+events = In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, over budget, agent fallback, runs on   ; 既定。列の名前か replan、slow、reminder、checks failed、over budget、update、マージキューの出来事をカンマ区切りで。空にすると通知しない
 ntfy = https://ntfy.sh/<トピック>   ; 既定は空(送らない)。自分の ntfy サーバーなら https://<サーバー>/<トピック>
 ntfy_token = tk_...                ; 任意。アクセス制御のあるトピックのトークン(Authorization: Bearer で送る)
 ```

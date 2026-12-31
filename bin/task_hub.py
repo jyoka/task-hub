@@ -114,7 +114,9 @@ MACHINE_FIELD = "Runs on"  # the Project's single-select field that says which m
 MACHINE_NAME = r"(?!any$)[a-z0-9][a-z0-9-]*"  # [machine] name; `--machine any` leaves the choice to the parent
 MACHINE_MARK = "<!-- task-hub machine -->"  # a machine's answer: its one comment on the machines' Issue (write_beat)
 MACHINE_LABEL = "task-hub-machines"  # the label of that Issue, whose body has the shared settings (shared_settings)
-PROTOCOL = 1  # how machines read each other's cards and answers; raised only when that changes, not with a release
+# how machines read each other's cards and answers; raised only when that changes, not with a release. 2: an answer says
+# how long its machine may be silent (no_answer); one that does not read that would take its cards over too early
+PROTOCOL = 2
 DEFAULT_REVIEWER = "agent"  # [runner] reviewer left out: the task's own agent, in a fresh context (off: none)
 REVIEW_MODES = ("agent", "goldfish")  # [runner] review_mode: what the reviewer is given (build_review_prompt)
 RE_REVIEWS = ("delta", "full")  # [runner] re_review: what a review after a retry reads (review_scope)
@@ -137,7 +139,7 @@ WATCH_SECONDS = 60
 # "autopilot": a card [autopilot] moved to Ready or queued for merge in the human's place;
 # "over budget": a run used more than its budget (over_budget)
 NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, reminder, checks failed, update, conflict, autopilot, " \
-                "over budget, agent fallback"
+                "over budget, agent fallback, runs on"
 # told whatever [notify] events says: the merge queue undid a merge that turned the base red, or could not learn
 # whether a merge did, since GitHub had no runner for the base's CI
 ALWAYS_NOTIFY = {"reverted", "base-unchecked"}
@@ -264,14 +266,22 @@ MACHINES = STATE / "machines.json"  # what it last read of the shared settings a
 MACHINE_LOCK = STATE / "machine.lock"  # held while either is changed: the watch, a command and a run all write
 BEAT_SECONDS = 300  # an answer is written at least this often,
 BEAT_CHANGE_SECONDS = float(os.environ.get("TASK_BEAT_CHANGE_SECONDS") or 60)  # and this long after the last when it changed
-# checks of `task watch` in a row that another machine's answer may stay the same before it counts as gone. Checks, not
-# a time: after a night's sleep this machine must not think the others were silent for hours
+# checks of `task watch` in a row (about a minute each) that a machine's answer may stay the same before it counts as gone,
+# when [machine] no_answer does not say. Checks, not a time: after a night's sleep this machine must not think the others
+# were silent for hours. The machine that waits goes by the other's number, which its answer has (gone_after)
 NO_ANSWER_CHECKS = int(os.environ.get("TASK_NO_ANSWER_CHECKS") or 15)
+NO_ANSWER_MIN = 10  # [machine] no_answer, in minutes, at least: an answer is written every BEAT_SECONDS
 # and how far apart two of them are at least, so a watch that restarts again and again does not count faster
 COUNT_SECONDS = float(os.environ.get("TASK_COUNT_SECONDS") or 0.9 * WATCH_SECONDS)
-# a machine that could not write its answer for this long stops starting cards and being the parent by itself, before
-# the others count it as gone (NO_ANSWER_CHECKS * COUNT_SECONDS is longer)
-ANSWER_SECONDS = float(os.environ.get("TASK_ANSWER_SECONDS") or 600)
+# a machine that could not write its answer for this part of its no_answer stops starting cards and being the parent by
+# itself, before the others count it as gone (answering)
+SILENT_PART = 2 / 3
+# how much memory one card takes, in MB, while fewer than CARD_MIN_RUNS runs of its repo were measured here: a guess, not
+# a measurement. Then: the most of the last CARD_RUNS runs (card_sizes)
+CARD_MB, CARD_MIN_RUNS, CARD_RUNS = 2000, 3, 10
+ROOM_SECONDS = 300  # a run younger than this has not taken its memory yet: card_mb is kept free for it (own_room)
+MEM_SECONDS = float(os.environ.get("TASK_MEM_SECONDS") or 60)  # how often a run's memory is measured (watch_memory)
+ASSIGN_LOCK = STATE / "assign.lock"  # held while the parent gives cards to machines (assign)
 UNOWNED = STATE / "unowned.json"  # {task id: UNIX time}: In progress cards of this machine it has no live run of (settled)
 # how long such a card is left before it goes Blocked, with [machine] only: the machine whose card was given to this one
 # by a hand on GitHub while it ran takes it back at its own next check (keep_running_card)
@@ -1095,7 +1105,8 @@ def comments_from(repo, strict=False):
 
 
 def machine_config(strict=False):
-    """[machine] as {name}, in lower case, or None without the section: a single machine, as before.
+    """[machine] as {name}, in lower case, or None without the section: a single machine, as before. Its other settings:
+    machine_settings.
     strict: a name that does not read stops; elsewhere the name this machine last had counts, so a config broken
     meanwhile never ends a run and never turns this machine into another one."""
     c = config()
@@ -1110,9 +1121,46 @@ def machine_config(strict=False):
     return {"name": name}
 
 
+def minutes(text):
+    """A period like 15m, 3h or 2d in minutes, or None when it does not read."""
+    m = re.fullmatch(r"(\d{1,6})\s*([mhd])", text.strip().lower())
+    return int(m[1]) * {"m": 1, "h": 60, "d": 1440}[m[2]] if m else None
+
+
+def machine_settings(strict=False):
+    """What [machine] says besides the name: {repos, agents: names in lower case, [] for all; no_answer: checks of
+    `task watch`, about a minute each; card_mb: 0 when it is worked out (card_sizes)}.
+    strict: a value that does not read stops (sync, before anything changes); elsewhere it counts as left out."""
+    c = config()
+    s = c["machine"] if c.has_section("machine") else {}
+
+    def bad(key, takes):
+        if strict:
+            fail(f"[machine] {key} takes {takes}; got {s.get(key, '').strip()!r}",
+                 f"fix it in {home(CONFIG)} (see docs/setup.md)")
+    repos, agents = ([x.lower() for x in re.split(r"[,\s]+", s.get(key, "")) if x] for key in ("repos", "agents"))
+    if not all(re.fullmatch(r"[\w.-]+/[\w.-]+", x) for x in repos):
+        bad("repos", "repositories as owner/name, with commas")
+    if not all(c.has_option("agents", x) for x in agents):
+        bad("agents", f"names of [agents] ({', '.join(c['agents'])}), with commas")
+    no_answer, card_mb = NO_ANSWER_CHECKS, 0
+    if s.get("no_answer", "").strip():
+        said = minutes(s["no_answer"])
+        if said is None or said < NO_ANSWER_MIN:
+            bad("no_answer", f"a period like 15m or 1h, {NO_ANSWER_MIN}m or more")
+        else:
+            no_answer = said
+    if said := s.get("card_mb", "").strip():
+        if not re.fullmatch(r"[1-9]\d{0,6}", said):
+            bad("card_mb", "a whole number of megabytes, like 3000")
+        else:
+            card_mb = int(said)
+    return {"repos": repos, "agents": agents, "no_answer": no_answer, "card_mb": card_mb}
+
+
 def mine(t):
     """Whether this machine runs the card: the one place that decides it. A card that names no machine ("") is
-    nobody's until the parent writes a name (take_unassigned); on a Project without the field (None), every card is
+    nobody's until the parent writes a name (assign); on a Project without the field (None), every card is
     this machine's, as with one machine."""
     m, on = machine_config(), t.get("runs_on")
     return not m or on is None or on != "" and on.lower() == m["name"]
@@ -1127,7 +1175,7 @@ def leading():
     """Whether this machine is the parent now, the one that does what is done once per board (merges, triggers, ...):
     the one place that decides it. True without [machine]. Read from this machine's own record, so it is asked again
     just before each such write to GitHub: the parent claimed it and saw nobody else claim it (machine_check), and
-    wrote its answer lately enough that nobody else may take over yet (ANSWER_SECONDS)."""
+    wrote its answer lately enough that nobody else may take over yet (answering)."""
     m = machine_config()
     if not m:
         return True
@@ -1170,7 +1218,10 @@ def this_machine():
     own and block them. The Project's ids are read again only when they may be behind (the field or this machine's
     option made meanwhile). [machine] without the field is a board of this machine alone (machine_check stops it when
     there are others)."""
-    m, b = machine_config(strict=True), board()
+    m = machine_config(strict=True)
+    if m:
+        machine_settings(strict=True)
+    b = board()
     if m and m["name"] not in (b.get("runs_on") or {}).get("options", {}) or \
             not b.get("runs_on") and (read_json(BOARD_META).get("board") or {}).get("runs_on"):
         forget_board()
@@ -1185,6 +1236,21 @@ def this_machine():
              f"add it in the Project's settings ({b.get('url', '')}), or fix the name in {home(CONFIG)}; "
              f"options: {', '.join(field['options']) or 'none'}")
     return m
+
+
+def machine_options(*names):
+    """The options of the Project's Runs on field: {machine in lower case: option id}, {} without the field. `task watch`
+    keeps board() for as long as it runs, so the Project is read again when one of names is not there: it may have been
+    added meanwhile. At most once per check (machine_check), so a name that is really missing costs one read, not one
+    per card."""
+    options = lambda: (board().get("runs_on") or {}).get("options") or {}
+    if not _options_read and any(n.lower() not in options() for n in names if n):
+        _options_read.append(True)
+        forget_board()
+    return options()
+
+
+_options_read = []  # machine_options read the Project again since the check began
 
 
 def named_machine(name):
@@ -1289,10 +1355,13 @@ def helper_agent(t, key):
     return "" if name.lower() == "off" else t["agent"] if name == "agent" else name
 
 
-def parallel():
-    """[runner] parallel: how many tasks may be In progress at once; fewer on a PC short of memory."""
+def parallel(strict=True):
+    """[runner] parallel: how many tasks may be In progress at once; fewer on a PC short of memory. A value that does not
+    read stops; 0 instead when not strict."""
     value = config()["runner"].get("parallel", "").strip() or str(PARALLEL)
     if not re.fullmatch(r"\d+", value) or int(value) < 1:
+        if not strict:
+            return 0
         fail(f"[runner] parallel must be a whole number, 1 or more; got {value!r}",
              f"set  [runner]  parallel = <number>  in {home(CONFIG)} (default {PARALLEL}; 1 or 2 on a slow PC)")
     return int(value)
@@ -1954,9 +2023,9 @@ def tasks(include_done=False, max_age=0):
     held = agent_limits() if any(t["status"] == READY for t in result) and limit_resume() else {}
     for t in result:
         agent = t["agent"] or config()["runner"]["agent"] if t["status"] == READY else ""
-        if agent in held and (mine(t) or not t["runs_on"]):  # another machine has its own limits
-            t["waits_for"] = ", ".join(filter(None, [t["waits_for"],
-                                                     f"usage limit of {agent} (until {shown_time(held[agent])})"]))
+        if agent in held and mine(t):  # another machine has its own limits
+            t["limit_wait"] = f"usage limit of {agent} (until {shown_time(held[agent])})"  # the parent may move it (assign)
+            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], t["limit_wait"]]))
     # the card changed last first, as on the board: what just moved is at the top of its column
     return sorted(result, key=lambda t: (t["updated"], int(t["id"])), reverse=True)
 
@@ -2211,9 +2280,9 @@ def set_text(t, field, value):
 def set_runs_on(t, name):
     """Give the card to the machine of that name; "" clears the field. The human makes the field and its options:
     writing the options replaces them all, and could lose the values the cards have (multi-machine.md)."""
+    option = machine_options(name).get(name.lower())
     b = board()
     field = b.get("runs_on") or {}
-    option = (field.get("options") or {}).get(name.lower())
     if not field or name and not option:
         raise RuntimeError(f'the Project\'s "{MACHINE_FIELD}" field has no option "{name}"')
     try:
@@ -3490,6 +3559,16 @@ def run_setup(t, wt, say):
     return ""
 
 
+def branch_pull(t):
+    """The newest PR of the task's branch when this account opened it and it closes this card, as REST gives it, else
+    None: another machine's run of the card made that branch, so a run here may go on from it."""
+    prs = gh_json("api", f"repos/{t['repo']}/pulls?head={t['repo'].split('/')[0]}:{t['branch']}&state=all&sort=created"
+                         "&direction=desc&per_page=1")
+    pull = prs[0] if prs else {}
+    return pull if trusted((pull.get("user") or {}).get("login")) and re.search(
+        rf"(?i)\bcloses {re.escape(board()['issues'])}#{t['id']}\b", pull.get("body") or "") else None
+
+
 def ensure_worktree(t):
     """The task's worktree on branch task/<number>; a re-run continues where the last run pushed."""
     first = load_run(t["id"])
@@ -3540,7 +3619,8 @@ def ensure_worktree(t):
     branch = t["branch"]
     if git_shared(repo_dir, "rev-parse", "--verify", "-q", f"origin/{branch}").returncode == 0:
         # continue only a branch this task's own earlier run pushed; anything else is not ours to touch
-        if not load_run(t["id"]).get("branch"):
+        # (with several machines: or one that another machine's run of this card pushed, as its PR says)
+        if not load_run(t["id"]).get("branch") and not (machine_config() and branch_pull(t)):
             raise RuntimeError(f"branch {branch} already exists in {t['repo']} but was not made by this task; "
                                "delete or rename it, then move the card to Ready again")
         base = f"origin/{branch}"
@@ -3592,7 +3672,10 @@ def launch(t, claimed=False):
     # A start whose `_run` never began (its move to In progress timed out) told no one: from where that start read
     since = (earlier.get("comments_since", "") if never_ran(earlier) else earlier.get("started")) or i["reported"]
     t["comments_since"] = since
-    heard, withheld = human_comments({**t, "pr": earlier.get("pr", "")}, since) if since else ([], {})
+    pr = earlier.get("pr", "")
+    if machine_config() and i["reported"]:  # another machine may have opened the PR: its review is in the prompt too
+        pr = t["pr"] = (branch_pull(t) or {}).get("html_url") or pr
+    heard, withheld = human_comments({**t, "pr": pr}, since) if since else ([], {})
     comments, t["withheld"] = comments_text(heard), withheld or ""
     t["research"] = "yes" if i["research"] else ""
     write_rules(t, wt, i["body"])
@@ -6307,6 +6390,7 @@ def cmd_run(a):
 
     for s in INTERRUPTS:
         signal.signal(s, interrupted)
+    watch_memory(t)
     try:
         run_task(t, say)
         tell_machines()
@@ -6469,9 +6553,50 @@ def run_task(t, say):
 
 
 def resume_record(t):
-    """The run's resumes, for METRICS: the stages it was resumed at, and why it was last cut short. A resumed run's
-    record has only the reviews and usage since it was resumed: the rest was in the memory of the one cut short."""
-    return {"resumed": (t.get("resumed") or "").split(), "interrupted": t.get("interrupted") or ""}
+    """The run's resumes and its memory (watch_memory), for METRICS: the stages it was resumed at, and why it was last
+    cut short. A resumed run's record has only the reviews and usage since it was resumed: the rest was in the memory of
+    the one cut short."""
+    return {"resumed": (t.get("resumed") or "").split(), "interrupted": t.get("interrupted") or "",
+            **({"mem_mb": t["mem_mb"]} if t.get("mem_mb") else {})}
+
+
+def run_memory(pid):
+    """MB of memory (resident) that a process, all it started, and what is in their process groups use together; None
+    when ps cannot tell (Windows). A page that several of them share counts for each."""
+    if WINDOWS:
+        return None
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table, children = {}, {}
+    for fields in map(str.split, r.stdout.splitlines()):
+        if len(fields) == 4 and all(x.isdigit() for x in fields):
+            p, parent, group, kb = map(int, fields)
+            table[p] = group, kb
+            children.setdefault(parent, []).append(p)
+    found, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p in table and p not in found:
+            found.add(p)
+            todo += children.get(p, [])
+            if p == table[p][0] and p != pid:  # it leads a group (the agent, its commands): what lost its parent there too
+                todo += [x for x, (group, _) in table.items() if group == p]
+    return round(sum(table[p][1] for p in found) / 1024) if found else None
+
+
+def watch_memory(t):
+    """Measure what this run uses, in a thread, soon and then every MEM_SECONDS, and keep the most in t["mem_mb"]
+    (never saved) for METRICS: how much room a card of this repo needs (card_sizes)."""
+    def measure():
+        wait = min(MEM_SECONDS, 10)
+        while True:
+            time.sleep(wait)
+            wait = MEM_SECONDS
+            if mb := run_memory(os.getpid()):
+                t["mem_mb"] = max(mb, t.get("mem_mb") or 0)
+    threading.Thread(target=measure, daemon=True).start()
 
 
 def take_card(t):
@@ -6486,16 +6611,22 @@ def take_own_card(t, say):
     """take_card for a run about to push, report and move its card: False when the card went to another machine
     meanwhile. Then this run does none of that, and its work stays in its worktree; the Issue says where, once. A card
     that left the open columns, or names no machine any more, went to no machine: its work is delivered, as with one
-    machine."""
+    machine. But after this machine was silent too long (was_silent), another may have taken the card over, and even
+    finished it."""
     take_card(t)
-    if not t["item"] or not t["runs_on"] or mine(t):
+    silent = machine_config() is not None and was_silent(t)
+    if silent and not t["item"]:
+        done = next((x for x in tasks(include_done=True) if x["id"] == t["id"]), None)
+        if done and done["runs_on"] and not mine(done):
+            t.update(item=done["item"], status=done["status"], runs_on=done["runs_on"])
+    if not t["item"] or mine(t) or not t["runs_on"] and not (silent and t["status"] != IN_PROGRESS):
         return True
-    me, wt = machine_config()["name"], home(t["worktree"])
-    say(f"== the card runs on {t['runs_on']} now, not on {me}: nothing is pushed, and the card stays as it is")
+    me, wt, to = machine_config()["name"], home(t["worktree"]), t["runs_on"] or "another machine"
+    say(f"== the card runs on {to} now, not on {me}: nothing is pushed, and the card stays as it is")
     say(f"== what this run did is kept in {wt}")
     try:
         comment(t, f"{RUNS_ON_MARK}\n\n## {MACHINE_FIELD}\n\nThe run on {me} ended after the card went to "
-                   f"{t['runs_on']}. It pushed nothing and did not move the card. What it did is "
+                   f"{to}. It pushed nothing and did not move the card. What it did is "
                    f"kept in {wt} on {me}.")
     except RuntimeError as e:  # never raised: the caller would block the other machine's card for it
         say(f"== could not say so on the Issue: {e}")
@@ -8624,15 +8755,21 @@ def fix_conflicts(t, wt, base, say):
 
 MACHINES_BODY = """Several machines run cards of one task-hub board. This Issue is where they find each other: please keep it.
 
-The shared settings, for all of them. A machine reads them when its `task watch` starts: stop every machine's watch \
-before you change them, then start them again.
+The shared settings, for all of them:
 
 ```ini
 parents = {name}
+paused =
+take_over = ask
 ```
 
-`parents`: the machine whose name comes first does what is done once per board (merges, triggers, assigning cards that \
-name no machine, ...).
+- `parents`: the machine whose name comes first does what is done once per board (merges, triggers, giving cards to \
+machines, ...). A machine reads it when its `task watch` starts: stop every machine's watch before you change it, then \
+start them again.
+- `paused`: the machines that start no new card, with commas. What runs there goes on. Read at every check \
+(`task machine pause <name>`, `task machine resume <name>`).
+- `take_over`: what becomes of a card whose machine stopped answering while it ran. `ask`: you are told, and decide. A \
+time, such as `3h`: the parent starts it on another machine after that, once per card. Read at every check.
 
 Each comment below is one machine's answer, which it rewrites itself.
 """
@@ -8642,24 +8779,59 @@ class NotWritten(RuntimeError):
     """This machine's answer could not be written, so the others do not know what it was about to do."""
 
 
+SHARED_LINE = r"(\s*(parents|paused|take_over)\s*=)([^;#]*)([;#].*)?"  # one shared setting in the Issue's body
+
+
 def shared_settings(body):
-    """The shared settings of the machines' Issue: {parents: [names]}. ValueError says what does not read."""
-    found = [m[1] for line in body.splitlines() if (m := re.fullmatch(r"\s*parents\s*=([^;#]*)(?:[;#].*)?", line))]
-    if len(found) != 1:
-        raise ValueError(f"it needs one line `parents = <name>, <name>`, and has {len(found)}")
-    names = [x for x in re.split(r"[,\s]+", found[0].strip().lower()) if x]
-    bad = next((x for x in names if not re.fullmatch(MACHINE_NAME, x)), None)
-    if not names or bad or len(set(names)) < len(names):
-        raise ValueError(f"parents takes machine names, each once, with commas; got {found[0].strip()!r}")
-    return {"parents": names}
+    """The shared settings of the machines' Issue: {parents: [names], paused: [names], take_over: minutes, 0 for ask}.
+    ValueError says what does not read. A key this version does not know is a newer one's: left alone."""
+    found = {"parents": [], "paused": [], "take_over": []}
+    for line in body.splitlines():
+        if m := re.fullmatch(SHARED_LINE, line):
+            found[m[2]].append(m[3].strip())
+    if len(found["parents"]) != 1:
+        raise ValueError(f"it needs one line `parents = <name>, <name>`, and has {len(found['parents'])}")
+    for key in ("paused", "take_over"):
+        if len(found[key]) > 1:
+            raise ValueError(f"it has {len(found[key])} lines `{key} = ...`")
+    names = {}
+    for key in ("parents", "paused"):
+        said = (found[key] or [""])[0]
+        names[key] = [x for x in re.split(r"[,\s]+", said.lower()) if x]
+        if any(not re.fullmatch(MACHINE_NAME, x) for x in names[key]) or len(set(names[key])) < len(names[key]) \
+                or key == "parents" and not names[key]:
+            raise ValueError(f"{key} takes machine names, each once, with commas; got {said!r}")
+    said = (found["take_over"] or [""])[0].lower() or "ask"
+    take_over = 0 if said == "ask" else minutes(said)
+    if take_over is None or said != "ask" and not take_over:
+        raise ValueError(f"take_over takes `ask` or a period like 3h; got {said!r}")
+    return {**names, "take_over": take_over}
+
+
+def with_setting(body, key, value):
+    """The Issue's body with one shared setting changed: its line when there is one (what a person wrote behind it
+    stays), else a new one below `parents`."""
+    lines = body.splitlines()
+    for wanted in (key, "parents"):
+        for n, line in enumerate(lines):
+            m = re.fullmatch(SHARED_LINE, line)
+            if m and m[2] == wanted:
+                if wanted == key:
+                    lines[n] = f"{m[1]} {value}".rstrip() + (f"  {m[4]}" if m[4] else "")
+                else:
+                    lines.insert(n + 1, f"{key} = {value}".rstrip())
+                return "\n".join(lines) + "\n"
+    raise ValueError("it has no line `parents = ...`")
 
 
 def own_machine():
-    """This machine's record of its own answer (MACHINE): {id, name, beat, beat_at, leading, parent, comment,
-    published}. id: made once, so two machines with the same name in a copied config are told apart. beat: raised with
-    every write, so an idle machine's answer changes too. beat_at: when the last one was written, as this machine's
-    clock says. leading: what the answer claims; parent: that it claimed it and then saw no one else claim it.
-    published: the rest of what the answer says now, {} when that is not known."""
+    """This machine's record of its own answer (MACHINE): {id, name, beat, beat_at, back_at, no_answer, short, leading,
+    parent, comment, published}. id: made once, so two machines with the same name in a copied config are told apart.
+    beat: raised with every write, so an idle machine's answer changes too. beat_at: when the last one was written, as
+    this machine's clock says; back_at: when it answered again after it had been silent too long (was_silent).
+    no_answer: what the last one said. stopped: its config does not read now (keep_answering). short: {id: since when} of its Ready cards it has no room for (note_short).
+    leading: what the answer claims; parent: that it claimed it and then saw no one else claim it. published: the rest
+    of what the answer says now, {} when that is not known."""
     me, name = read_json(MACHINE), machine_config()["name"]
     if not me.get("id"):
         import uuid
@@ -8673,28 +8845,84 @@ def save_machine(me):
     write_atomic(MACHINE, json.dumps(me, indent=1))
 
 
+def silent_after(me):
+    """After how many seconds without writing its answer this machine stops by itself: SILENT_PART of the no_answer it
+    said there, or of the one in the config now when that is shorter."""
+    said = me.get("no_answer")
+    checks = min(said if isinstance(said, int) and said > 0 else NO_ANSWER_CHECKS, machine_settings()["no_answer"])
+    return SILENT_PART * checks * WATCH_SECONDS
+
+
 def answering(me):
     """Whether this machine's last answer is young enough that no other machine may count it as gone yet."""
     at = me.get("beat_at")
-    return isinstance(at, (int, float)) and 0 <= time.time() - at < ANSWER_SECONDS
+    return isinstance(at, (int, float)) and 0 <= time.time() - at < silent_after(me)
+
+
+def was_silent(t):
+    """Whether this machine was silent so long while its run of the card went on that another may have taken the card
+    over. Also when only its watch stopped and the run did not."""
+    me = read_json(MACHINE)
+    return not answering(me) or str(me.get("back_at") or "") > (t.get("started") or "")
 
 
 def known_machines():
-    """What this machine last read (MACHINES): {repo, issue, parents, seen, counted_at, told}. seen: {id: {answer,
-    same}}, each other machine's answer and how many checks in a row it stayed the same. told: the cards that name no
-    machine and that the person was told of."""
+    """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, settings_error, seen, absent,
+    counted_at, told, chosen, waiting, gone_told, taken}. seen: {id: {answer, same}}, each other machine's answer and
+    how many checks in a row it stayed the same; absent: {name: checks} of the field's names nobody answers under.
+    told: the cards that name no machine and that the person was told of. The parent's: chosen: {id: names} it gave
+    each card to itself, [name], or [the last one, the new one] while it is not known whether GitHub took the new one
+    (any other name on a card is a person's choice); waiting: {id: why} no machine can take it now;
+    gone_told: {id: machine} the person was told is gone; taken: the cards it took over once (take_over)."""
     known, repo = read_json(MACHINES), board_config()[2]
     if known.get("repo") != repo:
         known = {"repo": repo}
-    for key, empty in (("parents", list), ("seen", dict), ("told", list)):
+    for key, empty in (("parents", list), ("paused", list), ("seen", dict), ("absent", dict), ("told", list),
+                       ("chosen", dict), ("waiting", dict), ("gone_told", dict), ("taken", list), ("take_over", int)):
         if not isinstance(known.get(key), empty):
             known[key] = empty()
+    known["chosen"] = {i: names for i, names in known["chosen"].items() if isinstance(names, list) and names}
     return known
+
+
+def keep_known(**changes):
+    """Change what the parent keeps in MACHINES, beside what another task-hub here wrote there meanwhile."""
+    with file_lock(MACHINE_LOCK, wait=True):
+        write_cache(MACHINES, json.dumps({**known_machines(), **changes}, indent=1))
+
+
+def note_choice(tid, names, was=""):
+    """Change what the parent chose for one card (chosen; [] forgets it), whatever another task-hub here changed there
+    meanwhile. was: only while the machine the card is on is still the parent's choice. Returns whether it did."""
+    with file_lock(MACHINE_LOCK, wait=True):
+        known = known_machines()
+        if was and was not in known["chosen"].get(tid, []):
+            return False
+        chosen = {i: x for i, x in known["chosen"].items() if i != tid}
+        write_cache(MACHINES, json.dumps({**known, "chosen": {**chosen, tid: names} if names else chosen}, indent=1))
+        return True
+
+
+def gone_after(answer):
+    """After how many checks without a new answer the machine counts as gone: what it said itself, since it stops by
+    itself before that (answering)."""
+    said = answer.get("no_answer")
+    return said if isinstance(said, int) and not isinstance(said, bool) and said > 0 else NO_ANSWER_CHECKS
 
 
 def others(known):
     """The other machines that answer, as their answers say: the ones that count."""
-    return [x["answer"] for x in known["seen"].values() if x["same"] < NO_ANSWER_CHECKS]
+    return [x["answer"] for x in known["seen"].values() if x["same"] < gone_after(x["answer"])]
+
+
+def gone_for(name, known):
+    """How many checks ago the machine of that name began to count as gone (0: at this one); None while it answers, for
+    this machine, and for one that never answered while this machine has not looked for it long enough."""
+    if name == machine_config()["name"]:
+        return None
+    found = [x["same"] - gone_after(x["answer"]) for x in known["seen"].values() if x["answer"]["name"] == name] \
+        or [known["absent"].get(name, 0) - NO_ANSWER_CHECKS]
+    return min(found) if min(found) >= 0 else None
 
 
 def machine_issue(known, search=False, make=True):
@@ -8731,18 +8959,30 @@ def machine_issue(known, search=False, make=True):
     return numbers[0]
 
 
-def read_settings(known, make=True):
+def read_settings(known, make=True, parents=True):
     """Read the shared settings into known; returns the lines about it. What does not read leaves the last ones that
-    did. RuntimeError when there never were any: then nobody knows who the parent is."""
+    did. RuntimeError when there never were any: then nobody knows who the parent is.
+    parents: False at a check, which takes the rest over but not who the parent is, and says an error once."""
     try:
-        i = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known, search=True, make=make)}")
-        known.update(shared_settings(i.get("body") or ""))
+        i = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known, search=parents, make=make)}")
+        read = shared_settings(i.get("body") or "")
+        options = machine_options(*read["paused"])
+        if options and (bad := [n for n in read["paused"] if n not in options]):
+            raise ValueError(f"paused names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not have")
+        known.update(read if parents else {k: v for k, v in read.items() if k != "parents"}, settings_error="")
         return []
     except (RuntimeError, ValueError) as e:
         where = f"the shared settings (the body of {known['repo']}#{known.get('issue', '?')}) do not read: {e}"
         if not known["parents"]:
             raise RuntimeError(where) from None
-        return [f"error: machine: {where}; going on with parents = {', '.join(known['parents'])}"]
+        told, known["settings_error"] = known.get("settings_error"), str(e)
+        return [f"error: machine: {where}; going on with parents = {', '.join(known['parents'])}, paused = "
+                f"{', '.join(known['paused'])}, take_over = {period(known['take_over'])}"] if parents or told != str(e) else []
+
+
+def period(n):
+    """take_over as the shared settings write it."""
+    return "ask" if not n else f"{n // 60}h" if n % 60 == 0 else f"{n}m"
 
 
 def read_answers(known):
@@ -8770,7 +9010,10 @@ def read_answers(known):
             if all(isinstance(a.get(k), str) and a[k] for k in ("id", "name")) and isinstance(a.get("beat"), int):
                 runs = a.get("runs") if isinstance(a.get("runs"), list) else []
                 parents = a.get("parents") if isinstance(a.get("parents"), list) else []
-                found[a["id"]] = {**a, "comment": c.get("id"), "parents": parents,
+                kinds = a.get("prepared") if isinstance(a.get("prepared"), dict) else {}
+                a.update(agent=a["agent"] if isinstance(a.get("agent"), str) else "", prepared={
+                    repo: [k for k in v if isinstance(k, str)] for repo, v in kinds.items() if isinstance(v, list)})
+                found[a["id"]] = {**a, "name": a["name"].lower(), "comment": c.get("id"), "parents": parents,
                                   "runs": [r for r in runs if isinstance(r, dict) and r.get("id")]}
     return found
 
@@ -8790,30 +9033,36 @@ def note_answers(known, answers, me, count=False):
     known["seen"] = seen
     if count:
         known["counted_at"] = time.time()
+        there = {me["name"], *(x["answer"]["name"] for x in seen.values())}
+        known["absent"] = {n: known["absent"].get(n, 0) + 1 for n in (board().get("runs_on") or {}).get("options") or {}
+                           if n not in there}
 
 
 def own_runs():
     """The cards this machine works on, for its answer: runs, conflict fixes and replanners, from its run records.
-    waits: the run has not begun, since another machine still works on the card (go_on_held)."""
+    waits: the run has not begun, since another machine still works on the card (go_on_held). claims: this machine is
+    still finding out whether it may begin (claim_run), or the run has no process yet and may never get one."""
     runs = []
     for f in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
         r = load_run(f.stem)
         if r.get("stage") and (r.get("held") or alive(r)):
             runs.append({"id": f.stem, "stage": r["stage"], "started": r.get("started", ""),
-                         **({"waits": True} if r.get("held") not in (None, "", "yes") else {})})
+                         **({"waits": True} if r.get("held") not in (None, "", "yes") else
+                            {"claims": True} if r.get("held") or not r.get("pid") else {})})
     return runs
 
 
 def runs_said(runs):
     """What of own_runs makes a new answer worth writing when it changes."""
-    return [[r["id"], r["stage"], bool(r.get("waits"))] for r in runs]
+    return [[r["id"], r["stage"], bool(r.get("waits")), bool(r.get("claims"))] for r in runs]
 
 
 def write_answer(me, known, leads):
     """Write this machine's answer; NotWritten when GitHub did not take it. leads: whether it claims to be the parent.
-    The caller holds MACHINE_LOCK. A machine that was silent for ANSWER_SECONDS may have been replaced meanwhile: it
+    The caller holds MACHINE_LOCK. A machine that was silent too long (answering) may have been replaced meanwhile: it
     is not the parent any more until machine_check says so again, and it looks first whether its comment is still its
     own."""
+    back = bool(me.get("beat_at")) and not answering(me)
     try:
         if not answering(me):
             me["parent"] = False
@@ -8826,11 +9075,11 @@ def write_answer(me, known, leads):
         elif not leads and me.get("parent"):
             me["parent"] = False
             save_machine(me)  # before the answer says so: leading() here ends before another machine may begin
-        runs = own_runs()
+        runs, about = own_runs(), about_machine(me)
         me["beat"] = int(me.get("beat") or 0) + 1
         at = time.time()  # before it is sent: the others see it later than this, never earlier
         answer = {"name": me["name"], "id": me["id"], "leading": leads, "parents": known["parents"],
-                  "protocol": PROTOCOL, "beat": me["beat"], "runs": runs}
+                  "protocol": PROTOCOL, "beat": me["beat"], **about, "room": own_room(), "runs": runs}
         me["published"] = {}  # until GitHub said yes
         save_machine(me)
         body = f"{MACHINE_MARK}\n```json\n{json.dumps(answer)}\n```"
@@ -8845,8 +9094,10 @@ def write_answer(me, known, leads):
             made = gh_json("api", f"{repo}/{machine_issue(known)}/comments", "-X", "POST", "-f", f"body={body}")
     except (RuntimeError, OSError, ValueError) as e:
         raise NotWritten(f"this machine's answer could not be written: {e}") from None
-    me.update(comment=made["id"], beat_at=at, leading=leads,
-              published={"parents": known["parents"], "runs": runs_said(runs)})
+    me.update(comment=made["id"], beat_at=at, leading=leads, no_answer=about["no_answer"],
+              published={"parents": known["parents"], "runs": runs_said(runs), "about": about})
+    if back:
+        me["back_at"] = now()
     save_machine(me)
 
 
@@ -8859,8 +9110,8 @@ def still_claims(me):
 def answer_due(me, known, leads):
     """Whether the answer has to be written: it says something else than it should, or it is time for the next one."""
     age = time.time() - (me.get("beat_at") or 0)
-    said = {"parents": known["parents"], "runs": runs_said(own_runs())}
-    return not answering(me) or leads != bool(me.get("leading")) or age >= BEAT_SECONDS \
+    said = {"parents": known["parents"], "runs": runs_said(own_runs()), "about": about_machine(me)}
+    return not answering(me) or leads != bool(me.get("leading")) or age >= min(BEAT_SECONDS, silent_after(me) / 2) \
         or said["parents"] != (me.get("published") or {}).get("parents") \
         or said != me.get("published") and age >= BEAT_CHANGE_SECONDS
 
@@ -8889,10 +9140,12 @@ def machine_check(watching=False, restarted=False):
     comment still says `leading: true`: it stopped by itself before anyone could count it as gone (leading)."""
     if not machine_config():
         return "", []
+    _options_read.clear()
     with file_lock(MACHINE_LOCK, wait=True) as held:
         if not held:
             return "another task-hub on this machine is writing its answer", []
         me, known = own_machine(), known_machines()
+        me.pop("stopped", None)  # the config reads again (keep_answering)
         try:
             why, lines = settle_parent(me, known, watching, restarted)
         except (RuntimeError, OSError) as e:  # what it knew still counts, for as long as leading() says
@@ -8905,8 +9158,7 @@ def machine_check(watching=False, restarted=False):
 def settle_parent(me, known, watching, restarted):
     """machine_check under its lock. Changes me and known; RuntimeError when GitHub cannot be asked."""
     name, lines = me["name"], []
-    if restarted or not known["parents"]:
-        lines += read_settings(known)
+    lines += read_settings(known, parents=restarted or not known["parents"])
     answers = read_answers(known)
     if (answers.get(me["id"]) or {}).get("beat", 0) > int(me.get("beat") or 0):
         # someone else writes this machine's answer: its files were copied to another machine, the id with them. A new
@@ -8919,7 +9171,7 @@ def settle_parent(me, known, watching, restarted):
     why = ""
     if same_name(known):  # it does not answer either: the one that was there first goes on
         why = f"another machine is named {name} too ([machine] name in {home(CONFIG)}); give each its own name. After " \
-              f"{home(MACHINE)} was removed, it is this machine's own earlier answer: wait {NO_ANSWER_CHECKS} checks"
+              f"{home(MACHINE)} was removed, it is this machine's own earlier answer: wait {gone_after(same_name(known))} checks"
     elif not board().get("runs_on") and (set(known["parents"]) - {name} or others(known)):
         why = f'several machines share this board, but the Project has no single-select field "{MACHINE_FIELD}": add ' \
               "it, with one option per machine"
@@ -8955,14 +9207,406 @@ def settle_parent(me, known, watching, restarted):
     return why, lines
 
 
-def still_on(tid, machines=None, begun=False):
+# ---------- which machine takes a card: room, the parent's choice, machines that stopped answering ----------
+
+def own_agents():
+    """[machine] agents, else the names of [agents] whose program is on this machine's PATH."""
+    named, found = machine_settings()["agents"], []
+    for name, command in config()["agents"].items():
+        with contextlib.suppress(ValueError):  # a quote left open: a start says so
+            parts = shlex.split(command)
+            if parts and parts[0] == "env":
+                parts = parts[1:]
+                while parts and re.fullmatch(r"\w+=.*", parts[0], re.S):
+                    parts = parts[1:]
+            if parts and shutil.which(parts[0]):
+                found.append(name)
+    return named or found
+
+
+def prepared_repos():
+    """{repo: ["env", "setup"]}: what this machine's config prepares in a worktree of each repo. Only the names."""
+    c, found = config(), {}
+    for kind in ("env", "setup"):
+        for repo, value in c[kind].items() if c.has_section(kind) else ():
+            if value.strip() and re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                found.setdefault(repo, []).append(kind)
+    return found
+
+
+def card_sizes():
+    """How many MB a card is expected to take here: {repo in lower case: MB, "": any other}. [machine] card_mb, else the
+    most of the repo's last CARD_RUNS runs on this machine, once there are CARD_MIN_RUNS of them (METRICS, watch_memory)."""
+    if fixed := machine_settings()["card_mb"]:
+        return {"": fixed}
+    used = {}
+    for r in jsonl(METRICS):
+        if isinstance(r.get("mem_mb"), int) and r.get("blocked_by") not in AGENT_NEVER_RAN:
+            used.setdefault(str(r.get("repo") or "").lower(), []).append(r["mem_mb"])
+    return {"": CARD_MB, **{repo: max(mb[-CARD_RUNS:]) for repo, mb in used.items() if repo and len(mb) >= CARD_MIN_RUNS}}
+
+
+def size_of(t, sizes):
+    mb = sizes.get((t.get("repo") or "").lower(), sizes.get("")) if isinstance(sizes, dict) else None
+    return mb if isinstance(mb, (int, float)) else CARD_MB
+
+
+def free_memory(text, mac):
+    """MB a new process can have, from what `memory_pressure -Q` (mac) or /proc/meminfo says; None when it does not."""
+    if mac:
+        total, free = re.search(r"system has (\d+)", text), re.search(r"free percentage:\s*(\d+)%", text)
+        return int(total[1]) * int(free[1]) // 100 // 1024 ** 2 if total and free else None
+    free = re.search(r"(?m)^MemAvailable:\s*(\d+) kB", text)
+    return int(free[1]) // 1024 if free else None
+
+
+def measured_room():
+    """This machine's room now: {mem_mb: free memory, load: the load of the last 5 minutes per core}; {} where it cannot
+    be measured (Windows). TASK_ROOM ("16000 0.2") sets it, for the tests."""
+    if given := os.environ.get("TASK_ROOM"):
+        mb, load = given.split()
+        return {"mem_mb": int(mb), "load": float(load)} if mb != "none" else {}
+    try:
+        mac = sys.platform == "darwin"
+        free = free_memory(run("memory_pressure", "-Q", timeout=10).stdout if mac else
+                           Path("/proc/meminfo").read_text(), mac)
+        return {"mem_mb": free, "load": round(os.getloadavg()[1] / (os.cpu_count() or 1), 2)} if free is not None else {}
+    except (OSError, RuntimeError, AttributeError):
+        return {}
+
+
+def own_room():
+    """measured_room() less what the runs that began just now will still take: their memory does not show yet, and
+    several cards that start in one check would each find the same room."""
+    room = measured_room()
+    if room:
+        sizes = card_sizes()
+        for r in own_runs():
+            saved = load_run(r["id"])
+            began = max(saved.get("resumed_at") or "", saved.get("started") or "")
+            if r["stage"] in RESUME_STAGES and began and seconds_since(began) < ROOM_SECONDS:
+                room["mem_mb"] -= size_of(saved, sizes)
+        room["mem_mb"] = max(room["mem_mb"], 0)
+    return room
+
+
+def about_machine(me):
+    """What this machine's answer says for the parent's choice, but for its room, which changes all the time."""
+    m = machine_settings()
+    return {"no_answer": m["no_answer"], "parallel": 0 if me.get("stopped") else parallel(strict=False),
+            "agent": config()["runner"]["agent"].strip().lower(),
+            "agents": own_agents(), "repos": m["repos"], "prepared": prepared_repos(),
+            "share": any(v.strip() for v in config()["share"].values()), "card_mb": card_sizes(),
+            "limits": {a: until.isoformat() for a, until in agent_limits().items()} if limit_resume() else {},
+            "short": sorted(me.get("short") or {})}
+
+
+def candidates(known):
+    """The machines a card can go to now, as their answers say: this one, measured now, and the others that answer and
+    read cards as this one does."""
+    return [{**about_machine({}), "name": machine_config()["name"], "room": own_room(), "runs": own_runs()},
+            *(a for a in others(known) if a.get("protocol") == PROTOCOL)]
+
+
+def runs_there(t, a):
+    return (t.get("runs_on") or "").lower() == a["name"]
+
+
+def takes_slot(t):
+    return t["status"] == IN_PROGRESS or t["status"] == READY and not t["waits_for"]
+
+
+def cannot_take(a, t, known, link=""):
+    """Why the machine of answer a must not get the card, however much room it has; "" when it may. link: the team's
+    Issue the card is shared with."""
+    listed = lambda key: a.get(key) if isinstance(a.get(key), list) else []
+    repo, agent = (t.get("repo") or "").lower(), (t.get("agent") or a.get("agent") or "").lower()
+    if a["name"] in known["paused"]:
+        return "paused"
+    if listed("repos") and repo not in listed("repos"):
+        return f"{repo} is not in its repos"
+    if agent not in listed("agents"):
+        return f"no agent {agent}"
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        until = datetime.datetime.fromisoformat(a["limits"][agent]) if agent in (a.get("limits") or {}) else None
+        if until and until > clock():
+            return f"usage limit of {agent} until {shown_time(until)}"
+    # what any machine prepares for the repo, one that does not answer now too: without it the run fails halfway
+    kinds = lambda x: set(((x.get("prepared") if isinstance(x.get("prepared"), dict) else {}).get(repo)) or [])
+    seen = [about_machine({}), *(x["answer"] for x in known["seen"].values())]
+    if missing := set().union(*map(kinds, seen)) - kinds(a):
+        has = sorted({x.get("name") or machine_config()["name"] for x in seen if kinds(x) & missing})
+        return f"no {' or '.join(f'[{k}]' for k in sorted(missing))} for {repo}, which {', '.join(has)} has"
+    if link and not a.get("share") and any(x.get("share") for x in seen):
+        return "no [share] for its team's copy"
+    return ""
+
+
+def free_slot(a, t, board_):
+    """Whether the machine has a slot for the card: its parallel less the cards it runs or is about to start."""
+    n = a.get("parallel") if isinstance(a.get("parallel"), int) else 0
+    return n > sum(takes_slot(x) and runs_there(x, a) for x in board_ if x["id"] != t["id"])
+
+
+def room_after(a, t, board_):
+    """MB left on the machine for the card: its room less its cards that its answer does not name yet (it is up to
+    BEAT_SECONDS old). None when it cannot measure it."""
+    room = a.get("room") if isinstance(a.get("room"), dict) else {}
+    if not isinstance(room.get("mem_mb"), (int, float)):
+        return None
+    said = {str(r["id"]) for r in a["runs"]}
+    return room["mem_mb"] - sum(size_of(x, a.get("card_mb")) for x in board_ if takes_slot(x) and runs_there(x, a)
+                                and x["id"] != t["id"] and x["id"] not in said)
+
+
+def too_little(left, load, need):
+    """Why that is no room for a card, or "" when it is."""
+    return f"{max(int(left), 0)} MB of memory free, a card takes {need}" if left < need else \
+        f"its CPU is busy, load {load} per core" if isinstance(load, (int, float)) and load > 1 else ""
+
+
+def no_room(a, t, board_):
+    """Why the card has too little room on the machine, or "" when it has enough or nobody can tell."""
+    if t["id"] in (a.get("short") if isinstance(a.get("short"), list) else []):
+        return "it says it has too little room"
+    left = room_after(a, t, board_)
+    return "" if left is None else too_little(left, a["room"].get("load"), size_of(t, a.get("card_mb")))
+
+
+def assign(board_, errors):
+    """The parent gives each Ready card that waits for nothing to a machine: writes its name into Runs on. A card with a
+    name on it that the parent did not write is a person's choice and stays. One the parent gave away moves on only
+    when that machine cannot take it any more. Among the machines that can take it now: the one that had it before,
+    else the one with the most room. A card nobody can take stays Ready, with why in its waits_for.
+    When no machine has room and none runs anything, one card goes to the one with the most: other programs may be all
+    that takes the memory. Changes the cards of board_; returns the lines for the output."""
+    if not several_machines() or not leading():
+        return []
+    with file_lock(ASSIGN_LOCK) as held:
+        return choose_machines(board_, errors) if held else []
+
+
+def choose_machines(board_, errors):
+    known, lines, waiting = known_machines(), [], {}
+    machines, order = candidates(known), {n: i for i, n in enumerate(known["parents"])}
+    cards = {t["id"]: t for t in board_}
+    chosen = {}
+    for i, names in known["chosen"].items():
+        on = (cards[i].get("runs_on") or names[-1]).lower() if i in cards else ""
+        if on and on not in names:  # a person's choice, or another task-hub here gave it away since the board was read
+            try:
+                cards[i]["runs_on"] = card_now(cards[i]).get("runs_on", cards[i]["runs_on"])
+            except RuntimeError as e:
+                errors.append({"id": i, "error": f"{MACHINE_FIELD}: {e}"})
+                chosen[i] = [*names, on]  # nobody can tell now: the next check does
+                continue
+            on = (cards[i]["runs_on"] or names[-1]).lower()
+        if on in names:
+            chosen[i] = names
+        else:  # chosen by a person, or the card left the open columns
+            note_choice(i, [])
+    shares = any(x.get("share") for x in [*machines, *(x["answer"] for x in known["seen"].values())])
+    for t in sorted((t for t in board_ if t["status"] == READY), key=lambda t: int(t["id"])):
+        on = (t["runs_on"] or "").lower()
+        if t["waits_for"] and t["waits_for"] != t.get("limit_wait"):
+            continue
+        if on and on not in chosen.get(t["id"], []):  # a person's choice
+            if on in known["paused"] or gone_for(on, known) is not None:
+                waiting[t["id"]] = t["waits_for"] = f"{on}, which is paused" if on in known["paused"] else \
+                    f"{on}, which does not answer"
+            continue
+        try:
+            link = issue(t)["link"] if shares else ""  # asked only when some machine has a [share]
+            why = {a["name"]: cannot_take(a, t, known, link) for a in machines}
+            able = [a for a in machines if not why[a["name"]]]
+            stays = on in {a["name"] for a in able}  # it starts there once it has a slot and room
+            for a in able:
+                why[a["name"]] = "" if free_slot(a, t, board_) else f"all {a.get('parallel') or 0} slots busy"
+            able = [a for a in able if not why[a["name"]]]
+            for a in able:
+                why[a["name"]] = no_room(a, t, board_)
+            fit = [a for a in able if not why[a["name"]]]
+            if not fit and able and not any(a["runs"] or any(takes_slot(x) and runs_there(x, a) for x in board_
+                                                             if x["id"] != t["id"]) for a in machines):
+                fit = able
+            before = on or chosen.get(t["id"], [""])[-1] or (machine_config()["name"] if t.get("branch") else "")
+            if not fit:
+                gone = [f"{x['answer']['name']}: does not answer" for x in known["seen"].values()
+                        if gone_for(x["answer"]["name"], known) is not None]
+                if not stays:
+                    waiting[t["id"]] = t["waits_for"] = "a machine (" + "; ".join(
+                        [f"{n}: {w}" for n, w in why.items()] + gone) + ")"
+                continue
+            left = {a["name"]: room_after(a, t, board_) for a in fit}  # None, not to be measured, comes last
+            to = before if before in left else min(left, key=lambda n: (
+                left[n] is None, -(left[n] or 0), order.get(n, len(order)), n))
+            if to == on:
+                continue
+            card = card_now(t)
+            if card.get("status") != READY or (card.get("runs_on") or "").lower() != on:
+                # a person moved it, or chose a machine, since the board was read
+                lines.append(f"skipped: task {t['id']} " + (f"runs on {card['runs_on']} now" if card and card["runs_on"] else
+                                                            f"is {card['status']} now" if card else "is off the board"))
+                continue
+            must_lead()
+            # first: a name on the card that is not in it would count as a person's
+            if not note_choice(t["id"], [on, to] if on else [to], was=on):
+                continue  # a person chose the machine it is on just now (forget_choice)
+            set_runs_on(t, to)
+            note_choice(t["id"], [to], was=to)
+        except RuntimeError as e:  # the next check tries again
+            errors.append({"id": t["id"], "error": f"{MACHINE_FIELD}: {e}"})
+            continue
+        t["waits_for"] = ""
+        lines.append(f"machine: task {t['id']} goes to {to}"
+                     + (f"; {on}: {why.get(on) or 'does not answer'}" if on else ""))
+    if waiting != known["waiting"]:
+        keep_known(waiting=waiting)
+    return lines
+
+
+def forget_choice(t):
+    """A person chose the card's machine here: from now on the parent does not move it, even when it had chosen the
+    same one."""
+    if machine_config():
+        note_choice(t["id"], [])
+
+
+def short_here(t, board_, short):
+    """Just before a card starts here: why this machine has too little room for it now, or "" to start it. One that
+    runs nothing starts one card all the same, so a card never waits for ever for a machine whose memory other
+    programs took; but while another machine seems to have room, the parent first gets SETTLE_SECONDS to move the card
+    there. short: {id: since when} of the last check."""
+    a = {**about_machine({}), "name": machine_config()["name"], "room": own_room(), "runs": own_runs()}
+    left = a["room"].get("mem_mb")
+    why = "" if left is None else too_little(left, a["room"].get("load"), size_of(t, a["card_mb"]))
+    if not why or a["runs"] or any(x["status"] == IN_PROGRESS and ours(x) for x in board_):
+        return why
+    known, since = known_machines(), short.get(t["id"])
+    elsewhere = not leading() and any(  # the parent itself would have moved it just now (assign)
+        not cannot_take(x, t, known) and free_slot(x, t, board_) and not no_room(x, t, board_)
+        for x in others(known) if x.get("protocol") == PROTOCOL)
+    waited = isinstance(since, (int, float)) and since <= time.time() and time.time() - since >= SETTLE_SECONDS
+    return why if elsewhere and not waited else ""
+
+
+def note_short(short):
+    """Keep which Ready cards this machine has no room for (short_here), and say it at once when there is a new one: the
+    parent moves those it chose this machine for."""
+    with file_lock(MACHINE_LOCK, wait=True):
+        me = own_machine()
+        before = me.get("short") or {}
+        if before == short:
+            return
+        save_machine({**me, "short": short})
+    if set(short) - set(before) and not leading():
+        tell_machines()
+
+
+def mind_gone(open_, changed):
+    """The parent's part for the cards whose machine stopped answering. Ready: one the parent gave it moves on by
+    itself (assign); a person's choice is only told, once. In progress: told once, since the run may well go on there;
+    with a time in the shared settings (take_over), given to another machine after that, once per card. Returns lines."""
+    if not several_machines() or not leading():
+        return []
+    known, me, lines = known_machines(), machine_config()["name"], []
+    told, taken = {}, [i for i in known["taken"] if i in {t["id"] for t in open_}]
+    for t in open_:
+        on = (t.get("runs_on") or "").lower()
+        if not on or t["status"] not in (READY, IN_PROGRESS) or t["running"] or (n := gone_for(on, known)) is None \
+                or still_on(t["id"]):  # a slip of a hand: the machine that runs it puts its name back
+            continue
+        given = t["status"] == READY and on in known["chosen"].get(t["id"], [])
+        if given and not known["waiting"].get(t["id"]):  # assign moves it, or finds that no machine can take it
+            continue
+        silent = next((gone_after(x["answer"]) for x in known["seen"].values() if x["answer"]["name"] == on), NO_ANSWER_CHECKS)
+        if t["status"] == IN_PROGRESS and known["take_over"] and n >= known["take_over"] and t["id"] not in taken:
+            back = still_on(t["id"], ask_machines())  # read again: this check may have taken long
+            card = card_now(t)
+            if back or gone_for(on, known_machines()) is None or card.get("status") != IN_PROGRESS \
+                    or (card.get("runs_on") or "").lower() != on:
+                continue
+            must_lead()
+            taken.append(t["id"])
+            keep_known(taken=taken)  # first: once per card, whatever fails after it
+            set_runs_on(t, "")
+            set_status(t, READY, reason=f"{on} has not answered for {silent + n} min; another machine takes it over")
+            changed.append({"id": t["id"], "title": t["title"], "now": READY})
+            lines.append(f"machine: task {t['id']} is taken over from {on}, which has not answered for {silent + n} min")
+            continue
+        told[t["id"]] = on
+        if known["gone_told"].get(t["id"]) == on:
+            continue
+        there = f"`task start {t['id']} --machine {me}`"
+        reason = f"{on} has not answered for {silent} min while running it. It goes on when {on} is back; to run it here " \
+                 f"instead: {there}" + (
+                     "" if not known["take_over"] else
+                     ". It was taken over once already, so this is yours to decide" if t["id"] in taken else
+                     f". Taken over by itself after {period(known['take_over'])} more") \
+            if t["status"] == IN_PROGRESS else \
+            f"{on} has not answered for {silent} min, and it waits for {known['waiting'][t['id']]}. It starts once one of " \
+            f"them can take it" if given else \
+            f"{on}, chosen for it, has not answered for {silent} min. It starts when {on} is back; to run it here " \
+            f"instead: {there}"
+        emit(t, "runs on", reason=reason)
+        lines.append(f"machine: task {t['id']}: {reason}")
+    if told != known["gone_told"] or taken != known["taken"]:
+        keep_known(gone_told=told, taken=taken)
+    return lines
+
+
+def give_way(t):
+    """The run of a card that is another machine's now stops here: this machine had been silent, or the other one began
+    the card already. SIGTERM, not `task stop`'s SIGINT: the run ends without pushing or reporting. Its worktree stays,
+    the Issue says where, once, and the run is over for good: never resumed. Returns its lines."""
+    me, wt = machine_config()["name"], home(t.get("worktree") or "")
+    if WINDOWS:  # nothing there ends a run in order: it keeps its work to itself at its end (take_own_card)
+        return []
+    with launch_lock(t["id"]) as held:
+        saved = load_run(t["id"])
+        if not held or not saved.get("pid") or saved.get("stage") not in WORKING_STAGES or not alive(saved):
+            return []
+        card = card_now(t)
+        if not card or mine(card) or not card["runs_on"] and card["status"] != READY:
+            return []  # it came back since the board was read
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(saved["pid"]), signal.SIGTERM)
+        end = time.time() + 3 * AGENT_STOP_SECONDS
+        while alive(saved) and time.time() < end:
+            time.sleep(0.1)
+        if alive(saved):
+            return [f"error: machine: task {t['id']}: its run here (pid {saved['pid']}) does not stop; trying again at the next check"]
+        saved = load_run(t["id"])
+        stop_left_agent(saved)
+        stop_left_commands(t, lambda _line: None)
+        to = card["runs_on"] or "another machine"
+        save_run({**saved, "stage": "", "limit_until": "", "held": "", "interrupted": f"the card went to {to}"})
+    t.update(running=False, stage="", limit_until="", held="")
+    reason = f"its run on {me} was stopped: the card went to {to} while {me} did not answer"
+    emit(t, "runs on", reason=reason)
+    with contextlib.suppress(RuntimeError):
+        comment(t, f"{RUNS_ON_MARK}\n\n## {MACHINE_FIELD}\n\nThe run on {me} was stopped: the card went to {to} while {me} did "
+                   f"not answer. It pushed nothing and did not move the card. What it did is kept in {wt} on {me}.")
+    return [f"machine: task {t['id']}: {reason}; what it did is kept in {wt}"]
+
+
+def gone_with(t):
+    """The machine that runs the In progress card, when it stopped answering, so the card may be started elsewhere
+    (`task start --machine`); "" otherwise. The others' answers are read from GitHub first."""
+    if not machine_config() or t["status"] != IN_PROGRESS or not t["runs_on"] or ours(t) or still_on(t["id"], ask_machines()):
+        return ""
+    return t["runs_on"].lower() if gone_for(t["runs_on"].lower(), known_machines()) is not None else ""
+
+
+def still_on(tid, machines=None, begun=False, claims=True):
     """`linux (review)` when another machine that answers says it works on the card, else ""; from what this machine
-    last read, or from machines (ask_machines). begun: not when it only waits to (own_runs)."""
+    last read, or from machines (ask_machines). begun: not when it only waits to (own_runs); claims=False: nor when it
+    still finds out whether it may."""
     if not machine_config():
         return ""
     return next((f"{a['name']} ({r.get('stage') or 'starting'})" for a in (
         others(known_machines()) if machines is None else machines) for r in a["runs"]
-                 if str(r["id"]) == str(tid) and not (begun and r.get("waits"))), "")
+                 if str(r["id"]) == str(tid) and not (begun and r.get("waits")) and (claims or not r.get("claims"))), "")
 
 
 def ask_machines(write=False):
@@ -8979,6 +9623,20 @@ def ask_machines(write=False):
         if same_name(known):
             raise RuntimeError(f"another machine is named {me['name']} too")
         return others(known)
+
+
+def keep_answering():
+    """After a check of `task watch` that a config which does not read stopped: this machine answers all the same, with no
+    slot (stopped), so nobody gives it a card and nobody takes its runs over. Never raises."""
+    with contextlib.suppress(RuntimeError, OSError, SystemExit):
+        if machine_config():
+            with file_lock(MACHINE_LOCK, wait=True) as held:
+                if held:
+                    me, known = own_machine(), known_machines()
+                    me["stopped"] = True
+                    save_machine(me)
+                    if known["parents"] and answer_due(me, known, still_claims(me)):
+                        write_answer(me, known, still_claims(me))
 
 
 def tell_machines():
@@ -9111,23 +9769,6 @@ def go_on_held(t):
     return [f"machine: task {t['id']} started here: no other machine works on it any more"]
 
 
-def take_unassigned(t):
-    """The parent gives a Ready card that names no machine to itself, just before it starts it. Read before (a person
-    may have chosen a machine meanwhile) and after. Raises Elsewhere when the card is not this machine's to start
-    then, NetTimeout when nobody can tell."""
-    try:
-        card = card_now(t)
-        if card.get("runs_on") == "" and card["status"] == READY:
-            must_lead()
-            set_runs_on(t, machine_config()["name"])
-            card = card_now(t)
-    except RuntimeError as e:
-        raise NetTimeout(f"cannot tell whether it is still this machine's: {e}") from None
-    if why := not_here(card, READY):
-        raise Elsewhere(why)
-    t["runs_on"] = card["runs_on"]
-
-
 def not_here(card, *statuses):
     """Why a card as card_now read it is not this machine's to start (it has to be in one of statuses); "" when it is."""
     return "is off the board" if not card else f"runs on {card['runs_on']} now" if card["runs_on"] and not mine(card) \
@@ -9156,13 +9797,18 @@ WORKING_STAGES = ("preparing", "setup", "agent", "review", "retry")
 
 def keep_running_card(t):
     """With several machines, what GitHub says of a card whose run is alive here, put right. Ready: someone moved it, or
-    a machine that lost the start to this one put it back; In progress again. Given to another machine while it runs: a
+    a machine that lost the start to this one put it back; In progress again. Begun on another one, or
+    given to it to start after this machine was silent: the run stops here (give_way). Given to another machine while it runs: a
     run cannot move, so the card is taken back, once per run; a second change stands, and the run then keeps its work
     to itself (take_own_card) while the other machine waits for it to end (claim_run). Returns its lines."""
-    if not machine_config() or not t["running"] or t.get("stage") not in WORKING_STAGES \
-            or t["status"] not in (READY, IN_PROGRESS) or still_on(t["id"], begun=True):
-        # the last: this machine did not answer for a while, and a person had the card started elsewhere. That run has
-        # it now, and this one keeps its work to itself (take_own_card)
+    if not machine_config() or not t["running"] or t.get("stage") not in WORKING_STAGES:
+        return []
+    if not mine(t) and (t["runs_on"] or t["status"] == READY) and (
+            still_on(t["id"], begun=True, claims=False)
+            # it did not answer for a while. In progress there with nobody on it: only the name was changed, taken back below
+            or was_silent(t) and (t["status"] != IN_PROGRESS or still_on(t["id"], ask_machines()))):
+        return give_way(t)
+    if t["status"] not in (READY, IN_PROGRESS) or still_on(t["id"], begun=True):
         return []
     me, lines = machine_config()["name"], []
     if not mine(t):
@@ -9250,11 +9896,38 @@ class Unowned:
             write_cache(UNOWNED, json.dumps(self.now))
 
 
-def cmd_machine(_):
-    """The machines that share the board, as their answers say now; read only."""
+def change_paused(what, name):
+    """`task machine pause|resume <name>`: the machine's name in or out of `paused` in the shared settings, which every
+    machine reads at its next check. Returns what changed as one line."""
+    options = (board().get("runs_on") or {}).get("options") or {}
+    name = name.strip().lower()
+    if name not in options:
+        fail(f"{name}: the Project's {MACHINE_FIELD} field has no such machine", f"machines: {', '.join(options) or 'none'}", 2)
+    known = known_machines()
+    where = f"repos/{known['repo']}/issues/{machine_issue(known, search=True, make=False)}"
+    body = gh_json("api", where).get("body") or ""
+    try:
+        paused = shared_settings(body)["paused"]
+        if (name in paused) == (what == "pause"):
+            return f"{name} is {'paused already' if what == 'pause' else 'not paused'} (no-op)"
+        body = with_setting(body, "paused", ", ".join([*paused, name] if what == "pause" else [x for x in paused if x != name]))
+    except ValueError as e:
+        fail(f"the shared settings do not read: {e}", f"correct the body of https://github.com/{known['repo']}/issues/"
+                                                      f"{known['issue']} first; nothing was changed")
+    gh("api", where, "-X", "PATCH", "-f", f"body={body}")
+    return f"{name} starts no new card from its next check on; what runs there goes on" if what == "pause" else \
+        f"{name} starts cards again from its next check on"
+
+
+def cmd_machine(a):
+    """The machines that share the board, as their answers say now; with pause or resume and a name, that first."""
+    what, name = a.get("what"), a.get("name")
+    if what and (what not in ("pause", "resume") or not name):
+        fail("task machine takes pause or resume, and a machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
     if not this_machine():
         fail("this machine has no [machine]", f"it is for several machines on one board: see docs/setup.md, then set "
                                               f"[machine] name in {home(CONFIG)}")
+    did = change_paused(what, name) if what else ""
     with file_lock(MACHINE_LOCK, wait=True):
         me, known = own_machine(), known_machines()
         lines = read_settings(known, make=False)
@@ -9263,15 +9936,18 @@ def cmd_machine(_):
         known["parents"] = known_machines()["parents"] or parents  # what counts here is read when `task watch` starts
         write_cache(MACHINES, json.dumps(known, indent=1))
     rows = []
-    for id_, a in sorted(answers.items(), key=lambda x: x[1]["name"]):
-        same = 0 if id_ == me["id"] else known["seen"][id_]["same"]
-        ok = answering(me) if id_ == me["id"] else same < NO_ANSWER_CHECKS
-        rows.append({"name": a["name"] + (" (this one)" if id_ == me["id"] else ""), "answers": "yes" if ok else "no",
-                     "parent": "yes" if ok and a.get("leading") else "no",
-                     "runs": " ".join(f"#{r['id']}" for r in a["runs"]) or "-"})
-    out(*(table("machines", rows, ["name", "answers", "parent", "runs"]) if rows else
+    for id_, x in sorted(answers.items(), key=lambda x: x[1]["name"]):
+        ok = answering(me) if id_ == me["id"] else known["seen"][id_]["same"] < gone_after(x)
+        room = x.get("room") if isinstance(x.get("room"), dict) else {}
+        rows.append({"name": x["name"] + (" (this one)" if id_ == me["id"] else ""), "answers": "yes" if ok else "no",
+                     "parent": "yes" if ok and x.get("leading") else "no",
+                     "runs": " ".join(f"#{r['id']}" for r in x["runs"]) or "-",
+                     "paused": "yes" if x["name"] in known["paused"] else "no",
+                     "room_mb": room.get("mem_mb", "-"), "load": room.get("load", "-")})
+    out(*([f"machine: {did}"] if did else []),
+        *(table("machines", rows, ["name", "answers", "parent", "runs", "paused", "room_mb", "load"]) if rows else
           ["machines: none has answered yet: start `task watch`"]),
-        f"parents: {', '.join(parents)}",
+        f"parents: {', '.join(parents)}", f"take_over: {period(known['take_over'])}",
         *([f"note: this machine goes on with parents = {', '.join(known['parents'])} until its `task watch` starts again"]
           if known["parents"] != parents else []),
         f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines)
@@ -9301,6 +9977,8 @@ def sync(started_here=False):
                      "board; nothing is merged until the Project has it")
     changed, errors = [], []
     open_ = tasks()
+    if several_machines():  # a person chose a machine added meanwhile: from the next check on it is looked for (absent)
+        machine_options(*(t["runs_on"] for t in open_))
     if parent and not merge["queue"] and several_machines():  # `task merge` on another machine cannot know
         lines += [f"merge: task {t['id']} is in {WAIT_FOR_MERGE}, but [merge] queue is not on here, on the parent"
                   for t in open_ if t["status"] == WAIT_FOR_MERGE]
@@ -9436,6 +10114,10 @@ def sync(started_here=False):
             changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
     unowned.save()
     lines += tell_unassigned(open_)
+    try:
+        lines += mind_gone(open_, changed)
+    except RuntimeError as e:
+        errors.append({"id": "", "error": f"cards of a machine that does not answer: {e}"})
     # the repos whose PRs task-hub merges or watches for a merge: does their GitHub delete merged branches too?
     merging = {r.lower(): r for r in autopilot} | {t["repo"].lower(): t["repo"] for t in open_
                                                     if StatusLifecycle.needs_merge_watch(t)}
@@ -9451,7 +10133,7 @@ def sync(started_here=False):
         except RuntimeError as e:  # the next card that gets Done tries again
             errors.append({"id": "", "error": f"archiving old Done cards: {e}"})
     board_ = tasks() if changed else open_
-    # what this machine may start; the parent takes the ones that name no machine too, when it starts them
+    # what this machine looks at before a start; the parent the ones that name no machine too, which it gives away (assign)
     parent = leading()
     own = [] if halted else [t for t in board_ if mine(t) or parent and not t["runs_on"]]
     for t in own:
@@ -9461,21 +10143,39 @@ def sync(started_here=False):
     if autopilot:  # before the starts: what it approves starts in this same check
         # not another machine's: whether it ran before is known only there, and a card back in Backlog is the human's
         autopilot_ready(own, autopilot, lines, errors)
+    several = several_machines()
+    if several and not halted:
+        lines += assign(board_, errors)
+        own = [t for t in board_ if mine(t)]
+        if machine_config()["name"] in known_machines()["paused"]:
+            for t in own:
+                if t["status"] == READY:
+                    paused = f"{t['runs_on'].lower()}, which is paused"
+                    others_ = "" if t["waits_for"] == paused else t["waits_for"]  # assign said it already, on the parent
+                    t["waits_for"] = ", ".join(filter(None, [others_, f"{paused} (`task machine resume {t['runs_on']}`)"]))
     if changed:
         lines += table("updated", changed, ["id", "title", "now"])
     if errors:
         lines += table("github_errors", errors, ["id", "error"])
     free = slots - sum(t["status"] == IN_PROGRESS and ours(t) for t in board_)
-    waiting = [t for t in own if t["status"] == READY and t["waits_for"]]
+    waiting = [t for t in (board_ if several and parent else own) if t["status"] == READY and t["waits_for"]]
     if waiting:  # never started, so they take no slot; each starts once what it waits for is done
         lines += table("waiting", waiting, ["id", "title", "waits_for"])
     lines += limit_lines()
     # started in the order they were made, whatever order the board is shown in
-    ready = sorted((t for t in own if t["status"] == READY and not t["waits_for"]), key=lambda t: int(t["id"]))
+    ready = sorted((t for t in own if t["status"] == READY and not t["waits_for"] and mine(t)), key=lambda t: int(t["id"]))
     if ready and free <= 0:
         lines.append(f"queue: {len(ready)} Ready task(s) waiting, all {slots} slots busy")
-    started = []
-    for t in ready[:max(free, 0)]:
+    started, tries, short, was_short = [], 0, {}, (own_machine().get("short") or {}) if several and not halted else {}
+    for t in ready:
+        if tries >= free:
+            break
+        if several and (why := short_here(t, board_, was_short)):
+            short[t["id"]] = was_short.get(t["id"]) or time.time()
+            t["waits_for"] = f"room on {t['runs_on']} ({why})"
+            lines.append(f"machine: task {t['id']} waits: too little room here ({why})")
+            continue
+        tries += 1
         with launch_lock(t["id"]) as held:
             # the board was read before another task-hub on this machine started it: a second start would
             # close the first one's tab and share its worktree (#43)
@@ -9486,8 +10186,6 @@ def sync(started_here=False):
             try:
                 if started_here:  # Issues made without `task new` (gh, GitHub, other skills) have no workspace yet
                     remember_where_asked(t, keep=True)
-                if not mine(t):
-                    take_unassigned(t)
                 if on := launch(t):
                     lines.append(f"machine: task {t['id']} starts here once {on} is done with it")
                     continue
@@ -9517,6 +10215,8 @@ def sync(started_here=False):
             why = f"started without a GO for its current Goal: {READINESS_WHY[t.get('readiness') or 'unknown']}"
             emit(t, "readiness", reason=why)
             lines.append(f"pre-start check: task {t['id']} {why} (`task check {t['id']}`)")
+    if several and not halted:
+        note_short(short)
     if started:
         lines += table("started", started, ["id", "agent", "where"])
         lines += review_default_notice()
@@ -10463,6 +11163,11 @@ def listed(board_):
     last read it (never read here: `task` or `task watch` reads it), and with require why it waits; each card's last
     review (review_findings)."""
     readiness_gate(board_, readiness_mode(), autopilot_repos(), read=False)
+    if machine_config():  # on the parent: why no machine can take a Ready card, as its last check found
+        waiting = known_machines()["waiting"]
+        for t in board_:
+            if t["status"] == READY and not t["waits_for"] and leading():
+                t["waits_for"] = waiting.get(t["id"], "")
     review_findings(board_)
     return board_
 
@@ -10777,6 +11482,7 @@ def watch_loop():
             lines = [f"error: {e}"]
         except SystemExit:  # a config edited into a bad state meanwhile: fail() said why; the next check reads it again
             lines, readable = [], False
+            keep_answering()
         except Exception as e:  # a bug must not end it either: under launchd it would fail the same way at every start
             import traceback
             lines = [f"error: unexpected {type(e).__name__}: {e} (please report it with this log)"]
@@ -11899,6 +12605,8 @@ def give_to_machine(t, name):
     """`task start --machine`: the card's machine first, then the Status read again, so a start on the machine it had
     is seen here or there (claim_run). name "": none, for the parent to choose."""
     had = t["runs_on"] or ""
+    if name:
+        forget_choice(t)
     if had.lower() == name:
         return
     if t["running"]:  # a replanner after Blocked, a conflict fix
@@ -11909,12 +12617,23 @@ def give_to_machine(t, name):
         fail(f"task {t['id']} just started on {had or 'the parent machine'}", "it goes on there; nothing was changed")
 
 
+def take_over_from(t, gone, name):
+    """`task start --machine` for a card that a machine which stopped answering was running: the person decides that it
+    starts again elsewhere. That machine sees it when it is back, and stops its run (give_way)."""
+    card = card_now(t)
+    if card.get("status") != IN_PROGRESS or (card.get("runs_on") or "").lower() != gone:
+        fail(f"task {t['id']} changed just now ({card.get('status') or 'off the board'})", "look at it again; nothing was changed")
+    if name:
+        forget_choice(t)
+    set_runs_on(t, name)
+
+
 def starts_elsewhere(t):
     """The output line of a card that `task start` or `task send-back` moved to Ready for another machine."""
     if t["status"] != READY or mine(t) or not t["runs_on"] and leading():
         return []
     return [f"  runs_on: {t['runs_on']} (it starts there at that machine's next check, not here)" if t["runs_on"] else
-            "  runs_on: none yet (the parent machine takes it at its next check)"]
+            "  runs_on: none yet (the parent machine gives it to one at its next check)"]
 
 
 def cmd_start(a):
@@ -11938,15 +12657,24 @@ def cmd_start(a):
             out(*table("candidates", candidates, ["id", "title", "status"]))
             fail("several tasks can be started; say which", "task start <id>", 2)
     t = get(tid)
-    refuse_running_elsewhere(t, "wait for that run to end, or stop it there with `task stop`; two machines never run "
-                                "one card")
-    if t["status"] in (READY, IN_PROGRESS) and not a["agent"] and machine in (None, (t["runs_on"] or "").lower()):
+    gone = gone_with(t) if machine is not None else ""
+    if gone and gone == machine:
+        fail(f"{gone} does not answer, and task {t['id']} runs there", "choose another machine, or any")
+    if not gone:
+        refuse_running_elsewhere(t, "wait for that run to end, or stop it there with `task stop`; two machines never run "
+                                    "one card. If that machine is gone: once `task machine` here says it does not answer, "
+                                    f"`task start {t['id']} --machine <name or any>` starts it elsewhere")
+    if not gone and t["status"] in (READY, IN_PROGRESS) and not a["agent"] and machine in (None, (t["runs_on"] or "").lower()):
+        if machine:  # the machine the parent had chosen: from now on it is the person's choice
+            forget_choice(t)
         out(f"task: #{t['id']} already {t['status']} (no-op)", *starts_elsewhere(t))
         return
-    if t["status"] not in StatusLifecycle.startable_explicitly:
+    if not gone and t["status"] not in StatusLifecycle.startable_explicitly:
         fail(f"task {t['id']} is {t['status']}; only Backlog or Blocked tasks can be started")
     parallel(), comments_from("", strict=True)  # a bad config stops before the card moves
-    if machine is not None:
+    if gone:
+        take_over_from(t, gone, machine)
+    elif machine is not None:
         give_to_machine(t, machine)
     if a["agent"]:
         set_text(t, "Agent", a["agent"])
@@ -12242,6 +12970,7 @@ def cmd_share(a):
         fail(f"made {url}, but could not note it on #{t['id']}: {e}",
              f"close {url} and run this again, or comment `{LINK_MARK} {ref}` on #{t['id']} by hand")
     try:
+        forget_choice(t)
         if not mine(t):  # its later moves and reports are copied by the machine that makes them, with this one's [share]
             set_runs_on(t, machine_config()["name"])
         for body in i["own_comments"]:
@@ -12317,8 +13046,9 @@ COMMANDS = {
              "task list [--watch] [--max-age seconds]  # the open cards, read only: starts nothing (use `task` to start "
              f"Ready cards); --watch redraws them every {WATCH_SECONDS}s; the board read by any task-hub command in the "
              f"last --max-age seconds (default {LIST_MAX_AGE}) is shown without asking GitHub, 0 always asks"),
-    "machine": (cmd_machine, [], {}, "task machine  # the machines that share the board ([machine]), and which one is "
-                "the parent"),
+    "machine": (cmd_machine, ["what?", "name?"], {}, "task machine [pause <name> | resume <name>]  # the machines that "
+                "share the board ([machine]), which one is the parent, and the room each has; pause: that machine starts no "
+                "new card, and what runs there goes on"),
     "events": (cmd_events, [], {"follow": False, "next": False, "after": True, "only": True, "digest": False},
                "task events [--follow | --next [--after N] | --after N] [--only \"In review,Blocked\"] [--digest]  # what "
                "task-hub did lately; --follow prints each new event as it happens, --next waits for the next ones and "
