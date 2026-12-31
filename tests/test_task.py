@@ -73,7 +73,8 @@ cmd = a[:2]
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True)
 def pr_of(url):  # (its "repo head" key, the PR)
-    return next((k, p) for k, p in db["prs"].items() if p["url"] == url)
+    older = ((k, p) for k, prs in db.get("older_prs", {}).items() for p in prs)
+    return next((k, p) for k, p in [*db["prs"].items(), *older] if p["url"] == url)
 def bare(key):
     return os.environ["TASK_CLONE_URL"].format(repo=key.split(" ")[0]).removeprefix("file://")
 def head_sha(key, pr):  # the PR's head commit: the branch's, until it merged (GitHub keeps it when the branch goes)
@@ -92,6 +93,7 @@ kind = cmd[1] if cmd[0] == "project" else ("item-list" if "items(" in fields.get
                                           "add-blocked-by" if "addBlockedBy" in fields.get("query", "") else
                                           "move-to-top" if "updateProjectV2ItemPosition" in fields.get("query", "") else
                                           "archive" if "archiveProjectV2Item" in fields.get("query", "") else
+                                          "card" if "ProjectV2Item {" in fields.get("query", "") else
                                           "team-card" if "projectItems(" in fields.get("query", "") else
                                           "field-list") \
     if cmd == ["api", "graphql"] else None
@@ -166,7 +168,14 @@ elif kind == "item-list":
             v = it["values"].get(name.lower()) if name in names else None
             node[alias] = None if v is None else {"name" if name == "Status" else "text": v}
         nodes.append(node)
+    for iid, values in db.pop("after_list", {}).items():  # what someone changes just after this read
+        db["items"][iid]["values"].update(values)
     out = {"data": {"node": {"items": {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+elif kind == "card":  # one card by its id (card_now)
+    it = db["items"][fields["id"]]
+    out = {"data": {"node": {"isArchived": bool(it.get("archived")), **{
+        alias: {"name": it["values"][name.lower()], "updatedAt": it.get("status_at", "")} if it["values"].get(name.lower()) else None
+        for alias, name in re.findall(r'(\w+): fieldValueByName\(name: "([^"]+)"\)', fields["query"])}}}}
 elif kind == "move-to-top":
     db["positions"] = [fields["item"]] + [i for i in db.get("positions", []) if i != fields["item"]]
     touch(fields["item"])
@@ -223,7 +232,11 @@ elif cmd == ["project", "item-edit"]:
         db["items"][opt("--id")]["values"].pop(field["name"].lower(), None)
     else:
         db["items"][opt("--id")]["values"][field["name"].lower()] = value
+    if "--clear" not in a and value in db.get("then", {}):  # what someone else changes just after this write
+        db["items"][opt("--id")]["values"].update(db["then"].pop(value))
     touch(opt("--id"))
+    if field["name"] == "Status":
+        db["items"][opt("--id")]["status_at"] = db["items"][opt("--id")]["updated"]
     out = {"id": opt("--id")}
 elif cmd == ["issue", "create"] and opt("--repo") in db.get("team_repos", {}):
     team = db["team_repos"][opt("--repo")]
@@ -563,6 +576,14 @@ with open(os.environ["TASK_TEST_AGENT_CALLS"], "a") as f:
 if "You resolve the merge conflicts of one task-hub PR" in prompt:  # the merge queue's conflict fix; FIX=<kind> in the goal
     kind = (re.findall(r"FIX=(\w+)", prompt) or ["both"])[-1]
     files = subprocess.run(["git", "diff", "--name-only", "--diff-filter=U"], capture_output=True, text=True).stdout.split()
+    if kind == "gated":  # until the test makes the file, 30 seconds at most
+        import time
+        print("fixing", flush=True)
+        for _ in range(300):
+            if Path(os.environ["TASK_TEST_AGENT_CALLS"] + ".fix").exists():
+                break
+            time.sleep(.1)
+        kind = "both"
     if kind == "both":  # keeps both sides' lines
         for name in files:
             lines = Path(name).read_text().splitlines(True)
@@ -1640,6 +1661,9 @@ write(".task-report.md", "SECRET REPORT")
 finish("All done.\nAdded hello.txt and wrote the report.\n\nThe last line of the result.")
 '''
 
+# every GitHub call of a `task start` and its run, on a board of one machine
+ONE_RUN_CALLS = ["field-list", "item-list", "item-edit", "move-to-top", "item-list", "issue view", "item-edit", "move-to-top",
+                 "field-list", "item-list", "pr list", "pr create", "issue comment", "item-edit", "move-to-top"]
 STATUS_OPTIONS = ["Backlog", "Ready", "In progress", "In review", "Blocked", "Done"]  # GitHub's spelling
 
 
@@ -1899,6 +1923,7 @@ class TaskTest(unittest.TestCase):
             db["items"][f"PVTI_{tid}"]["values"]["status"] = status
             db["clock"] = db.get("clock", 0) + 1  # GitHub's updatedAt moves with the card
             db["items"][f"PVTI_{tid}"]["updated"] = f"2026-01-01T{db['clock']:08d}Z"
+            db["items"][f"PVTI_{tid}"]["status_at"] = db["items"][f"PVTI_{tid}"]["updated"]
             self.db.write_text(json.dumps(db))
         self.edited_on_github()
 
@@ -2688,6 +2713,7 @@ wait
             db["items"][f"PVTI_{tid}"]["values"]["status"] = "Done"  # GitHub's "Item closed" workflow
             db["clock"] = db.get("clock", 0) + 1
             db["items"][f"PVTI_{tid}"]["updated"] = f"2026-01-01T{db['clock']:08d}Z"
+            db["items"][f"PVTI_{tid}"]["status_at"] = db["items"][f"PVTI_{tid}"]["updated"]
             self.db.write_text(json.dumps(db))
         self.edited_on_github()
 
@@ -14357,6 +14383,555 @@ sys.exit(code)
         self.task()
         self.assertEqual(self.wait(gated), "In review")
         self.assertEqual(self.autopilot_events(gated)[0], "ready")
+
+    # --- two machines on one board (docs/architecture/designs/multi-machine.md) ---
+
+    def two_machines(self, field=True, **config):
+        """mac (the parent: this test's own HOME) and linux (a worker: a HOME of its own), on the same fake GitHub,
+        whose Project has the Runs on field."""
+        self.linux = self.root / "linux"
+        self.linux.mkdir()
+        for name in ("agent", "reviewer", "goldfish"):
+            (self.linux / name).symlink_to(self.root / name)
+        if field:
+            self.add_runs_on_field()
+        self.configs = config
+        self.write_config("\n[machine]\nname = mac\nrole = parent\n" + config.get("mac", ""))
+        with self.on_linux():
+            self.write_config("\n[machine]\nname = linux\nrole = worker\n" + config.get("linux", ""))
+        self.addCleanup(self.stop_linux)
+
+    def add_runs_on_field(self):
+        db = self.gh()
+        db["fields"].append({"id": "F_runs_on", "name": "Runs on", "type": "ProjectV2SingleSelectField",
+                             "dataType": "SINGLE_SELECT", "options": [{"id": f"M_{n}", "name": n} for n in ("mac", "linux")]})
+        self.save_db(db)
+
+    @contextlib.contextmanager
+    def on_linux(self):
+        """The same helpers and commands, as the other machine."""
+        root, env = self.root, self.env
+        self.root, self.env = self.linux, {**env, "HOME": str(self.linux),
+                                           "TASK_TEST_NOTIFY": str(self.linux / "notifications.jsonl")}
+        try:
+            yield
+        finally:
+            self.root, self.env = root, env
+
+    def stop_linux(self):
+        """What tearDown does for this machine's runs; before it removes the folder (a cleanup would be too late)."""
+        for f in (self.linux / ".local/state/task-hub/runs").glob("*.json"):
+            with contextlib.suppress(OSError, ValueError):
+                state = json.loads(f.read_text())
+                for pid in (state.get("agent_pid"), state.get("pid")):
+                    if pid and not process_gone(int(pid)):
+                        os.killpg(int(pid), signal.SIGKILL)
+
+    def runs_on(self, tid, name=None):
+        """The card's machine; name: a person chooses it on GitHub ("": clears it)."""
+        if name is not None:
+            with self.db_lock():
+                db = json.loads(self.db.read_text())
+                db["items"][f"PVTI_{tid}"]["values"]["runs on"] = name
+                self.db.write_text(json.dumps(db))
+        return self.gh()["items"][f"PVTI_{tid}"]["values"].get("runs on") or ""
+
+    def watch_once(self):
+        """One check of `task watch`."""
+        self.env["TASK_WATCH_ONCE"] = "1"
+        try:
+            return self.task("watch")
+        finally:
+            del self.env["TASK_WATCH_ONCE"]
+
+    def card_on_github(self, tid):
+        return self.status(tid), self.runs_on(tid), self.comments(tid)
+
+    def test_a_check_leaves_the_card_another_machine_is_running_alone(self):
+        """The bug: mac has no record of linux's run, so its check said "no run here" and moved the card to Blocked."""
+        self.two_machines()
+        tid = self.new("slow")
+        self.runs_on(tid, "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.watch_once()
+            self.wait_for(lambda: "waiting" in self.task("log", tid))
+            worktree = Path(self.run_state(tid)["worktree"])
+        self.env["TASK_SETTLE_SECONDS"] = "0"
+        before = self.card_on_github(tid)
+        self.assertEqual(before[0], "In progress")
+        for _ in range(3):
+            self.watch_once()
+            self.task()
+        self.assertEqual(self.card_on_github(tid), before)
+        self.assertTrue((worktree / ".git").exists())
+        self.assertFalse(self.run_file(tid).exists())
+        self.assertEqual(len(self.agent_calls()), 1)
+
+    GATE = "\n[setup]\njyoka/app = for i in $(seq 300); do [ -f {go} ] && exit 0; sleep 0.1; done; exit 1\n"
+
+    def running_on_linux(self, mode="ok"):
+        """A card whose run on linux is in [setup] until go() lets it on (30 seconds at most)."""
+        self.two_machines(linux=self.GATE.format(go=self.root / "go"))
+        tid = self.new(mode)
+        self.runs_on(tid, "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.watch_once()
+            self.wait_for(lambda: self.run_state(tid)["stage"] == "setup")
+        self.assertEqual(self.status(tid), "In progress")
+        return tid
+
+    def go(self):
+        (self.db.parent / "go").touch()  # this test's folder, also from on_linux()
+
+    def test_task_start_leaves_another_machines_card_to_it(self):
+        self.two_machines()
+        tid = self.new("ok", "Add hello", "jyoka/app", "--machine", "linux")
+        self.assertEqual(self.runs_on(tid), "linux")
+        out = self.task("start", tid)
+        self.assertIn("  status: Ready\n  runs_on: linux (it starts there at that machine's next check, not here)", out)
+        self.assertNotIn("started[", self.watch_once() + self.task())
+        self.assertIn("already Ready (no-op)\n  runs_on: linux", self.task("start", tid))
+        self.assertEqual((self.status(tid), self.agent_calls()), ("Ready", []))
+        with self.on_linux():
+            self.assertIn("started[1]", self.watch_once())
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+        self.assertEqual(len(self.agent_calls()), 1)
+        # sent back from mac: again only linux runs it, on the same PR
+        self.assertIn("  runs_on: linux", self.task("send-back", tid, "Say it louder."))
+        self.assertEqual(self.status(tid), "Ready")
+        with self.on_linux():
+            self.watch_once()
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+            self.assertEqual(self.notifications(), [])  # the parent's to show
+        self.assertIn("Say it louder.", self.agent_calls()[1]["prompt"])
+        self.assertFalse(self.run_file(tid).exists())
+
+    def test_a_card_running_on_another_machine_is_refused(self):
+        tid = self.running_on_linux()
+        before = self.card_on_github(tid)
+        for args in (("start", tid), ("start", tid, "--agent", "other"), ("start", tid, "--machine", "mac"), ("done", tid),
+                     ("share", tid, "--to", "team/repo")):
+            with self.subTest(args=args):
+                self.assertIn(f"error: task {tid} is running on linux", self.task(*args, code=1))
+        self.assertEqual(self.card_on_github(tid), before)
+        self.go()
+        with self.on_linux():
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+
+    def test_a_card_with_no_machine_is_the_parents_and_says_so_once_it_runs(self):
+        self.two_machines()
+        tid = self.new()
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.assertNotIn("started[", self.watch_once())
+        self.assertIn("started[1]", self.watch_once())
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.runs_on(tid), "mac")
+
+    def test_a_card_given_away_during_its_start_starts_no_agent_here(self):
+        """The two moments that a person or the parent can change the card in: between the board's read and the move to
+        In progress, and just after that move."""
+        self.two_machines()
+        for change in ("after_list", "then"):
+            with self.subTest(change=change):
+                tid = self.new()
+                self.runs_on(tid, "linux")
+                self.move(tid, "Ready")
+                db = self.gh()
+                db[change] = {f"PVTI_{tid}": {"runs on": "mac"}} if change == "after_list" else \
+                    {"In progress": {"runs on": "mac"}}
+                self.save_db(db)
+                calls = len(self.agent_calls())
+                with self.on_linux():
+                    self.assertIn(f"skipped: task {tid} runs on mac now", self.watch_once())
+                    self.assertEqual(self.status(tid), "Ready")
+                    self.assertFalse(self.run_state(tid)["started"])
+                    self.assertNotIn("started[", self.watch_once())
+                self.assertEqual(self.comments(tid), [])
+                self.assertIn("started[1]", self.watch_once())
+                self.assertEqual(self.wait(tid), "In review")
+                self.wait_ended(tid)
+                self.assertEqual(len(self.agent_calls()), calls + 1)
+
+    def test_a_card_moved_back_during_its_start_starts_no_agent(self):
+        self.two_machines()
+        tid = self.new()
+        self.move(tid, "Ready")
+        db = self.gh()
+        db["after_list"] = {f"PVTI_{tid}": {"status": "Backlog"}}
+        self.save_db(db)
+        self.assertIn(f"skipped: task {tid} is Backlog now", self.task())
+        self.assertEqual((self.status(tid), self.agent_calls()), ("Backlog", []))
+
+    def test_a_start_that_cannot_read_the_card_starts_no_agent_and_blocks_nothing(self):
+        self.two_machines()
+        tid = self.new()
+        self.move(tid, "Ready")
+        self.save_db({**self.gh(), "down": "card"})
+        self.assertIn(f"error: task {tid} not started, no answer from GitHub: cannot tell whether", self.watch_once())
+        self.assertEqual((self.status(tid), self.comments(tid), self.agent_calls()), ("Ready", [], []))
+        self.save_db({**self.gh(), "down": None})
+        self.assertIn("started[1]", self.watch_once())
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+
+    def test_a_running_card_given_away_is_taken_back_once_and_then_keeps_its_work_to_itself(self):
+        tid = self.running_on_linux()
+        self.env["TASK_SETTLE_SECONDS"] = "3600"
+        self.runs_on(tid, "mac")
+        self.assertIn(f"machine: task {tid} is In progress here without a run", self.watch_once())
+        self.assertEqual(self.status(tid), "In progress")  # one sight is not enough
+        with self.on_linux():
+            self.assertIn(f"machine: task {tid}: it was given to mac while linux runs it", self.watch_once())
+        self.assertEqual(self.runs_on(tid), "linux")
+        self.assertIn("This card was given to mac while linux is running it.", self.comments(tid)[-1])
+        self.watch_once()  # linux's again: nothing to wait for
+        self.assertEqual(json.loads((self.root / ".local/state/task-hub/unowned.json").read_text()), {})
+        self.runs_on(tid, "mac")  # the person means it
+        with self.on_linux():
+            self.assertNotIn("machine: task", self.watch_once())
+            self.assertEqual(self.runs_on(tid), "mac")
+            self.go()
+            self.wait_ended(tid)
+            worktree = Path(self.run_state(tid)["worktree"])
+            self.assertEqual(self.run_state(tid)["stage"], "")
+        self.assertTrue((worktree / "hello.txt").exists())
+        self.assertIsNone(self.pr(tid))
+        self.assertEqual(self.origin_files(f"task/{tid}"), [])
+        self.assertEqual(self.status(tid), "In progress")
+        self.assertEqual(len(self.comments(tid)), 2)
+        self.assertIn(f"What it did is kept in {str(worktree).replace(str(self.linux), '~')} on linux.", self.comments(tid)[-1])
+        self.env["TASK_SETTLE_SECONDS"] = "0"
+        self.watch_once()  # mac has it now, with no run: seen twice, it is Blocked
+        self.watch_once()
+        self.assertEqual(self.status(tid), "Blocked")
+
+    def test_a_running_card_put_back_to_ready_is_in_progress_again(self):
+        """What the machine that lost the start may leave behind (confirm_start)."""
+        tid = self.running_on_linux()
+        self.move(tid, "Ready")
+        self.watch_once()
+        self.assertEqual(self.status(tid), "Ready")
+        with self.on_linux():
+            self.assertIn(f"machine: task {tid} is In progress again", self.watch_once())
+        self.assertEqual(self.status(tid), "In progress")
+        self.go()
+        with self.on_linux():
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+        self.assertEqual(len(self.agent_calls()), 1)
+
+    def test_a_machines_own_run_that_died_is_resumed_or_blocked_there(self):
+        self.two_machines()
+        tid = self.new("slow", "Add hello", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.watch_once()
+            self.kill_run_and_agent(tid)
+        self.watch_once()
+        self.assertEqual((self.status(tid), len(self.agent_calls())), ("In progress", 1))
+        with self.on_linux():
+            self.assertIn(f"resumed: task {tid} at agent (the run process is gone), once", self.watch_once())
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+            # one with nothing to go on from is Blocked, at the second check that sees it
+            self.move(tid, "In progress")
+            self.env["TASK_SETTLE_SECONDS"] = "0"
+            self.watch_once()
+            self.assertEqual(self.status(tid), "In progress")
+            self.watch_once()
+        self.assertEqual(self.status(tid), "Blocked")
+
+    def test_an_earlier_run_here_never_goes_on_once_another_machine_ran_the_card(self):
+        self.two_machines()
+        self.env["TASK_SETTLE_SECONDS"] = "0"
+        tid = self.new("slow")
+        self.task("start", tid)
+        self.kill_run_and_agent(tid)
+        self.runs_on(tid, "linux")
+        self.watch_once()
+        self.assertEqual(self.run_state(tid)["stage"], "")
+        self.runs_on(tid, "mac")
+        self.assertNotIn("resumed:", self.watch_once() + self.watch_once())
+        self.assertEqual((self.status(tid), len(self.agent_calls())), ("Blocked", 1))
+
+    def test_a_usage_limits_card_given_away_before_it_goes_on_stays_there(self):
+        self.two_machines()
+        self.at_limit_clock("2026-10-27T21:11:00Z")
+        tid = self.new("limit")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        self.at_limit_clock("2026-10-27T22:42:00Z")
+        self.save_db({**self.gh(), "then": {"In progress": {"runs on": "linux"}}})
+        self.assertIn(f"skipped: task {tid} runs on linux now", self.task())
+        self.assertEqual((self.status(tid), len(self.agent_calls())), ("Blocked", 1))
+        self.assertNotIn("resumed:", self.task())
+
+    def test_a_worker_does_nothing_that_is_done_once_per_board(self):
+        """The merge watch, the merge queue, autopilot, triggers and the digest are the parent's, whatever the worker's
+        config says. The worker still cleans up its own worktree."""
+        once = "\n[merge]\nqueue = on\n[autopilot]\nrepos = jyoka/app\n[triggers]\ntidy = daily 00:00 jyoka/app Tidy up.\n" \
+               "[digest]\nat = 00:00\n"
+        self.two_machines(linux=once)
+        with self.on_linux():
+            self.write_config("\n[machine]\nname = linux\nrole = worker\n" + once, reviewer=True)
+        tid = self.new("ok", "Add hello", "jyoka/app", "--machine", "linux")
+        backlog = self.new("ok", "autopilot would start it", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.assertIn("so [triggers], [merge] queue, [autopilot], [digest] in ~/.config/task-hub/config.ini is left "
+                          "to the parent", self.watch_once())
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+            self.set_pr(tid, state="MERGED", merged=True)
+            self.zero_calls()
+            self.watch_once()
+            self.assertEqual(self.gh()["gh_calls"], ["field-list", "item-list"])
+            for args in (("merge", tid), ("share", tid, "--to", "team/repo"), ("intake",)):
+                self.assertIn(f"`task {args[0]}` works on the parent machine only", self.task(*args, code=1))
+        self.assertEqual((self.status(tid), self.status(backlog)), ("In review", "Backlog"))
+        self.assertEqual(len(self.gh()["issues"]), 2)
+        self.watch_once()
+        self.assertEqual(self.status(tid), "Done")
+        with self.on_linux():
+            worktree = Path(self.run_state(tid)["worktree"])
+            self.assertTrue(worktree.exists())
+            self.watch_once()
+            self.assertFalse(worktree.exists() or self.run_file(tid).exists())
+            self.assertEqual(self.done_events(tid), [])
+        self.assertEqual(len(self.done_events(tid)), 1)
+
+    def test_a_run_that_lost_its_card_never_moves_it_even_when_the_issue_cannot_be_written(self):
+        tid = self.running_on_linux()
+        self.runs_on(tid, "mac")
+        self.save_db({**self.gh(), "comment_fails": True})
+        self.go()
+        with self.on_linux():
+            self.wait_ended(tid)
+            self.assertIn("== could not say so on the Issue", self.task("log", tid, "--full"))
+        self.assertEqual((self.status(tid), self.runs_on(tid), self.pr(tid)), ("In progress", "mac", None))
+
+    def test_a_shared_card_becomes_the_parents(self):
+        self.two_machines()
+        self.team()
+        cfg = self.root / ".config/task-hub/config.ini"  # team() wrote it anew
+        cfg.write_text(cfg.read_text() + "\n[machine]\nname = mac\nrole = parent\n")
+        tid = self.new("ok", "Add hello", "jyoka/app", "--machine", "linux")
+        self.assertIn("issue: https://github.com/org/app/issues/1", self.task("share", tid, "--to", "org/app"))
+        self.assertEqual(self.runs_on(tid), "mac")
+
+    def test_a_card_is_given_to_a_machine_by_name_unless_it_just_started(self):
+        self.two_machines()
+        tid = self.new()
+        self.assertIn("has no such option\nhelp: options: mac, linux", self.task("start", tid, "--machine", "pi", code=2))
+        self.assertIn("has no such option", self.task("new", "--title", "x", "--repo", "jyoka/app", "--goal", "x",
+                                                      "--machine", "pi", code=2))
+        self.assertEqual(len(self.gh()["issues"]), 1)
+        self.assertIn("  runs_on: linux", self.task("start", tid, "--machine", "linux"))
+        self.assertEqual((self.status(tid), self.runs_on(tid)), ("Ready", "linux"))
+        self.save_db({**self.gh(), "then": {"mac": {"status": "In progress"}}})  # linux starts it at the same moment
+        self.assertIn(f"error: task {tid} just started on linux", self.task("start", tid, "--machine", "mac", code=1))
+        self.assertEqual((self.status(tid), self.runs_on(tid)), ("In progress", "linux"))
+        self.move(tid, "Ready")
+        self.assertIn("started[1]", self.task("start", tid, "--machine", "mac"))
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+
+    def test_a_run_whose_card_was_closed_meanwhile_still_delivers_its_work(self):
+        """As with one machine: off the open columns is not the same as another machine's."""
+        tid = self.running_on_linux()
+        self.move(tid, "Done")
+        self.go()
+        with self.on_linux():
+            self.wait_ended(tid)
+            self.assertNotIn("Traceback", self.task("log", tid, "--full"))
+        self.assertIsNotNone(self.pr(tid))
+        self.assertIn("hello.txt", self.origin_files(f"task/{tid}"))
+
+    def test_a_start_that_fails_after_the_card_went_away_blocks_nothing(self):
+        self.two_machines()
+        tid = self.new("ok", "Add hello", "jyoka/app", "--base", "nope")
+        self.move(tid, "Ready")
+        self.save_db({**self.gh(), "after_list": {f"PVTI_{tid}": {"runs on": "linux", "status": "In progress"}}})
+        self.assertIn(f"error: task {tid} could not start here", self.task())
+        self.assertEqual(self.card_on_github(tid), ("In progress", "linux", []))
+        self.runs_on(tid, "mac")
+        self.move(tid, "Ready")  # its own: Blocked with why, as with one machine
+        self.watch_once()
+        self.assertEqual(self.status(tid), "Blocked")
+
+    def limited_on_mac(self):
+        self.two_machines()
+        self.at_limit_clock("2026-10-27T21:11:00Z")
+        tid = self.new("limit")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "Blocked")
+        self.wait_ended(tid)
+        return tid
+
+    def test_a_usage_limits_card_given_away_while_blocked_no_longer_waits_here(self):
+        tid = self.limited_on_mac()
+        self.runs_on(tid, "linux")
+        self.assertIn(f"machine: task {tid} runs on linux now: its run here does not go on after the usage limit; move it "
+                      "to Ready to start it there", self.watch_once())
+        self.assertNotIn("machine: task", self.watch_once())
+        self.assertNotIn("usage limit, until", self.task("list"))
+        self.at_limit_clock("2026-10-27T22:42:00Z")
+        self.runs_on(tid, "mac")
+        self.assertNotIn("resumed:", self.watch_once())
+        self.assertEqual((self.status(tid), len(self.agent_calls())), ("Blocked", 1))
+
+    def test_a_usage_limits_run_goes_on_at_a_later_check_when_the_card_could_not_be_read(self):
+        tid = self.limited_on_mac()
+        self.at_limit_clock("2026-10-27T22:42:00Z")
+        said = len(self.comments(tid))
+        self.save_db({**self.gh(), "down": "card"})
+        self.assertIn(f"error: task {tid} not resumed, no answer from GitHub", self.watch_once())
+        self.assertEqual((self.status(tid), len(self.comments(tid))), ("Blocked", said))
+        self.save_db({**self.gh(), "down": None})
+        self.assertIn(f"resumed: task {tid} at agent", self.watch_once())
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+
+    def in_review_from_linux(self, mode="ok"):
+        """A card that linux ran, on a parent with the merge queue."""
+        self.two_machines(mac="\n[merge]\nqueue = on\n")
+        tid = self.new(mode, "Add hello", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        self.on_linux_again(tid)
+        return tid
+
+    def on_linux_again(self, tid):
+        with self.on_linux():
+            self.watch_once()
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+
+    def test_a_conflict_fix_gives_way_to_the_run_of_the_cards_machine(self):
+        """The fix is the parent's, and the card's machine cannot see it: sent back there meanwhile, the card is
+        redone, so the fix pushes nothing and does not move it."""
+        tid = self.in_review_from_linux("ok FIX=gated")
+        self.push_to_main("hello.txt", "other\n")
+        self.task("merge", tid)
+        self.task()
+        self.wait_for(lambda: "fixing" in self.task("log", tid))
+        head = self.origin_sha(tid)
+        self.move(tid, "Ready")  # sent back on linux, whose next check starts it
+        Path(self.env["TASK_TEST_AGENT_CALLS"] + ".fix").touch()
+        self.fix_ended(tid)
+        self.assertEqual((self.status(tid), self.origin_sha(tid)), ("Ready", head))
+        self.assertIn("Stopped: the card is Ready again on linux", self.comments(tid)[-1])
+        self.on_linux_again(tid)
+
+    def origin_sha(self, tid):
+        return subprocess.run(["git", "-C", str(self.root / "origins/jyoka/app.git"), "rev-parse", f"task/{tid}"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_the_merge_queue_drops_a_card_redone_on_another_machine_since_it_was_approved(self):
+        """Without a wait for merge column the card is In review both times, and mac may have slept in between."""
+        tid = self.in_review_from_linux()
+        self.task("merge", tid)
+        with self.on_linux():
+            self.assertIn("  left_queue: no", self.task("send-back", tid, "not good yet"))
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+        self.assertIn(f"merge: task {tid}: left the queue (moved since it was approved)", self.task())
+        self.assertNotIn("merged_order", self.gh())
+        self.move(tid, "Blocked")
+        self.task("merge", tid)  # approved as it is now, from Blocked: it stays in the queue
+        self.assertNotIn("left the queue", self.task())
+        self.assertEqual(self.gh()["merged_order"], [self.pr(tid)["url"]])
+
+    def test_the_parent_finds_the_pr_that_another_machine_opened_after_an_older_one(self):
+        tid = self.in_review_from_linux("ok FIX=both")
+        self.push_to_main("hello.txt", "other\n")
+        self.task("merge", tid)
+        self.task()
+        self.fix_ended(tid)  # mac has a record of the first PR now
+        self.task("merge", tid, "--cancel")
+        self.set_pr(tid, state="CLOSED")
+        first = self.pr(tid)
+        with self.on_linux():
+            self.task("send-back", tid, "again MODE:more")
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+        second = self.pr(tid)["url"]
+        self.assertNotEqual(first["url"], second)
+        self.save_db({**self.gh(), "older_prs": {f"jyoka/app task/{tid}": [first]}})  # the fake keeps one per branch
+        self.assertIn(second, self.task("merge", tid))
+        self.task("merge", tid, "--cancel")
+        self.set_pr(tid, state="MERGED", merged=True)
+        said = self.watch_once()
+        self.assertEqual(self.origin_files(f"task/{tid}"), [])  # merged: its branch goes too
+        self.assertEqual(self.status(tid), "Done", said)
+
+    def test_a_machines_option_added_while_the_watch_runs_is_seen(self):
+        self.two_machines()
+        db = self.gh()
+        options = next(f for f in db["fields"] if f["name"] == "Runs on")["options"]
+        db_options, options[:] = list(options), [o for o in options if o["name"] != "mac"]
+        self.save_db(db)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            with contextlib.redirect_stdout(io.StringIO()) as said, self.assertRaises(SystemExit):
+                hub.this_machine()
+            self.assertIn('field has no option "mac"', said.getvalue())
+            db = self.gh()
+            next(f for f in db["fields"] if f["name"] == "Runs on")["options"] = db_options
+            self.save_db(db)
+            self.assertEqual(hub.this_machine()["name"], "mac")
+
+    def test_a_config_that_does_not_agree_with_the_project_starts_nothing(self):
+        self.two_machines(field=False)
+        tid = self.new()
+        self.move(tid, "Ready")
+        machine = "\n[machine]\nname = {}\nrole = {}\n"
+        for field, config, error in (
+                (False, machine.format("mac", "parent"), 'the Project has no single-select field "Runs on"'),
+                (True, "", 'the Project has the field "Runs on", so several machines use it'),
+                (True, machine.format("pi", "worker"), 'field has no option "pi"'),
+                (True, machine.format("mac", "boss"), "[machine] role takes parent or worker; got 'boss'"),
+                (True, machine.format("my mac", "parent"), "[machine] name takes letters, digits and hyphens"),
+                (True, "\n[machine]\n", "[machine] name takes letters, digits and hyphens; got ''")):
+            with self.subTest(error=error):
+                if field and len(self.gh()["fields"]) == 5:
+                    self.add_runs_on_field()
+                self.write_config(config)
+                for args in (("watch",), (), ("start", tid), ("send-back", tid, "x"), ("done", tid)):
+                    self.env["TASK_WATCH_ONCE"] = "1"
+                    self.assertIn(error, self.task(*args, code=1))
+                self.assertIn("Add hello", self.task("list"))  # read only: it works
+        self.assertEqual((self.status(tid), self.agent_calls(), self.comments(tid)), ("Ready", [], []))
+
+    def test_a_watch_that_runs_on_learns_of_the_field_from_this_machines_other_reads(self):
+        """`task watch` keeps the Project's ids while it runs, so it asks GitHub nothing more with one machine."""
+        with unittest.mock.patch.dict(os.environ, self.env):
+            hub = self.load_bin()
+            hub.board()
+            self.zero_calls()
+            self.assertIsNone(hub.this_machine())
+            self.assertEqual(self.gh()["gh_calls"], [])
+            self.add_runs_on_field()
+            self.task("list", "--max-age", "0")
+            with contextlib.redirect_stdout(io.StringIO()) as said, self.assertRaises(SystemExit):
+                hub.this_machine()
+        self.assertIn("so several machines use it", said.getvalue())
+
+    def test_one_machine_asks_github_nothing_about_machines(self):
+        """lld.md 9: without [machine], every GitHub call is as before it."""
+        tid = self.new()
+        self.zero_calls()
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.gh()["gh_calls"], ONE_RUN_CALLS)
 
 
 class ArchitectureBriefTest(unittest.TestCase):

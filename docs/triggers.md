@@ -115,8 +115,9 @@ triggered[2]{id,trigger,status,title}:
 `trigger_errors` に出し、次の確認でまた試します。`[triggers]` の書き間違いは、`task watch` を始めたときに
 `error:` で止まります。動いている間に書き間違えたときは、その回の `error:` に出してトリガーだけを飛ばします。
 
-**1 つの Project は 1 台のマシンで使います**([design.md](design.md#既知の制限))。トリガーもそのマシンの
-`task watch` だけで動かしてください。2 台で動かすと、記録が別々なので同じことにカードが 2 枚できます。
+**トリガーを動かすのは 1 台だけです。** 記録がマシンごとなので、2 台で動かすと同じことにカードが 2 枚できます。
+2 台以上で 1 つの Project を使うときは `[machine]` を書きます。`role = parent` のマシンだけがトリガーを動かし、worker の
+`[triggers]` は使いません([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine))。
 
 ## GitHub の費用
 

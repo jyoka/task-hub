@@ -41,10 +41,13 @@ const ITEMS_QUERY: &str = r#"query($id: ID!, $q: String!, $after: String) { node
     status: fieldValueByName(name: "@Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
     repo: fieldValueByName(name: "@Target repo") { ... on ProjectV2ItemFieldTextValue { text } }
     agent: fieldValueByName(name: "@Agent") { ... on ProjectV2ItemFieldTextValue { text } }
-    base: fieldValueByName(name: "@Base branch") { ... on ProjectV2ItemFieldTextValue { text } }@review } } } } }"#;
+    base: fieldValueByName(name: "@Base branch") { ... on ProjectV2ItemFieldTextValue { text } }@review@runs_on } } } } }"#;
 // the optional Review field, in ITEMS_QUERY only when the Project has it
 const ITEMS_REVIEW: &str = r#"
     review: fieldValueByName(name: "@Review") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"#;
+// the Runs on field of a board several machines use, likewise: bin/task reads it from the file `fetch` writes
+const ITEMS_RUNS_ON: &str = r#"
+    runs_on: fieldValueByName(name: "@Runs on") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"#;
 
 // ---------- paths and output ----------
 
@@ -258,7 +261,7 @@ fn fetch_pr_diff(pr: &str) -> Result<report::PrDiff, String> {
 }
 
 /// The Project's id and the field names as spelled on the board: from board-meta.json (bin/task's), else GitHub.
-/// "Review" is among the names only when the Project has that field.
+/// "Review" and "Runs on" are among the names only when the Project has that field ("Runs on": as a single select).
 fn project(owner: &str, number: &str, issues: &str) -> Result<(String, HashMap<String, String>), String> {
     let saved = read_json(&state("board-meta.json"));
     let fresh = saved.get("at").and_then(Value::as_f64).map_or(false, |at| (0.0..META_MAX_AGE).contains(&(now() - at)));
@@ -269,6 +272,9 @@ fn project(owner: &str, number: &str, issues: &str) -> Result<(String, HashMap<S
             if let Some(review) = saved["board"]["review"]["name"].as_str() {
                 names.insert("Review".into(), review.into());
             }
+            if let Some(runs_on) = saved["board"]["runs_on"]["name"].as_str() {
+                names.insert("Runs on".into(), runs_on.into());
+            }
             return Ok((id.to_string(), names));
         }
     }
@@ -277,9 +283,12 @@ fn project(owner: &str, number: &str, issues: &str) -> Result<(String, HashMap<S
     let id = p["id"].as_str().ok_or(format!("cannot read GitHub Project {owner}/{number}"))?;
     let fields: HashMap<String, String> = p["fields"]["nodes"].as_array().into_iter().flatten()
         .filter_map(|f| f["name"].as_str()).map(|n| (n.to_lowercase(), n.to_string())).collect();
+    let runs_on = p["fields"]["nodes"].as_array().into_iter().flatten()
+        .filter(|f| f["dataType"] == "SINGLE_SELECT").filter_map(|f| f["name"].as_str())
+        .find(|n| n.eq_ignore_ascii_case("Runs on")).map(|n| ("Runs on".to_string(), n.to_string()));
     let names = ["Status", "Target repo", "Agent", "Base branch"].iter()
         .map(|n| (n.to_string(), fields.get(&n.to_lowercase()).cloned().unwrap_or(n.to_string())))
-        .chain(fields.get("review").map(|review| ("Review".to_string(), review.clone()))).collect();
+        .chain(fields.get("review").map(|review| ("Review".to_string(), review.clone()))).chain(runs_on).collect();
     Ok((id.to_string(), names))
 }
 
@@ -288,7 +297,8 @@ fn project(owner: &str, number: &str, issues: &str) -> Result<(String, HashMap<S
 fn fetch() -> Result<(usize, bool), String> {
     let (owner, number, issues) = try_board_config()?;
     let (id, names) = project(&owner, &number, &issues)?;
-    let mut query = ITEMS_QUERY.replace("@review", if names.contains_key("Review") { ITEMS_REVIEW } else { "" });
+    let mut query = ITEMS_QUERY.replace("@review", if names.contains_key("Review") { ITEMS_REVIEW } else { "" })
+        .replace("@runs_on", if names.contains_key("Runs on") { ITEMS_RUNS_ON } else { "" });
     for (n, spelled) in &names {
         query = query.replace(&format!("\"@{n}\""), &serde_json::to_string(spelled).unwrap());
     }

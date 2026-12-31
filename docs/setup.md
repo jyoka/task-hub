@@ -501,6 +501,60 @@ systemctl --user disable --now task-hub-intake  # 止めて登録も外す
 ログアウトしている間も動かすなら `loginctl enable-linger $USER` を 1 回実行します。`task update` は systemd の
 サービスを再起動しないので、更新したら `systemctl --user restart task-hub-intake` を実行します。
 
+## 2 台以上で 1 つのボードを使う(`[machine]`)
+
+1 台だけで使うなら、この節は要りません。何も書かなければ、動きも GitHub の費用も今までと同じです。
+
+2 台以上のマシンを同じ Project につなぐと、カードの担当のマシンを `Runs on` 欄で決められます。各マシンは、担当が自分の
+カードだけを始め、止まったら再開し、だめなら Blocked にします。
+
+1. **すべてのマシンの task-hub を、`[machine]` に対応した版(v0.20.0 より後)にします。** 古い版は `[machine]` を知らず、
+   ほかのマシンで実行中のカードを Blocked にするためです
+2. **すべてのマシンの `config.ini` に `[machine]` を書きます。** 欄より先に書くと、欄を作るまでどのマシンも何も始めないので安全です
+
+   ```ini
+   [machine]
+   name = mac        ; このマシンの名前。小文字、数字、ハイフン
+   role = parent     ; parent は 1 台だけ。ほかのマシンは worker
+   ```
+
+3. **Project に単一選択の欄 `Runs on` を作り、マシンの名前を選択肢に入れます。** 名前は `[machine] name` と同じにします。
+   task-hub はこの欄も選択肢も作りません(選択肢を書き換えると、カードに入っている値を失うおそれがあるため)
+4. **すべてのマシンの `task watch` を再起動します。** 動いている `task watch` は Project の欄を読み直さないので、
+   `[machine]` を書き忘れたマシンがあっても気づけないためです
+5. 小さいカードを 1 枚、`Runs on` で worker のマシンを選んでから Ready に移し、そのマシンで始まるかを見ます
+
+`[machine]` と欄が合わないとき(欄があるのに `[machine]` がない、選択肢に名前がないなど)、`task watch`、`task`、`task start` は
+何も始めずに `error:` と直し方を出します。`task list` は読むだけなので動きます。
+
+| 役割 | すること |
+|---|---|
+| parent(1 台) | 担当が自分のカードと、担当が空のカードを動かす。マージの監視、マージキュー、オートパイロット、トリガー、Done の整理、毎日のまとめ、通知、`task intake`、`task merge`、`task share` |
+| worker | 担当が自分のカードだけを動かす。終わったカードの、自分の手元の worktree の片付け |
+
+担当の決め方と、手での操作:
+
+- カードの `Runs on` は、GitHub の画面、`task new --machine <名前>`、`task start <番号> --machine <名前>` で選べます
+- ほかのマシンが担当のカードに `task start` や `task send-back` をすると、Ready に移すだけで、ここでは始めません。
+  担当のマシンが次の確認で始めます
+- ほかのマシンで実行中のカードの `task start`、`task done`、`task share` は、担当の名前を出して断ります
+- 実行中のカードの `Runs on` を GitHub で変えると、動かしているマシンが 1 回だけ元に戻し、Issue にコメントします。実行は別の
+  マシンに移せないためです。もう一度変えると、そのままにします。そのときの実行は push もカードの移動もせず、変更の場所を
+  Issue に書いて終わります
+- 使用量の上限が切れるのを待っている Blocked のカードの担当を変えると、元のマシンは再開しません。Ready に移すと、新しい担当で
+  始めから動きます
+- `wait for merge` 列がないボードでは、`task merge` のあとに worker でやり直したカードはキューから外れます。見直してから、
+  もう一度 `task merge` してください
+- 担当が自分なのに手元で動いていない In progress のカードは、2 分以上たっても続いていれば Blocked にします
+
+今できないこと:
+
+- parent がカードを自動で割り当てること、返事のないマシンのカードを引き取ること
+- worker で終わったカードの通知。worker は通知を出さず、parent も知らせません。GitHub のボードで見ます
+- `[autopilot]` が、担当が worker のカードを Ready に移すことと、承認すること
+
+設計と理由は [designs/multi-machine.md](architecture/designs/multi-machine.md) にあります。
+
 ## 初回の実行
 
 まずは使い捨てのリポジトリで試してください:
