@@ -1,0 +1,112 @@
+# task-rs (rust/, an experiment) for Linux x86-64 (rust/README.md, "Install the binary"; docs/release.md). Builds the
+# binary, tries that same file on Linux, and keeps it as this run's artifact. When a `task-rs-v*` pre-release is
+# published it also attaches it there; the Mac binary on it is made by hand and stays as it is.
+# By hand: `--ref <branch>` only builds and tries, `--ref task-rs-v<version>` attaches again. Not on main: the merge
+# queue reads main's runs after a merge, so the job is skipped there.
+name: task-rs-linux
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths: ["rust/**", "tests/test_task_rs.py", ".github/workflows/task-rs-linux.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash  # includes pipefail, so tee never hides a test failure
+concurrency:
+  group: task-rs-linux-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  TARGET: x86_64-unknown-linux-musl
+  BIN: task-rs-x86_64-unknown-linux-musl
+jobs:
+  build:
+    # not on task-hub's own releases (v1.2.3)
+    if: github.ref != 'refs/heads/main' && (github.event_name != 'release' || startsWith(github.ref, 'refs/tags/task-rs-v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # musl and static: one file that needs no glibc of the machine, however old. Said here, not left to the default
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-${{ runner.arch }}-musl-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-musl-
+      # one at a time: on Linux a script written by one test cannot run while another test's new process still has it open
+      - name: Rust tests
+        run: |
+          mkdir -p evidence
+          cargo test --manifest-path rust/Cargo.toml --locked --target "$TARGET" -- --test-threads=1 2>&1 | tee evidence/rust.log
+      - name: Build the binary
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET"
+          cp "rust/target/$TARGET/release/task-rs" "$BIN"
+          { file "$BIN"; sha256sum "$BIN"; } | tee evidence/binary.log
+      - name: It needs no library of the machine
+        run: |
+          readelf -ldW "$BIN" > evidence/readelf.log  # on its own line: a readelf that fails fails the step
+          if grep -E 'INTERP|NEEDED' evidence/readelf.log; then echo "$BIN is not static"; exit 1; fi
+      - name: It starts, here and on a Linux of 2014 (glibc 2.17)
+        run: |
+          "./$BIN" --help | tee evidence/help.log
+          grep -q 'task-rs tui --frames' evidence/help.log
+          docker run --rm -v "$PWD/$BIN:/task-rs:ro" centos:7 sh -c 'ldd --version | head -1; /task-rs --help' | tee evidence/old-glibc.log
+          grep -q 'task-rs tui --frames' evidence/old-glibc.log
+      - name: A tag is the version of its binary
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$("./$BIN" --version)
+          [ "$GITHUB_REF_NAME" = "task-rs-v$version" ] || { echo "$GITHUB_REF_NAME, but the binary is $version (rust/Cargo.toml)"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: task-rs-linux
+          path: ${{ env.BIN }}
+          if-no-files-found: error
+      # the board, the reader, the actions, the browser, Lazygit and `tui --frames`, with made-up cards and a fake gh
+      - name: The terminal tests, with this binary
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          TASK_RS_BIN="$PWD/$BIN" python3 tests/run.py -j 4 test_task_rs. 2>&1 | tee evidence/python.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: task-rs-linux-evidence
+          path: evidence/
+          retention-days: 14
+          if-no-files-found: warn
+
+  attach:
+    needs: build  # and so only a binary that passed
+    if: startsWith(github.ref, 'refs/tags/task-rs-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # gh release upload
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: task-rs-linux
+      - name: Attach it to the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum "$BIN"
+          gh release upload "$GITHUB_REF_NAME" "$BIN" --clobber -R "$GITHUB_REPOSITORY"

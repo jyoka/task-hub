@@ -460,8 +460,11 @@ With no terminal and neither herdr nor Rex, it stops with an error.
 
 ## Install the binary (no Rust needed)
 
-The binary is on a GitHub pre-release with a `task-rs-v*` tag, for Apple Silicon Macs. `task update` never
+The binary is on a GitHub pre-release with a `task-rs-v*` tag, for Apple Silicon Macs and, after v0.4.4, for
+[Linux on x86-64](#linux-x86-64). `task update` never
 installs it: it follows only `v1.2.3` tags, so other task-hub users do not get task-rs.
+
+### Mac (Apple Silicon)
 
 ```sh
 uname -m    # must print arm64
@@ -478,12 +481,54 @@ If that happened, run `cp ~/.local/bin/task-rs ~/.local/bin/task-rs.new && mv ~/
 An open `task-rs tui` stays on the old version until you restart it. If macOS refuses to open the new one, run
 `xattr -d com.apple.quarantine ~/.local/bin/task-rs` once.
 
-task-rs needs task-hub's config (`~/.config/task-hub/config.ini`) and `gh` logged in on that Mac.
+task-rs needs task-hub's config (`~/.config/task-hub/config.ini`) and `gh` logged in on that machine, a Mac or Linux.
+
+### Linux (x86-64)
+
+`task-rs-v0.4.4` and older have no Linux binary. Take a newer one that lists `task-rs-x86_64-unknown-linux-musl`:
+
+```sh
+uname -m    # must print x86_64
+gh release list -R jyoka/task-hub | grep task-rs-v    # the newest first
+tag=task-rs-vX.Y.Z                                    # put the one you want here
+mkdir -p ~/.local/bin
+gh release download "$tag" -R jyoka/task-hub -p 'task-rs-x86_64-unknown-linux-musl' \
+  -O ~/.local/bin/task-rs.new --clobber &&
+  chmod +x ~/.local/bin/task-rs.new &&
+  mv ~/.local/bin/task-rs.new ~/.local/bin/task-rs
+task-rs --version && task-rs fetch && task-rs tui
+```
+
+To update, run the same steps with the newer tag. Keep the `.new` and the `mv` here too: Linux does not let a program
+that is running be written over (`Text file busy`). Right after a release is published the binary is still being built
+and tested (`no assets match the file pattern`): try again later.
+
+**Why musl and static.** A binary linked to glibc needs a glibc at least as new as the one it was built with, so one
+built on GitHub's Ubuntu may not start on an older Linux (`version 'GLIBC_2.xx' not found`). This one is linked to musl,
+statically: it uses no library of the machine, so glibc's version does not matter. The other way, building in an old
+Linux with an old glibc, needs that image kept alive. What musl is worse at does not matter here: task-rs has no C code
+to build, and never looks up a host name itself (`gh` does the talking to GitHub). `.github/workflows/task-rs-linux.yml`
+builds the binary, starts it on a Linux with glibc 2.17 (CentOS 7), and runs the terminal tests with it.
+
+**What is different on Linux:**
+
+| What | On Linux |
+|---|---|
+| Open the browser (`b`, a click on a link) | With `xdg-open`, from the package `xdg-utils`. Without it, the bottom row says `cannot open <URL>` |
+| The same with no desktop (over SSH) or no browser set | **Does not work, and task-rs says `opened <URL>` all the same**: it does not wait for `xdg-open` to say it failed. Open the URL shown in the bottom row yourself |
+| The browser after you close the terminal | A browser that was not running yet is started from task-rs's terminal, so closing that terminal may close it too (a guess, not tried). Have the browser open first |
+| Copy to the clipboard | task-rs has no key for it, on a Mac either. Select with the mouse in the terminal: in the reader, hold Shift. The terminal copies its own way |
+| Paste into the comment box | The terminal's own paste, often Ctrl-Shift-V |
+| Lazygit (`g`) | From your distribution, not `brew` as the message says (`sudo pacman -S lazygit` on Arch) |
+| Other programs it runs | `git`, `gh`, `ps`, `date`, `stty` and `/bin/kill`. A minimal container may lack `ps` and `kill` (the package `procps`) |
+
+The tests press the keys in a terminal of their own, with a fake `xdg-open`. A real Linux desktop, its browser, its
+clipboard and its input method: not tried. Linux on ARM has no binary: [build it](#build-from-source).
 
 ## Build from source
 
 ```sh
-brew install rust                  # once (or rustup)
+brew install rust                  # once (or rustup; on Linux, rustup or your distribution's package)
 cd rust && cargo build --release   # about 10 seconds
 ./target/release/task-rs list
 ```

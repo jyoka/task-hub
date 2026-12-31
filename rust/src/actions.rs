@@ -249,7 +249,8 @@ fn stop(child: &mut Child) {
     if cfg!(unix) {
         let group = format!("-{}", child.id());
         let kill = |signal: &str| {
-            let _ = Command::new("/bin/kill").args([signal, &group]).stdin(Stdio::null()).stdout(Stdio::null())
+            // `--`: without it, Linux's kill (procps-ng 4.0.2 to 4.0.4) reads -123 as -1, all the user's processes
+            let _ = Command::new("/bin/kill").args([signal, "--", &group]).stdin(Stdio::null()).stdout(Stdio::null())
                 .stderr(Stdio::null()).status();
         };
         kill("-TERM");
