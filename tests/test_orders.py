@@ -149,6 +149,8 @@ class Machine:
         raise AssertionError(f"unexpected: gh {args}")
 
     def gh_json(self, *args):
+        if args[:2] == ("issue", "view"):
+            return {"comments": []}  # no report in these orders: what is taken in is the Status alone (import_card)
         path = args[1].partition("repos/jyoka/tasks/")[2]
         body = next((a[5:] for a in args if str(a).startswith("body=")), None)
         if path.startswith("issues?labels="):

@@ -31,7 +31,7 @@ flowchart TB
     mergeq["merge queue<br/>merge_config、read_queue、read_merge_state、change_merge_state、change_queue、merge_queue、merge_step、approval_gone、merge_update、merge_ci、<br/>ci_failed、no_runner_check、ci_no_runner、merge_rerun、<br/>local_ci、local_ci_start、local_ci_result、cmd_local_ci、<br/>watch_conflict、launch_fix、cmd_fix、fix_conflicts、close_merged、<br/>watch_merge、revert_watch、watch_step、ci_verdict、new_failures、no_runner_run、base_no_runner、<br/>revert_merge、push_revert、base_green"]
     sharing["sharing<br/>share_config、share_body、share_column、TeamGitHub(つなぎ手)、to_team、add_closes、share_pr"]
     sync["sync<br/>sync: 片付け、止まった実行、マージ、開始、アーカイブ<br/>delete_merged_branch、repo_setting_lines"]
-    machines["several machines<br/>machine_config、mine、ours、leading、must_lead、trusted、this_machine、machine_options、card_now、<br/>machine_check、settle_parent、read_settings、read_answers、note_answers、write_answer、own_runs、still_on、ask_machines、<br/>claim_run、claim_beside、go_on_held、name_own_run、keep_running_card、let_go、Unowned、take_own_card、<br/>gone_elsewhere、tell_unassigned、cmd_machine"]
+    machines["several machines<br/>machine_config、mine、ours、leading、must_lead、trusted、this_machine、machine_options、card_now、<br/>machine_check、settle_parent、read_settings、read_answers、note_answers、write_answer、own_runs、still_on、ask_machines、<br/>claim_run、claim_beside、go_on_held、name_own_run、keep_running_card、let_go、Unowned、take_own_card、<br/>gone_elsewhere、tell_unassigned、cmd_machine、<br/>run_line、read_run_line、read_results、import_card、import_results、with_away、phone_machine、phone_here、phone_tells"]
     assigning["which machine takes a card<br/>machine_settings、shared_settings、own_room、measured_room、card_sizes、about_machine、candidates、cannot_take、free_slot、<br/>room_after、no_room、assign、choose_machines、note_choice、forget_choice、keep_answering、short_here、note_short、gone_for、mind_gone、give_way、gone_with、<br/>take_over_from、change_paused、run_memory、watch_memory、branch_pull"]
     readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
@@ -328,7 +328,7 @@ flowchart LR
 | `task machine` | `this_machine`、`read_settings`(Issue は作らない)、`read_answers`、`note_answers` | 読むだけ | machines |
 | `task machine pause \| resume <名前>` | `change_paused`(マシンの Issue の本文の `paused` の行だけを変える)のあと、上と同じ | マシンの Issue の本文 | machines |
 | `task intake` | `intake_config`、`intake_stream`(ntfy の購読)、`parse_intake`、`intake_message`、`create_task`。ボタンの文(`task-hub ` で始まる)は `action_message`(`action_token` で確かめ、`pr_view`、`queue_entry`、`enqueue` か `gh pr close` と `set_status(Blocked)`) | 文ごとに Issue、カード、欄(Backlog)。ボタンごとにボードを読む、`gh pr view`、Merge は `cmd_merge` と同じ、Reject は PR を閉じる、Issue のコメント、Status | intake、intake-actions、merge-queue、events |
-| `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review)。親でないマシンでは `merge_from_here`(列を変えるだけ。`merge_config` は読まない) | 読む、Status | merge-queue(親だけ)、events |
+| `task merge [<id>] [--cancel]` | `merge_config`、`get`、`enqueue`(`queue_entry`。PR がなければ `find_pr`)、`change_queue`、`set_status(wait for merge)`(列があるとき。Blocked からは列がなければ In review)。親でないマシンでは `merge_from_here`(列を変えるだけ。`merge_config` は読まない)。`[machine]` があるときの `--cancel` は、どのマシンでも `tell_cancel` | 読む、Status、`--cancel` の Issue のコメント(`[machine]` があるときだけ) | merge-queue(親だけ)、events |
 | `task done <id>` | `cleanup`、`issue`、`set_status(Done)`、`delete_merged_branch`(In review、wait for merge、Blocked のカード)、`archive_overflow` | Issue を閉じる、Status、マージ済みの PR のブランチを消す、アーカイブ。つないだタスクはチームの Issue も閉じ、カードを Done に | runs を消す、events |
 | `task share <id> --to` | `get`、`issue`、`share_config`、`TeamGitHub`、`share_pr` | 読む、チームの Project を読む、チームの Issue とコメントとカード、個人の Issue につなぎ先のコメント、開いている PR の本文 | なし(つなぎ先は GitHub のコメント) |
 | `task show` | `get(max_age=LIST_MAX_AGE)`(開いているカードは `shared_items` から。なければ `tasks(include_done=True)` で全部を読む)、`issue`。`--json` は `show_json`(カード、本文、最新のレポートを印のまま、その `createdAt`、コメントの一覧を 1 つの JSON で。Kiro の拡張の判断の画面が読む)。`--json --files` は `issue_and_pr_diff`(`issue` と `pr_diff` を同時に)で、PR の大きさと変えたファイルを `pr_files` の欄に足す | 読むだけ。キャッシュが新しい開いているカードなら Issue だけ(`--files` なら PR も) | board-cache(古いときだけ) |
@@ -430,12 +430,13 @@ sequenceDiagram
 | 担当がほかへ移ったのに、手元で続いている実行 | 途切れていたか、相手がもう起動していれば止める(`give_way`) | 同じ | 同じ |
 | 担当が空の In progress | 手元で動いていた記録があれば、自分の名前を書く(`name_own_run`) | だれの返事にもなければ、1 回知らせる(`tell_unassigned`)。Blocked にはしない | しない |
 | 枠の数(`parallel`) | 自分のカードと、手元で動いている実行を数える(`ours`) | 同じ | 同じ |
-| マージの監視、`watch_conflict` と `tell_waiting`(どちらも自分で動いたカードだけ。ほかは PR が分からない)、`repo_setting_lines`、`merge_queue`、`autopilot_merge`、`archive_overflow` | しない | する | しない |
-| `autopilot_ready` | しない | 担当が自分か空のカードだけ(ほかのマシンで動いたことがあるかが分からないため) | しない |
+| マージの監視、`watch_conflict` と `tell_waiting`(どのマシンで動いたカードも。PR は取り込んだもの)、`repo_setting_lines`、`merge_queue`、`autopilot_merge`、`archive_overflow` | しない | する | しない |
+| `autopilot_ready` | しない | 担当が自分か空のカードだけ(ほかのマシンが担当の Backlog は、人が置いたものとして残す) | しない |
 | `readiness_gate` | 自分のカード | すべて | しない |
 | Done のカードの `cleanup` | 自分の手元の分。Done の出来事、並び順、マージ済みのリモートのブランチも | 担当と同じ | 自分の手元の分と、Done の出来事 |
 | `check_triggers`、`daily_digest` | しない | する | しない |
-| 通知(`notify`)、`cmd_intake` | 自分の分 | 自分の分 | 自分の分 |
+| ほかのマシンで起きたことの取り込み(`import_results`)、画面の通知(`notify`) | する | する | する |
+| 電話の通知(`ntfy_post`)と `cmd_intake` | `phone` の 1 台だけ(`phone_here`)。1 台だけが知る出来事(`slow`、`conflict`、`reminder` など)は、そのマシンが送る(`phone_tells`) | 同じ | 同じ |
 
 「担当のマシン」が親でもあれば、両方をします。親だけの処理は、GitHub に書く直前にも `must_lead` で確かめます。
 
@@ -456,7 +457,7 @@ sequenceDiagram
 - `trusted` が真になる人(今はログインしている本人だけ)のコメントと Issue だけを読みます
 
 親は、共通の設定 `parents` の先頭のマシンです。`parents` は `task watch` を始めたときに読みます(`read_settings`)。それまでに 1 回も
-読めていなければ、`task` でも読みます。`paused` と `take_over` は毎回の確認で読むので、再起動は要りません。読めない書き方や、`Runs on` に
+読めていなければ、`task` でも読みます。`paused`、`take_over`、`phone` は毎回の確認で読むので、再起動は要りません。読めない書き方や、`Runs on` に
 ない名前なら、前に読めた内容で続け、`error:` を 1 回出します(`settings_error`)。
 
 1. 返事を読む。ほかに `leading: true` の返事があれば、`comes_first` で比べる。`parents` が同じなら順番、違えば名前の順
@@ -563,12 +564,43 @@ sequenceDiagram
   します。動かしているマシンが、担当を書き戻す途中かもしれないためです。再開できる実行は待たずに再開します
 - PR は、ほかのマシンが担当のカードではブランチから探します(`queue_entry`、手元の PR が閉じているときの `pr_merged`)
 
+##### ほかのマシンで起きたことの取り込み(`import_results`)
+
+`[machine]` と `Runs on` 欄があるとき、どのマシンでも、`sync` がカードごとの処理の前に行います。カードの動きを手元の `events.jsonl` に
+書くだけなので、通知、`decide_lines`、`tell_waiting`、`autopilot_merge` は、どのマシンで動いたカードも同じように扱います。
+
+書く側は、カードを動かすコメントの印のすぐ次の行に `run_line` を置きます(5 章)。レポートのほか、マージキューが止めたとき(`merge_block`、
+`cmd_fix`)、電話の Reject、`task merge --cancel`(`tell_cancel`。親でも、親でなくても)のコメントにも付きます。印の次の行はエージェントの文が入らない場所です。
+`issue()` とチームへの写しは、この行を外します(`without_run_line`)。
+
+- **読むとき**: In review か Blocked のカードで、Status が手元の最後の出来事と違うか、カードの `updatedAt` か Issue の `updatedAt` が前と
+  違うときだけ、`gh issue view --json comments` を 1 回読みます(`read_results`)。書いた人が `trusted` でないコメントは使いません
+- **新しい結果とするとき**: 最後の `run_line` がほかのマシンのもので、その Status が今の列と同じで、まだ取り込んでいないとき。
+  1 回かどうかは、出来事の `report`(コメントの URL)で見ます。digest、PR、コミットを付けます。加えて、そのカードを最後に Backlog、Ready、
+  wait for merge で見た時刻(`away` の `old`)と、このマシンが自分で書いた最後の Status の出来事より、後のコメントに限ります
+- **それ以外で列が違うとき**: 判定も理由もない出来事だけを書きます。人が列を動かしたか、古い版のマシンが動かしたカードです
+- **replanner**: 最後の Blocked より後の仕分けのコメントを、`replan` の出来事にします
+- **Done**: `away` があるのに開いた列にないカードは、Done も読んで確かめます(その回の読みを `cleanup` と共有)。Done の出来事が手元になければ
+  書き、`away` を消します
+- **自分のプロセスとの重なり**: 手元で動いている実行のカードは飛ばします。最後の出来事は、ボードを読む前と書く直前の 2 回見て、変わって
+  いれば次の確認に任せます。2 つの `task` が同時に動いても、`state/away.lock` で 1 つだけが取り込みます
+- **初めて**: `state/away/` がなければ、通知せずに書きます
+- **時刻**: 出来事の `time` は GitHub の時刻、`told` は取り込んだ時刻です。`reminder` は、`told` からも 2 時間たつまで出しません
+
+`tasks()` は `with_away` で、取り込んだ PR(手元の実行より新しいときか、手元にないとき)と、担当のマシンが待っている利用の上限の時刻を
+カードに混ぜます。上限の時刻は、過ぎて 2 時間たつか、担当がほかへ移ると使いません。
+
+電話を受け持つのは `phone_machine()` です。共通の設定の `phone`、空なら `ntfy` のある返事のうち `parents` で先のものです。返事のない
+マシンも数えるので、止まっても替わりません。`cmd_intake` は、受け持ちでなければ 1 分ごとに確かめて待ちます。待っている間の文は、もう 1 台の分です。
+
 ##### マージキュー
 
 `Runs on` 欄があって `wait for merge` の列がなければ、`sync` はキューを動かさず `error:` を出します。親でないマシンの `task merge` は
 カードを `wait for merge` に移すだけです(`merge_from_here`)。親の `[merge] queue` が off なら、親が確認のたびに 1 行で知らせます。
 先頭のカードをほかのマシンが動かしている間は、その PR を進めません(`merge_step`)。親の `merge_queue` が、列にあるカードをキューに入れます。`--cancel` は
-In review に戻すだけで、親がマージの前に外します。親がボードを読んだあとに取り消しや差し戻しがあっても間に合うように、`approval_gone` が
+コメントを書いて(`tell_cancel`)In review に戻し、親がマージの前に外します。親で打ったときは、その場でキューから外し、同じコメントを書きます。
+承認と取り消しを 2 回の確認の間に見逃したマシンでは、列は In review のままに見えます。コメントがあるので、そのマシンのオートパイロットは、
+あとで親になっても、もう一度入れません。1 台で使うときは書きません。親がボードを読んだあとに取り消しや差し戻しがあっても間に合うように、`approval_gone` が
 カードを読み直します。読み直すのは、親ブランチを取り込む前、マージの直前、Blocked にする前です。`wait for merge` でなければ、
 何も書かずにキューから外します(`left the queue (...)`)。読めなければ、次の確認で同じ段をやり直します。
 
@@ -1082,7 +1114,7 @@ stateDiagram-v2
 
 - `autopilot_merge`: カードごとの確認のあと、`merge_queue` の前に呼びます。`repos` の In review のカードで、
   `autopilot_off` でない、`events.jsonl` でカードの最後の Status の出来事が `In review` で、その digest の `verdict` が
-  `pass` で `pr` がある、その時刻より後に `queued` も `autopilot`(`merge`、`skip`)もない、`running` でも
+  `pass` で `pr` がある、その行より後に `queued` も `autopilot`(`merge`、`skip`)もない、`running` でも
   `alive(load_run(id))` でもない(同じ確認で `watch_conflict` が始めた競合の解決は `running` に出ないため)、なら
   `pr_view` を 1 回読みます。実行の `pr` が digest の `pr` と違う、draft、開いていない、`headRefOid` が In review の
   出来事の `sha` と違う、のどれかなら `autopilot`(`action: skip`)を書いて人に任せ、どれでもなければ `enqueue`
@@ -1228,7 +1260,9 @@ sequenceDiagram
 | `state/update.json` | `UpdateCheck`、`review_default_notice` | `task list`、`task watch`、`sync` | 新しい版。`review_default_noted`: 既定の自動レビューを知らせた時刻(`reviewer` を省略した設定で、最初にカードを始めた `sync` が 1 回だけ `note:` の行を出す) |
 | `state/unowned.json` | `sync`(`Unowned`。`[machine]` があるときだけ) | `Unowned` | `{id: UNIX 時刻}`。自分のカードなのに実行がない In progress を、続けて見始めた時刻。見えなくなれば消える |
 | `state/machine.json` | `machine_check`、`write_answer`(`[machine]` があるときだけ) | `leading`、`own_machine` | `{id, name, beat, beat_at, back_at, no_answer, short, leading, parent, comment, published}`。`id` は初回に作る印。`beat_at` は最後に返事を書けた時刻(このマシンの UNIX 時刻)。`back_at` は途切れたあとに書けた時刻、`no_answer` は最後の返事に書いた値、`short` は余裕がなくて始めないカードと、そうなった時刻。`stopped` は、設定が読めず確認が止まっている印。`leading` は返事で名乗ったか、`parent` は名乗ったあとにほかがいないと確かめたか。`comment` は自分のコメントの id、`published` は今の返事の中身(分からなければ `{}`)。消すと、前の返事が別のマシンに見えるので、15 回の確認の間は何も始めない |
-| `state/machines.json` | `machine_check`、`ask_machines`、`tell_unassigned`、`choose_machines`、`mind_gone`、`cmd_machine` | `known_machines` | `{repo, issue, parents, paused, take_over, settings_error, seen: {id: {answer, same}}, absent, counted_at, told, chosen, waiting, gone_told, taken}`。`chosen` は親が選んだ担当(`{id: [名前]}`。書いている間は前と新しいものの 2 つ)、`waiting` は割り当てられないわけ、`gone_told` は返事のないマシンのカードとして知らせたもの、`taken` は自動で引き取ったもの。最後に読んだ共通の設定と、ほかのマシンの返事。`same` は `beat` が変わらなかった確認の回数、`counted_at` は最後に数えた時刻、`told` は担当が空の In progress として知らせたカード |
+| `state/away/<番号>.json` | `import_card`(`[machine]` があるときだけ)。Done になるかボードから外れると、`import_results` が消す | `with_away`、`import_card` | `{machine, status, mark, old, pr, sha, limit_until, ran, at, report}`。最後に見たカードの担当と Status。`mark` は見たときのカードと Issue の `updatedAt`、`old` は最後に Backlog、Ready、wait for merge で見たときのカードの `updatedAt`、`ran`、`at`、`report` は最後の結果のマシン、時刻、コメント。`started` という名前は使わない(`alive` が読むため)。フォルダーがなければ、初めての取り込み |
+| `state/away.lock` | `file_lock`(中身は空) | 同じ | 取り込みの間だけ持つ。取れなければ、その回は取り込まない |
+| `state/machines.json` | `machine_check`、`ask_machines`、`tell_unassigned`、`choose_machines`、`mind_gone`、`cmd_machine` | `known_machines` | `{repo, issue, parents, paused, take_over, phone, settings_error, phone_said, seen: {id: {answer, same}}, absent, counted_at, told, chosen, waiting, gone_told, taken}`。`chosen` は親が選んだ担当(`{id: [名前]}`。書いている間は前と新しいものの 2 つ)、`waiting` は割り当てられないわけ、`gone_told` は返事のないマシンのカードとして知らせたもの、`taken` は自動で引き取ったもの。最後に読んだ共通の設定と、ほかのマシンの返事。`same` は `beat` が変わらなかった確認の回数、`counted_at` は最後に数えた時刻、`told` は担当が空の In progress として知らせたカード |
 | `state/assign.lock` | `file_lock`(中身は空) | `assign` | 空のファイル。同じマシンの 2 つの task-hub が、同時に割り当てないため |
 | `state/machine.lock` | `file_lock`(中身は空) | `machine_check`、`ask_machines`、`tell_machines` | 空のファイル。同じマシンの 2 つの task-hub が、返事を同時に書かないため |
 | `state/triggers.json` | `check_triggers`(`task watch` だけ) | `check_triggers` | `{checked_at, seen: {キー: {at, issue}}, default_branch: {repo: [名前, UNIX 時刻]}}` |
@@ -1257,9 +1291,13 @@ sequenceDiagram
 `state` は `~/.local/state/task-hub`、`share` は `~/.local/share/task-hub` です。
 
 GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-hub report -->`(レポート)、`<!-- task-hub replan -->`
-(仕分け)、`<!-- task-hub link -->`(つなぎ先。次の行に `Shared to org/app#12: <URL>`)。チームの Issue の本文の先頭の
+(仕分け)、`<!-- task-hub merge -->`(マージキューと、電話の Reject)、`<!-- task-hub link -->`(つなぎ先。次の行に `Shared to org/app#12: <URL>`)。チームの Issue の本文の先頭の
 `<!-- task-hub shared -->` と上書きの注意(`SHARE_NOTICE`)。`<!-- task-hub runs-on -->`(実行中に担当のマシンが変わった知らせ)、`<!-- task-hub machine -->`(マシンの Issue の返事。次の行からの JSON は `{name, id, leading, parents, protocol, beat, runs: [{id, stage, started, waits}]}`。`waits` は、ほかのマシンが終わるのを待っていて、まだ起動していないときだけ付く)。`human_comments` は、`<!-- task-hub` で始まるコメントを
 人のものとして数えません(task-hub は人と同じアカウントで書くので、書いた人では分けられません)。
+
+`[machine]` があるときだけ、カードを動かすレポートと `merge` のコメントの 2 行目に、ほかのマシンのための 1 行が付きます(`run_line`)。
+`<!-- task-hub run: {"machine": "linux", "status": "In review", "reason": "...", "pr": "https://...", "sha": "...", "limit_until": "..."} -->`。
+空の値は書きません。`reason` は 1000 文字まで、`<` と `>` は `\u003c` と `\u003e` にします。理由の文がコメントを閉じないためです。
 
 ### 出来事(events.jsonl の 1 行)
 
@@ -1292,6 +1330,8 @@ GitHub に置く task-hub の印: Issue のコメントの先頭の `<!-- task-h
 Blocked の digest の `reason` は `## Blocked` の 1 行目だけで、エージェントが選択肢を書いたとき(`choices_of` が読めたとき)は
 `choices`(`["1. ... (recommended)", "2. ..."]`)が入ります。読めない形(番号が飛ぶ、1 つだけ、4 つ以上、長すぎる、ほかの文が混じる)は
 `choices` なしで、Issue と PR には `## Blocked` の全文が残ります。
+ほかのマシンか GitHub の画面で起きたことを取り込んだ出来事には、`told`(取り込んだ時刻)、`machine`(動かしたマシン。画面で動かした自分のカードには
+なし)、新しい結果なら `report`(コメントの URL)が付きます。`time` は GitHub の時刻なので、行の順と時刻の順は同じとは限りません。
 空の欄は書きません。`digest` のキーは `DIGEST_KEYS` の順で、中身は [operations.md の「判断用の要点」](../operations.md#判断用の要点digest)。
 `check`(レポートの `### How to check it yourself` の最初の手順)は、その節のないレポートでは入りません。task-rs の TUI
 (`rust/src/tui.rs`)も詳細の欄に出します。
@@ -1445,6 +1485,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | `ITEMS_QUERY`(カード) | GraphQL | 100 枚ごとに 1 | 同期ごと、キャッシュが古い `task list` と `task show`、開いているカードにない `task show`(Done も読む) |
 | `CARD_QUERY`(`card_now`。カード 1 枚の Status と `Runs on`) | GraphQL | 1 | `[machine]` があるときだけ。開始ごとに 2、割り当てごとに 1(名前を書く前)、返事のないマシンのカードを引き取るときと、実行を譲るときに 1、再開、競合の解消、replanner ごとに 1、`task start --machine` で 1、手元で実行中のカードが Ready と見えたとき 1、開始に失敗したとき 1。マージキューが親ブランチを取り込む前、マージの直前、Blocked にする前に 1 ずつ(`approval_gone`) |
 | マシンの Issue のコメントを読む(`read_answers`) | REST | 100 台ごとに 1 | `[machine]` があるときだけ。`task watch` の確認、`task`、`task start` ごとに 1(名乗った回は 2)。開始、再開、競合の解消、replanner の前に 1。`task machine`、ほかのマシンが動かしているかを見るコマンド(`start`、`send-back`、`done`、`share`)でも 1 |
+| ほかのマシンの結果を読む(`read_results`): `gh issue view --json comments` | GraphQL(gh) | 1 | `[machine]` と `Runs on` 欄があるときだけ。In review か Blocked のカードごとに、列、カード、Issue のどれかが変わったとき 1(マシンごと)。`ITEMS_QUERY` に Issue の `updatedAt` が増えるが、費用は同じ。開いた列から消えたカードがあり、Done の出来事が手元にない回は、Done も含むボードの読みを 1 回。ログインの名前(`gh api user`、REST)は、プロセスごとに 1 |
 | 自分の返事を書く(`write_answer`) | REST | 1 | `[machine]` があるときだけ。5 分ごと、動かしているカードか段階が変わったとき(1 分に 1 回まで)、開始、再開、競合の解消、replanner の前と終わり |
 | 共通の設定を読む(`read_settings`): その本文 | REST | 1 | `[machine]` があるときだけ。`task watch` の確認、`task`、`task start` ごと。`task watch` の始めと `task machine` は、ラベルで Issue を探す 1 も。`task machine pause` と `resume` は、読む 2 と書く 1 を足す。Issue がなければ、`gh label create` と `gh issue create` を 1 回 |
 | `project item-edit`(Status、欄) | GraphQL(gh) | 1 前後 | Status を変えるとき。`[machine]` があれば、`Runs on` 欄を書くときも(割り当て、引き取り、書き戻し、`--machine`) |
@@ -1660,10 +1701,13 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | 開始の途中で担当が往復し、2 台とも譲った | だれも動かさない。担当のマシンが、2 分(`SETTLE_SECONDS`)あけて 2 回見てから Blocked にする |
 | 自分の返事を書けない(`[machine]`) | その回は開始も再開もしない。`no_answer` の 3 分の 2(既定は 10 分)続けば、親だけの処理もやめる(`leading`)。動いている実行は続ける |
 | ほかの返事を読めない | `error: machine: the other machines cannot be asked` を出し、開始も再開も Blocked もしない |
-| 共通の設定(`parents`、`paused`、`take_over`)が読めない | 前に読めた内容で続け、`error: machine:` を 1 回出す。1 回も読めていなければ、何も始めない |
+| 共通の設定(`parents`、`paused`、`take_over`、`phone`)が読めない | 前に読めた内容で続け、`error: machine:` を 1 回出す。1 回も読めていなければ、何も始めない |
 | 2 台が親を名乗った、`parents` の読みが違う | 後の者が下り、先の者は相手が下りるまで親の処理をしない。だれも親にならない食い違いもある。どちらも `error: machine:` で知らせる |
 | マシンの返事が `no_answer` の回数だけ変わらない | 親が選んだ Ready は移す。人が選んだ Ready と In progress は 1 回知らせる。In progress は `take_over` か `task start --machine` で引き取る |
 | 引き取られたマシンが戻った | 手元の実行を SIGTERM で止める(`give_way`)。push も Status の変更もせず、worktree の場所を Issue に 1 回書く |
+| ほかのマシンの結果を読めない(GitHub) | `github_errors` に出し、記録しない。次の確認でもう一度読むので、知らせは落ちない |
+| `run_line` が読めない、付いていない(古い版のマシン) | 判定と理由のない出来事だけを書く。オートパイロットはマージせず、人に任せる |
+| `phone` のマシンに `[notify] ntfy` がない | `error: machine:` を 1 回出す。電話には届かない。ほかのマシンが代わりに送ることはない |
 | どのマシンにも割り当てられない | カードは担当が空のまま Ready で待つ。マシンごとの理由を `waits_for` に出す |
 | メモリの余裕を測れない(Windows、`memory_pressure` の失敗) | 空きの数だけで割り当てる。余裕の順では最後。`mem_mb` は書かない |
 | 実行の終わりにボードを読めない(`[machine]`) | push もコメントもしない(もう自分のカードでないかもしれないため)。記録の `stage` を `finishing` のままにし、次の確認が終わりの処理から再開する |
@@ -1919,6 +1963,15 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 60. マシンは、相手の返事に書いてある `no_answer` が過ぎるまで「返事がない」とされない。相手はその 3 分の 2 で自分から止まる。数えるのは時刻でなく
     確認の回数なので、眠って起きた直後に早まらない(`test_a_machine_counts_as_gone_only_after_the_time_it_says_itself`、
     `test_a_parent_that_slept_moves_no_card_when_it_wakes_up`)
+61. どのマシンで In review か Blocked になったカードも、どのマシンでも 1 回だけ、同じ理由、選択肢、判定で知らせる。止まっていたマシンは、戻って
+    から 1 回ずつ知らせる。電話には 1 台だけが送る
+    (`test_what_a_card_became_on_another_machine_is_told_on_the_parent_once`、`..._is_told_on_one_that_is_not_the_parent`、
+    `test_the_phone_is_told_once_by_the_machine_the_shared_settings_name`)
+62. ほかのマシンの判定でマージするのは、本人が書いた、新しい実行のレポートのときだけ。人が列を戻しただけのカード、本人以外が書いた同じ形の行、
+    ほかのマシンで取り消した承認では、しない(`test_a_card_moved_back_to_in_review_by_hand_gets_no_verdict`、
+    `test_a_result_that_someone_else_wrote_is_not_read`、`test_autopilot_on_the_parent_queues_what_passed_on_another_machine_once`、
+    `test_autopilot_sees_an_approval_taken_back_elsewhere_between_two_checks`、
+    `test_autopilot_on_the_next_parent_leaves_a_merge_that_the_parent_took_back`)
 
 ## 10. テストの仕組み
 
