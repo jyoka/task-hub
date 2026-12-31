@@ -7,7 +7,11 @@ one call to GitHub (or the start of an agent); in between, a machine is alone wi
 depends only on what GitHub answered it so far, so its code runs once per such history, from the start, and every order
 of the steps of both machines and of the person is then put together from that. docs/architecture/designs/multi-machine.md
 says why one read after one write is enough; here the code has to show it, and the last tests take that read out of the
-code to see that this test would notice."""
+code to see that this test would notice.
+
+Where the parent changes, time counts too: a clock goes on by one check's time at any moment, so a machine may sleep for
+as long as the clock goes in the middle of anything. The clock is what GitHub gives with each answer; what a machine reads
+off it later is what it read then."""
 import contextlib
 import json
 import os
@@ -29,6 +33,7 @@ BOARD = {"owner": "jyoka", "number": "2", "issues": "jyoka/tasks", "id": "P", "u
                                       "Base branch": "Base branch"},
          "readiness": None, "review": None,
          "runs_on": {"id": "RUNS_ON", "type": "SINGLE_SELECT", "name": "Runs on", "options": {n: n for n in NAMES}}}
+STARTED = time.time()  # what every clock here says at first
 RUNS = "4242"  # the pid of a run that is alive
 NO_ANSWER = "GitHub does not answer"
 LONG_AGO = "2029-01-01T00:00:00Z"
@@ -58,7 +63,8 @@ class Machine:
     step). Where it is: (its files when the check began, the number of the check, GitHub's answers since), the last None
     between two checks. after(where) runs the check from its beginning with those answers, up to the next step."""
 
-    def __init__(self, folder, name, check, files, source):
+    def __init__(self, folder, name, check, files, source, settings=None, timed=False):
+        self.settings, self.timed, self.clock, self.leads = settings, timed, 0, {}
         self.name, self.check, self.home, self.known, self.disks = name, check, folder / name, {}, {}
         with unittest.mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}):
             self.hub = types.ModuleType(f"task_hub_{name}")
@@ -79,7 +85,7 @@ class Machine:
     def keep_disk(self):
         """The files as they are now, under a name that is the same for the same situation."""
         disk = {f: f.read_text() for f in self.home.rglob("*") if f.is_file() and f.suffix != ".lock"}
-        key = tuple(sorted((str(f.relative_to(self.home)), COUNTS.sub("", text)) for f, text in disk.items()
+        key = tuple(sorted((str(f.relative_to(self.home)), text if self.timed else COUNTS.sub("", text)) for f, text in disk.items()
                            if f.name not in ("board-cache.json", "board-stale")))
         self.disks.setdefault(key, disk)
         return key
@@ -95,17 +101,13 @@ class Machine:
     def stub(self):
         hub, nothing = self.hub, lambda *a, **k: None
         hub._signed_in.append("jyoka")
-        # its clock stands still: what a machine does must not depend on how long this test takes
-        started = time.time()
-        hub.time = types.SimpleNamespace(**{**vars(time), "time": lambda: started})
-        read_settings = hub.read_settings
-
-        def reads(known, make=True, parents=True):
-            self.reads_parents = parents
-            return read_settings(known, make, parents)
+        # what a machine does must not depend on how long this test takes
+        hub.time = types.SimpleNamespace(**{**vars(time), "time": lambda: STARTED + hub.WATCH_SECONDS * self.clock})
+        if self.timed:
+            hub.NO_ANSWER_CHECKS = 3
         hub.__dict__.update(
-            read_settings=reads, gh=self.gh, gh_json=self.gh_json, graphql=self.graphql, board=lambda *a: BOARD, forget_board=nothing,
-            this_machine=hub.machine_config, now=lambda: "2030-01-01T00:00:00Z", seconds_since=lambda at: 9999 if at == LONG_AGO or self.late else 0,
+            gh=self.gh, gh_json=self.gh_json, graphql=self.graphql, board=lambda *a: BOARD, forget_board=nothing,
+            this_machine=hub.machine_config, now=lambda: f"2030-01-01T00:{self.clock:02}:00Z", seconds_since=lambda at: 9999 if at == LONG_AGO or self.late else 0,
             start_logged=self.begin, run=self.ps, move_to_top=nothing, to_team=nothing, notify=nothing,
             # what a start does on this machine before it asks GitHub about the card
             ensure_worktree=lambda t: self.worktree, copy_env_files=nothing, check_sandbox=nothing, write_rules=nothing,
@@ -132,7 +134,7 @@ class Machine:
 
     def step(self, *call):
         if self.answers:
-            got = json.loads(self.answers.pop(0))
+            self.clock, got = json.loads(self.answers.pop(0))
             if got == NO_ANSWER:
                 raise self.hub.NetTimeout("no answer from GitHub")
             return got
@@ -156,16 +158,20 @@ class Machine:
         if path.startswith("issues?labels="):
             return [{"number": 9, "user": {"login": "jyoka"}}]
         if path == "issues/9":
-            # a step only where the parents are read: the rest of the shared settings (paused, take_over) starts no card
-            return {"body": f"parents = {self.step('settings') if self.reads_parents else 'mac, linux'}"}
+            return {"body": f"parents = {self.settings or self.step('settings')}"}  # a step only where they change
+        if body and body.startswith(self.hub.HANDOVER_MARK):
+            self.step("handover", re.search(r"\{.*\}", body)[0])
+            return {"id": 7}
         if body is not None:
             self.step("answer", re.search(r"\{.*\}", body)[0])
             return {"id": NAMES.index(self.name)}
         if path.startswith("issues/9/comments?"):
+            answers, left = self.step("answers")
             # its own beat is left out: where two pasts are one situation, it may be the other past's (COUNTS)
             return [{"id": NAMES.index(n), "user": {"login": "jyoka"}, "body": f"{self.hub.MACHINE_MARK}\n"
-                     + (json.dumps({**json.loads(a), "beat": 0}) if n == self.name else a)}
-                    for n, a in self.step("answers")]
+                     + (json.dumps({**json.loads(a), "beat": 0}) if n == self.name and not self.timed else a)}
+                    for n, a in answers] + [{"id": 7, "user": {"login": "jyoka"}, "body": f"{self.hub.HANDOVER_MARK}\n"
+                                             f"```json\n{x}\n```"} for x in left]
         raise AssertionError(f"unexpected: gh {args}")
 
     def graphql(self, query, **variables):
@@ -180,7 +186,7 @@ class Machine:
         return {"node": {"status": {"name": status}, "runs_on": {"name": runs_on} if runs_on else None}}
 
     def after(self, where):
-        """(its next step, whether it takes itself for the parent there, where it is once the check is through)."""
+        """(its next step, its own record there, where it is once the check is through)."""
         if where not in self.known:
             key, n, answers = where
             self.late = n > 3  # long after the others
@@ -189,20 +195,32 @@ class Machine:
             self.answers, self.asks, end = list(answers or ()), ("check",) if answers is None else None, None
             if answers is not None:
                 try:
+                    self.step("check")  # what the clock said when it began
                     self.check(self.hub, n, self.step)
                     end = self.keep_disk(), n + 1, None
                 except Pause:
                     pass
-            self.known[where] = self.asks, self.hub.leading(), end
+            self.known[where] = self.asks, self.hub.MACHINE.read_text(), end
         return self.known[where]
+
+    def leading(self, where, clock):
+        """Whether it takes itself for the parent there, when it asks at that time: just before a merge, say."""
+        me = self.after(where)[1]
+        if (me, clock) not in self.leads:
+            self.write(self.hub.MACHINE, me)
+            self.clock = clock
+            self.leads[me, clock] = self.hub.leading()
+        return self.leads[me, clock]
 
 
 def answer(name, parents, leading=False, runs=()):
-    return json.dumps({"name": name, "id": f"id-{name}", "leading": leading, "parents": parents, "protocol": 2,
+    return json.dumps({"name": name, "id": f"id-{name}", "leading": leading, "parents": parents, "protocol": 3,
                        "beat": 1, "runs": list(runs)})
 
 
 PARENTS = list(NAMES)  # mac is the parent
+LEFT = json.dumps({"name": "mac", "id": "id-mac", "n": 1, "chosen": {}, "taken": [], "paused": {}, "watch": [], "triggers": [],
+                   "decided": {}, "left": [], "digest": ""})
 
 
 def answered(runs=None):
@@ -210,8 +228,8 @@ def answered(runs=None):
     def files(m):
         me, other = m.name, NAMES[1 - NAMES.index(m.name)]
         run = (runs or {}).get(me)
-        kept = {m.hub.MACHINE: {"id": f"id-{me}", "name": me, "beat": 1, "beat_at": time.time(), "leading": me == "mac",
-                                "parent": me == "mac", "comment": NAMES.index(me),
+        kept = {m.hub.MACHINE: {"id": f"id-{me}", "name": me, "beat": 1, "beat_at": STARTED, "leading": me == "mac",
+                                "parent": me == "mac", "handed": me == "mac", "comment": NAMES.index(me),
                                 "published": {"parents": PARENTS, "runs": []}},
                 m.hub.MACHINES: {"repo": "jyoka/tasks", "issue": 9, "parents": PARENTS, "told": [], "seen": {
                     f"id-{other}": {"answer": json.loads(answer(other, PARENTS, other == "mac")), "same": 0}}}}
@@ -224,7 +242,7 @@ def answered(runs=None):
 
 def card(status, runs_on):
     return {"status": status, "runs_on": runs_on, "settings": ", ".join(PARENTS),
-            "answers": {n: answer(n, PARENTS, n == "mac") for n in NAMES}}
+            "answers": {n: answer(n, PARENTS, n == "mac") for n in NAMES}, "left": LEFT}
 
 
 def sync(hub, n, step):
@@ -246,35 +264,51 @@ class Orders(unittest.TestCase):
         self.assertEqual(self.source.count(code), 1, code)
         return self.source.replace(code, instead)
 
-    def every_order(self, github, does, person=(), files=None, source=None, checks=2, rounds=5):
+    def every_order(self, github, does, person=(), files=None, source=None, checks=2, rounds=5, until=0, alive=(0, 1)):
         """Walk through every order of the steps of each machine's first checks and of the person's changes, which are
         made in this order. github: {status, runs_on, answers, settings, lost: how many calls may fail, each at any
         moment}. Yields (github, the machines that take
         themselves for the parent, False) once for each situation that can come up. Then, for each one it can end in,
         the machines go on checking in turn, and it yields (github, the parents, True) after that. github["agents"]:
-        the machines that started one."""
-        machines = [Machine(Path(tempfile.mkdtemp(dir=self.tmp.name)).resolve(), n, does, files, source or self.source)
-                    for n in NAMES]
+        the machines that started one. until: how far the clock goes on, at any moment, in checks; each machine begins
+        one check at most at each time, as its watch does. alive: those that are still there after that."""
+        fixed = None if any("settings" in x for x in person) else github["settings"]
+        machines = [Machine(Path(tempfile.mkdtemp(dir=self.tmp.name)).resolve(), n, does, files, source or self.source, fixed,
+                            until > 0) for n in NAMES]
+        forget = (lambda text: text) if until else (lambda text: COUNTS.sub("", text))
 
         def step(at, i, lost=""):
             now, where, call = json.loads(at[0]), list(at[1]), machines[i].after(at[1][i])[0]
             key, n, answers = where[i]
             said = self.do(now, NAMES[i], *call) if lost != "call" else ""
-            got = () if answers is None else (*answers, json.dumps(NO_ANSWER if lost else said))
+            got = (*(answers or ()), json.dumps([now["clock"], NO_ANSWER if lost else said]))
+            if call == ("check",):
+                now["began"][i] = now["clock"]
             if lost:
                 now["lost"] -= 1
             where[i] = machines[i].after((key, n, got))[2] or (key, n, got)
             return json.dumps(now, sort_keys=True), tuple(where), at[2]
 
         def seen_as(at):
-            return json.loads(at[0]), [m.name for m, where in zip(machines, at[1]) if m.after(where)[1]]
+            now = json.loads(at[0])
+            return now, [m.name for m, where in zip(machines, at[1]) if m.leading(where, now["clock"])]
 
-        first = json.dumps({"agents": [], **github}, sort_keys=True), tuple(m.first for m in machines), 0
+        def may(at, i):
+            now, (_, n, answers) = json.loads(at[0]), at[1][i]
+            return n < checks and not (until and answers is None and now["began"][i] == now["clock"])
+
+        def later(at):
+            now = json.loads(at[0])
+            return json.dumps({**now, "clock": now["clock"] + 1}, sort_keys=True), *at[1:]
+
+        first = json.dumps({"agents": [], "clock": 0, "began": [-1, -1], **github}, sort_keys=True), tuple(m.first for m in machines), 0
         todo, met, ended = [first], {first}, []
         while todo:
             at = todo.pop()
             yield *seen_as(at), False
-            nexts = [step(at, i) for i in (0, 1) if at[1][i][1] < checks]
+            nexts = [step(at, i) for i in (0, 1) if may(at, i)]
+            if json.loads(at[0])["clock"] < until:
+                nexts.append(later(at))
             for i in (0, 1):  # a call that never reached GitHub, or whose answer did not come back
                 call = machines[i].after(at[1][i])[0]
                 if json.loads(at[0]).get("lost") and at[1][i][1] < checks and call[0] not in ("check", "begin"):
@@ -284,11 +318,13 @@ class Orders(unittest.TestCase):
             if not nexts:
                 ended.append(at)
             for x in nexts:
-                if (now := (COUNTS.sub("", x[0]), *x[1:])) not in met:
+                if (now := (forget(x[0]), *x[1:])) not in met:
                     met.add(now)
                     todo.append(x)
         for at in ended:
-            for i in (0, 1) * rounds:
+            for i in alive * rounds:
+                if until and i == alive[0]:
+                    at = later(at)
                 at = step(at, i)
                 while at[1][i][2] is not None:
                     at = step(at, i)
@@ -305,7 +341,9 @@ class Orders(unittest.TestCase):
         elif what == "answer":
             github["answers"][name] = args[0]
         elif what == "answers":
-            return sorted(github["answers"].items())
+            return [sorted(github["answers"].items()), [github["left"]] if github.get("left") else []]
+        elif what == "handover":
+            github["left"] = args[0]
         elif what == "settings":
             return github["settings"]
         elif what == "begin":
@@ -412,18 +450,86 @@ class Orders(unittest.TestCase):
         for swapped in (self.NEW, {**self.NEW, **self.SWAPPED}):
             self.assertEqual(self.leaders(swapped), ({0, 1}, {1}))
         # the settings change while the two start, so each may read other ones
-        self.assertEqual(self.leaders(self.NEW, [self.SWAPPED]), ({0, 1}, {0, 1}))
-        # ... and change while mac leads, and either watch starts again before the other
-        self.assertEqual(self.leaders(card(BACKLOG, ""), [self.SWAPPED], (0, 2), answered()), ({0, 1}, {0, 1}))
-        self.assertEqual(self.leaders({**card(BACKLOG, ""), **self.SWAPPED}, (), (0,), answered()), ({0, 1}, {1}))
+        self.assertEqual(self.leaders(self.NEW, [self.SWAPPED]), ({0, 1}, {1}))
+        # ... and change while mac leads, and either watch starts again: mac goes on, linux has not answered for long enough
+        self.assertEqual(self.leaders(card(BACKLOG, ""), [self.SWAPPED], (0, 2), answered()), ({1}, {1}))
+        self.assertEqual(self.leaders({**card(BACKLOG, ""), **self.SWAPPED}, (), (0,), answered()), ({1}, {1}))
         # ... and one call to GitHub is lost on top
-        self.assertEqual(self.leaders({**self.NEW, "lost": 1}, [self.SWAPPED]), ({0, 1}, {0, 1}))
+        self.assertEqual(self.leaders({**self.NEW, "lost": 1}, [self.SWAPPED]), ({0, 1}, {1}))
+
+    AGAIN = """            note_answers(known, read_answers(known), me)
+            rivals = claimers(known)
+"""
 
     def test_this_notices_a_parent_that_does_not_read_again_after_it_claimed(self):
-        again = """            note_answers(known, read_answers(known), me)
-            rivals = [a for a in others(known) if a.get("leading") is True]
-"""
-        self.assertIn(2, self.leaders(self.NEW, [self.SWAPPED], source=self.without(again, "            pass\n"))[0])
+        self.assertIn(2, self.leaders(self.NEW, [self.SWAPPED], source=self.without(self.AGAIN, "            pass\n"))[0])
+
+
+    # --- the parent changes: it stops, comes back, or comes later in the settings than before ---
+
+    def over_time(self, github, person=(), files=None, source=None, checks=4, until=5, alive=(0, 1)):
+        """Every order in which the two watches check while the clock goes on to until, no_answer being 3 checks. Returns
+        (how many parents there were at once, who was one of them, who is the parent at the end)."""
+        def does(hub, n, step):
+            with contextlib.suppress(RuntimeError):
+                hub.machine_check(watching=True)
+        at_once, who, ends = set(), set(), set()
+        for _, leaders, over in self.every_order(github, does, person, files or answered(), source, checks, 8, until, alive):
+            if over:
+                ends.add(tuple(leaders))
+            at_once.add(len(leaders))
+            who |= set(leaders)
+        return at_once, who, ends
+
+    def ago(self, first="mac", second=0, **seen):
+        """answered(), where first is the parent and wrote its answer one check ago, and second wrote its own that many
+        checks ago. seen: what each noted of the other one since."""
+        def files(m):
+            kept, leads = answered()(m), m.name == first
+            kept[m.hub.MACHINE].update(beat_at=STARTED - 60 * (1 if leads else second), leading=leads, parent=leads, handed=leads)
+            for x in kept[m.hub.MACHINES]["seen"].values():
+                x.update(seen)
+                x["answer"]["leading"] = not leads
+            return kept
+        return files
+
+    def changes(self, become, first="mac", second=0, seen=None, alive=(0, 1), until=2, **github):
+        """Both are the parent at some moment, never at once, and become is it once the machines alive went on checking."""
+        there = {**card(BACKLOG, ""), "answers": {n: answer(n, PARENTS, n == first) for n in NAMES}, **github}
+        at_once, who, ends = self.over_time(there, there.pop("person", ()), self.ago(first, second, **seen or {}), checks=2,
+                                            until=until, alive=alive)
+        self.assertEqual((at_once, who, ends), ({0, 1}, set(NAMES), {(become,)}))
+
+    def test_the_next_machine_takes_over_from_a_parent_that_sleeps_and_never_beside_it(self):
+        """mac may stop anywhere, also while its answer is on its way, and wake up at any moment."""
+        self.changes("mac", seen={"same": 1})  # it woke up in the end, and is the first one
+        self.changes("linux", seen={"same": 1}, alive=(1,), until=1)  # it never did, and its comment says that it leads
+
+    def test_a_lost_call_to_github_while_the_parent_changes_never_makes_two(self):
+        self.changes("mac", seen={"same": 1}, until=1, lost=1)
+
+    def test_a_parent_that_comes_back_waits_for_the_one_that_took_over(self):
+        self.changes("mac", "linux", second=9, seen={"same": 1})
+
+    def test_a_parent_steps_down_for_a_machine_that_comes_first_now_and_never_beside_it(self):
+        self.changes("linux", seen={"steady": 2}, settings="linux, mac")
+        self.changes("linux", seen={"steady": 2}, until=1, person=[self.SWAPPED])  # edited at any moment
+
+    def two_parents(self, source, **seen):
+        def does(hub, n, step):
+            hub.machine_check(watching=True)
+        return any(len(leaders) > 1 for _, leaders, _ in self.every_order(
+            card(BACKLOG, ""), does, (), self.ago(**seen), source, 2, 0, 2))
+
+    def test_this_notices_a_machine_that_takes_over_without_reading_again(self):
+        self.assertTrue(self.two_parents(self.without(self.AGAIN, "            pass\n"), same=1))
+
+    def test_this_notices_a_parent_that_does_not_stop_before_the_others_count_it_as_gone(self):
+        stops = 'me.get("name") == m["name"] and answering(me)'
+        self.assertTrue(self.two_parents(self.without(stops, stops.partition(" and answering")[0]), same=1))
+
+    def test_this_notices_a_parent_that_leads_on_with_an_answer_that_came_too_late(self):
+        self.assertTrue(self.two_parents(self.without("if late := not answering(before):", "if late := False:"), same=1))
 
 
 if __name__ == "__main__":
