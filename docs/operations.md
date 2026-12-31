@@ -191,7 +191,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 `event` は列の名前(`Backlog`、`Ready`、`In progress`、`In review`、`Blocked`、`Done`)か、replanner が仕分けたときの
 `replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、あなたを待っているカードの `reminder` と、そのチェックの `checks failed`、`checks passed`([止まっているものを知る](#止まっているものを知る))、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
-止まった実行を続けたときの `resumed`、実行中のカードがほかのマシンに変えられて元に戻したときの `runs on`([2 台以上で使う](setup.md#2-台以上で-1-つのボードを使うmachine))、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
+止まった実行を続けたときの `resumed`、実行中のカードの担当が変えられて元に戻したときと、担当も動かしているマシンもない In progress のカードを親が見つけたときの `runs on`([2 台以上で使う](setup.md#2-台以上で-1-つのボードを使うmachine))、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
 `ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))、片付けで変更を残したときの `cleanup`([片付けで残した変更](#片付けで残した変更))です。`reason`(Blocked の 1 行、`slow` では
 `running 40 min, usually 8 min for kiro` のような経過時間といつもの時間)、`pr`、`decision`、`digest` は、あるときだけ
 入ります。マシンごとのファイルで、そのマシンの task-hub が動かしたものだけが書かれます。
@@ -287,8 +287,8 @@ ntfy = https://ntfy.sh/<トピック>   ; 既定は空(送らない)。自分の
 ntfy_token = tk_...                ; 任意。アクセス制御のあるトピックのトークン(Authorization: Bearer で送る)
 ```
 
-通知は、このマシンで task-hub が書いた出来事だけです(events.jsonl と同じ)。`[machine] role = worker` のマシンは、`update` の
-ほかは通知しません。macOS で通知が見えないときは、
+通知は、このマシンで task-hub が書いた出来事だけです(events.jsonl と同じ)。2 台以上で 1 つのボードを使うときは、それぞれのマシンが
+自分の分を知らせます。macOS で通知が見えないときは、
 システム設定の「通知」で、herdr または「スクリプトエディタ」(osascript の通知はこの名前で出ます)が許可されて
 いるか確かめます。
 

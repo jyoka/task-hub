@@ -111,7 +111,10 @@ READINESS_DEFAULT = "warn"  # [runner] pre_start_check left out (docs/task-forma
 REVIEW_FIELD = "Review"  # the Project's single-select field a run's last automated review fills (made when missing)
 REVIEW_VERDICTS = ["pass", "needs changes", "blocked"]  # its options; a run without a review clears it
 MACHINE_FIELD = "Runs on"  # the Project's single-select field that says which machine runs a card ([machine] name)
-MACHINE_ROLES = ("parent", "worker")  # [machine] role: the parent also does what is done once per board
+MACHINE_NAME = r"(?!any$)[a-z0-9][a-z0-9-]*"  # [machine] name; `--machine any` leaves the choice to the parent
+MACHINE_MARK = "<!-- task-hub machine -->"  # a machine's answer: its one comment on the machines' Issue (write_beat)
+MACHINE_LABEL = "task-hub-machines"  # the label of that Issue, whose body has the shared settings (shared_settings)
+PROTOCOL = 1  # how machines read each other's cards and answers; raised only when that changes, not with a release
 DEFAULT_REVIEWER = "agent"  # [runner] reviewer left out: the task's own agent, in a fresh context (off: none)
 REVIEW_MODES = ("agent", "goldfish")  # [runner] review_mode: what the reviewer is given (build_review_prompt)
 RE_REVIEWS = ("delta", "full")  # [runner] re_review: what a review after a retry reads (review_scope)
@@ -255,6 +258,20 @@ KIRO_COPIES = {"kiro-hook": ("kiro/hooks/task-hub-events.json", ".kiro/hooks/tas
                                  ".kiro/workflows/task-hub-events.workflow.json")}
 # [triggers] (docs/triggers.md): what they made a card for, so each CI run, Issue, and period gets one card
 TRIGGERS = STATE / "triggers.json"
+# several machines on one board ([machine], docs/architecture/designs/multi-machine.md)
+MACHINE = STATE / "machine.json"  # this machine's own answer as it last wrote it (own_machine)
+MACHINES = STATE / "machines.json"  # what it last read of the shared settings and the others' answers (known_machines)
+MACHINE_LOCK = STATE / "machine.lock"  # held while either is changed: the watch, a command and a run all write
+BEAT_SECONDS = 300  # an answer is written at least this often,
+BEAT_CHANGE_SECONDS = float(os.environ.get("TASK_BEAT_CHANGE_SECONDS") or 60)  # and this long after the last when it changed
+# checks of `task watch` in a row that another machine's answer may stay the same before it counts as gone. Checks, not
+# a time: after a night's sleep this machine must not think the others were silent for hours
+NO_ANSWER_CHECKS = int(os.environ.get("TASK_NO_ANSWER_CHECKS") or 15)
+# and how far apart two of them are at least, so a watch that restarts again and again does not count faster
+COUNT_SECONDS = float(os.environ.get("TASK_COUNT_SECONDS") or 0.9 * WATCH_SECONDS)
+# a machine that could not write its answer for this long stops starting cards and being the parent by itself, before
+# the others count it as gone (NO_ANSWER_CHECKS * COUNT_SECONDS is longer)
+ANSWER_SECONDS = float(os.environ.get("TASK_ANSWER_SECONDS") or 600)
 UNOWNED = STATE / "unowned.json"  # {task id: UNIX time}: In progress cards of this machine it has no live run of (settled)
 # how long such a card is left before it goes Blocked, with [machine] only: the machine whose card was given to this one
 # by a hand on GitHub while it ran takes it back at its own next check (keep_running_card)
@@ -266,7 +283,9 @@ RUN_KEYS = ["repo", "title", "agent", "base", "branch", "started", "pid", "works
             "research", "stage", "link", "link_project", "agent_pid", "agent_started", "head", "snap", "review_attempt",
             "interrupted", "resumes", "resumed", "resume_stage", "resumed_at", "session", "session_role", "budget",
             "paid_api", "over_budget", "limit_until", "limit_agent", "limit_waits", "resume_why", "comments_since",
-            "undelivered", "drafts", "withheld", "display", "stopping", "cleanup"]
+            "undelivered", "drafts", "withheld", "display", "stopping", "cleanup", "held"]
+# held: with several machines, set while the run is said in this machine's answer but not started yet (claim_run): the
+# name of the machine that still works on the card, or "yes" while nobody knows. No run is on its way (alive)
 # display: the Display the run's tab and workspace are ids of. Empty in the background, and in a record from before it
 # was written: its ids are herdr's (display_named).
 # stage: where the run is (docs/design.md); never on GitHub or in EVENTS.
@@ -576,7 +595,7 @@ class StatusLifecycle:
         *{(s, READY) for s in startable_explicitly},  # cmd_start; Ready -> Ready changes only the Agent field
         *{(s, READY) for s in sendable_back},  # cmd_send_back: the PR stays open, the re-run updates it
         (READY, IN_PROGRESS),  # launch
-        (IN_PROGRESS, READY),  # start_run: the card went to another machine while it started ([machine])
+        (IN_PROGRESS, READY),  # claim_run: the card went to another machine while it started ([machine])
         (BLOCKED, IN_PROGRESS),  # sync: the usage limit a run stopped at reset (limit_relaunch)
         (READY, BLOCKED), (IN_PROGRESS, BLOCKED),  # sync: launch failed; cmd_run: setup failed, finish raised; pid gone
         (IN_PROGRESS, IN_REVIEW),  # finish
@@ -1076,33 +1095,27 @@ def comments_from(repo, strict=False):
 
 
 def machine_config(strict=False):
-    """[machine] as {name, role}, the name in lower case, or None without one: a single machine, as before.
-    strict: a value that does not read stops; elsewhere it counts as none, so a config broken meanwhile never ends a
-    run."""
+    """[machine] as {name}, in lower case, or None without the section: a single machine, as before.
+    strict: a name that does not read stops; elsewhere the name this machine last had counts, so a config broken
+    meanwhile never ends a run and never turns this machine into another one."""
     c = config()
     if not c.has_section("machine"):
         return None
-    name, role = (c["machine"].get(k, "").strip().lower() for k in ("name", "role"))
-    for key, bad, takes in (("name", not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name), "letters, digits and hyphens"),
-                            ("role", role not in MACHINE_ROLES, " or ".join(MACHINE_ROLES))):
-        if bad:
-            if strict:
-                fail(f"[machine] {key} takes {takes}; got {c['machine'].get(key, '').strip()!r}",
-                     f"fix it in {home(CONFIG)} (see docs/setup.md)")
-            return None
-    return {"name": name, "role": role}
-
-
-def is_parent():
-    """Whether this machine does what is done once per board (merges, triggers, ...). Without [machine]: yes."""
-    m = machine_config()
-    return not m or m["role"] == "parent"
+    name = c["machine"].get("name", "").strip().lower()
+    if not re.fullmatch(MACHINE_NAME, name):
+        if strict:
+            fail(f"[machine] name takes letters, digits and hyphens (and not `any`); got "
+                 f"{c['machine'].get('name', '').strip()!r}", f"fix it in {home(CONFIG)} (see docs/setup.md)")
+        name = str(read_json(MACHINE).get("name") or "")
+    return {"name": name}
 
 
 def mine(t):
-    """Whether this machine runs the card: the one place that decides it. A card with no machine is the parent's."""
-    m, on = machine_config(), (t.get("runs_on") or "").lower()
-    return not m or on == m["name"] or not on and m["role"] == "parent"
+    """Whether this machine runs the card: the one place that decides it. A card that names no machine ("") is
+    nobody's until the parent writes a name (take_unassigned); on a Project without the field (None), every card is
+    this machine's, as with one machine."""
+    m, on = machine_config(), t.get("runs_on")
+    return not m or on is None or on != "" and on.lower() == m["name"]
 
 
 def ours(t):
@@ -1110,47 +1123,81 @@ def ours(t):
     return mine(t) or bool(t.get("running"))
 
 
+def leading():
+    """Whether this machine is the parent now, the one that does what is done once per board (merges, triggers, ...):
+    the one place that decides it. True without [machine]. Read from this machine's own record, so it is asked again
+    just before each such write to GitHub: the parent claimed it and saw nobody else claim it (machine_check), and
+    wrote its answer lately enough that nobody else may take over yet (ANSWER_SECONDS)."""
+    m = machine_config()
+    if not m:
+        return True
+    me = read_json(MACHINE)
+    return me.get("parent") is True and me.get("name") == m["name"] and answering(me)
+
+
+def must_lead():
+    """Stop a write that only the parent makes, when this machine stopped being it since the check began."""
+    if not leading():
+        raise RuntimeError("this machine is not the parent any more, so it left this to the one that is")
+
+
+def parent_here():
+    """Whether this machine is the one the shared settings make the parent, also while it is not leading (its watch is
+    stopped, say): its files have the merge queue and the triggers."""
+    m = machine_config()
+    return not m or (known_machines()["parents"] or [""])[0] == m["name"]
+
+
+def trusted(login):
+    """Whether this machine believes what login wrote about the machines (their answers, the shared settings): the
+    one place that decides it. Only you, as gh is signed in here."""
+    if not _signed_in:
+        _signed_in.append(signed_in())
+    return (login or "").lower() == _signed_in[0].lower()
+
+
+_signed_in = []  # the login, asked once per process
+
+
+def several_machines():
+    """Whether the board is one that machines share: [machine] is set and the Project has the field."""
+    return bool(machine_config() and board().get("runs_on"))
+
+
 def this_machine():
     """machine_config(), once it agrees with the Project; stops before anything starts or changes when it does not. A
     Project with the Runs on field has several machines: one without [machine] would take the others' cards for its
     own and block them. The Project's ids are read again only when they may be behind (the field or this machine's
-    option made meanwhile)."""
+    option made meanwhile). [machine] without the field is a board of this machine alone (machine_check stops it when
+    there are others)."""
     m, b = machine_config(strict=True), board()
     if m and m["name"] not in (b.get("runs_on") or {}).get("options", {}) or \
             not b.get("runs_on") and (read_json(BOARD_META).get("board") or {}).get("runs_on"):
         forget_board()
         b = board()
     field = b.get("runs_on")
-    if m and not field:
-        fail(f'[machine] is set, but the Project has no single-select field "{MACHINE_FIELD}"',
-             f"add it, with one option per machine ({m['name']}, ...), in the Project's settings ({b.get('url', '')}); "
-             "see docs/setup.md")
     if field and not m:
         fail(f'the Project has the field "{field["name"]}", so several machines use it, but {home(CONFIG)} has no [machine]',
-             f"add:  [machine]  name = <one of: {', '.join(field['options'])}>  role = parent (or worker)  "
-             "(see docs/setup.md); with one machine only, delete or rename that field")
-    if m and m["name"] not in field["options"]:
+             f"add:  [machine]  name = <one of: {', '.join(field['options'])}>  (see docs/setup.md); with one machine "
+             "only, delete or rename that field")
+    if m and field and m["name"] not in field["options"]:
         fail(f'the Project\'s "{field["name"]}" field has no option "{m["name"]}" ([machine] name)',
              f"add it in the Project's settings ({b.get('url', '')}), or fix the name in {home(CONFIG)}; "
              f"options: {', '.join(field['options']) or 'none'}")
     return m
 
 
-def parent_only(command):
-    """Stop a command that belongs to the parent on a worker."""
-    if not is_parent():
-        fail(f"`{command}` works on the parent machine only, and this one is a worker ([machine] role)",
-             "run it on the parent machine")
-
-
 def named_machine(name):
-    """A --machine value as an option of the Runs on field, or stop: before anything changes."""
-    if not this_machine():
-        fail("--machine needs [machine], which this machine does not have",
-             f"it is for several machines on one board: set it in {home(CONFIG)} (see docs/setup.md)")
+    """A --machine value as an option of the Runs on field ("" for `any`), or stop: before anything changes."""
+    if not this_machine() or not board().get("runs_on"):
+        fail(f"--machine needs [machine] and the Project's {MACHINE_FIELD} field, which this board does not have",
+             "they are for several machines on one board (see docs/setup.md)")
     options = board()["runs_on"]["options"]
+    if name.strip().lower() == "any":
+        return ""
     if name.strip().lower() not in options:
-        fail(f"--machine {name}: the Project's {MACHINE_FIELD} field has no such option", f"options: {', '.join(options)}", 2)
+        fail(f"--machine {name}: the Project's {MACHINE_FIELD} field has no such option",
+             f"options: {', '.join(options)}, or any (the parent chooses)", 2)
     return name.strip().lower()
 
 
@@ -1673,7 +1720,7 @@ ITEMS_RUNS_ON = """
     runs_on: fieldValueByName(name: "@Runs on") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"""
 # one card by its id, as it is right after a write (card_now); the list of ITEMS_QUERY may be a moment behind
 CARD_QUERY = """query($id: ID!) { node(id: $id) { ... on ProjectV2Item { isArchived
-    status: fieldValueByName(name: "@Status") { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt } }@runs_on } } }"""
+    status: fieldValueByName(name: "@Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }@runs_on } } }"""
 
 
 def graphql(query, **variables):
@@ -1779,16 +1826,15 @@ def runs_on_query(b):
 
 
 def card_now(t):
-    """The card's Status and machine as GitHub has them now, read by its id: {status, status_at (when it was last
-    written), runs_on}, or {} when it is off the board."""
+    """The card's Status and machine as GitHub has them now, read by its id: {status, runs_on (None: the Project has no
+    such field)}, or {} when it is off the board."""
     b = board()
     query = CARD_QUERY.replace('"@Status"', json.dumps(b["names"]["Status"])).replace("@runs_on", runs_on_query(b))
     node = graphql(query, id=t["item"])["node"]
     if not node or node.get("isArchived"):
         return {}
     return {"status": canonical((node.get("status") or {}).get("name")),
-            "status_at": (node.get("status") or {}).get("updatedAt") or "",
-            "runs_on": (node.get("runs_on") or {}).get("name") or ""}
+            "runs_on": (node.get("runs_on") or {}).get("name") or "" if b.get("runs_on") else None}
 
 
 def fetch_items(include_done, saved_ok=False):
@@ -1877,7 +1923,8 @@ def tasks(include_done=False, max_age=0):
              "fetched": fetched,
              "closed": content.get("state") == "CLOSED",
              "status": canonical(value("status")), "repo": value("repo"), "agent": value("agent"),
-             "base": value("base"), "review": value("review"), "runs_on": value("runs_on"), "url": content.get("url", ""),
+             "base": value("base"), "review": value("review"), "url": content.get("url", ""),
+             "runs_on": value("runs_on") if "runs_on" in item else None,  # None: the Project has no such field (mine)
              "blockers": [{"ref": f"#{n['number']}" if n["repository"]["nameWithOwner"].lower() == issues.lower()
                            else f"{n['repository']['nameWithOwner']}#{n['number']}",
                            "number": str(n["number"]), "title": n.get("title", ""), "state": n.get("state", ""),
@@ -1907,7 +1954,7 @@ def tasks(include_done=False, max_age=0):
     held = agent_limits() if any(t["status"] == READY for t in result) and limit_resume() else {}
     for t in result:
         agent = t["agent"] or config()["runner"]["agent"] if t["status"] == READY else ""
-        if agent in held and mine(t):  # another machine has its own limits
+        if agent in held and (mine(t) or not t["runs_on"]):  # another machine has its own limits
             t["waits_for"] = ", ".join(filter(None, [t["waits_for"],
                                                      f"usage limit of {agent} (until {shown_time(held[agent])})"]))
     # the card changed last first, as on the board: what just moved is at the top of its column
@@ -1930,6 +1977,7 @@ def archive_overflow():
     archived = []
     for t in done[:max(len(cards) - MAX_CARDS, 0)]:
         try:
+            must_lead()
             graphql(ARCHIVE_ITEM, project=board()["id"], item=t["item"])  # 1 point: `gh project item-archive` costs more
         except RuntimeError as e:
             raise RuntimeError(f"{e} (archived before it: {', '.join('#' + i for i in archived) or 'none'})")
@@ -2056,10 +2104,7 @@ $m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShe
 def notify(e):
     """Show the event if [notify] events lists it: on this machine (herdr, else macOS, Windows or notify-send; none
     of them when the run's own display shows it), and on the phone too when [notify] ntfy is set.
-    Fire and forget: a missing or hanging notifier must never cost the run or the command that wrote the event.
-    A worker shows only its own updates: the parent is where the person is, and holds the key of the phone's buttons."""
-    if e["event"] != "update" and not is_parent():
-        return
+    Fire and forget: a missing or hanging notifier must never cost the run or the command that wrote the event."""
     try:
         wanted = {x.strip().lower() for x in config()["notify"].get("events", "").split(",") if x.strip()}
     except configparser.Error:
@@ -2442,6 +2487,8 @@ def seconds_since(stamp):
 
 
 def alive(t):
+    if t.get("held"):
+        return False  # not started yet: another machine may still work on the card (claim_run)
     if not t.get("pid"):
         if not t.get("started"):
             return False  # no run of this task on this machine
@@ -3506,13 +3553,15 @@ def ensure_worktree(t):
     return wt
 
 
-def launch(t):
-    """Start `task _run <number>` in the task's display, or as a background process (start_run)."""
+def launch(t, claimed=False):
+    """Start `task _run <number>` in the task's display, or as a background process (start_run); returns what start_run
+    does. claimed: the card is In progress and this machine's already (go_on_held): only the run is left to start."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", t.get("repo") or ""):
         raise RuntimeError('the card has no valid "Target repo" (owner/name)')
     t["branch"] = t.get("branch") or f"task/{t['id']}"
     t["agent"] = t.get("agent") or config()["runner"]["agent"]
     t.update(dict.fromkeys(RUN_FRESH, ""))  # of the last run (tasks() reads them in), which is over
+    t["held"] = "yes" if claimed else ""  # until the run is on its way it stays in this machine's answer
     if not config().has_option("agents", t["agent"]):  # a typo on one card must not stop the others
         raise RuntimeError(f'unknown agent "{t["agent"]}" on the card')
     for key in ("reviewer", "replanner"):  # found now, not after the agent's work
@@ -3568,84 +3617,51 @@ def launch(t):
         f.unlink(missing_ok=True)
     if passed_over:
         tell_fallback(t, wanted, passed_over)
-    start_run(t, IN_PROGRESS)
-
-
-class Elsewhere(Exception):
-    """The card is not this machine's to start: it was moved, or given to another machine, since the board was read."""
-
-
-def confirm_start(t, before, moved=False):
-    """With several machines: whether the card is still this machine's, read from GitHub just before its move to In
-    progress and again just after it (moved), before the agent starts. Whoever changes the card's machine writes it
-    and then reads the Status, so one of the two sees the other's write (multi-machine.md). Raises Elsewhere when it
-    is not, with the card back in `before`. NetTimeout when it cannot be read: nobody knows, so the next check of the
-    board decides, and no agent starts."""
-    if not machine_config():
-        return
-    try:
-        card = card_now(t)
-    except RuntimeError as e:
-        raise NetTimeout(f"cannot tell whether it is still this machine's: {e}") from None
-    if card and mine(card) and (moved or card["status"] == before):
-        if moved and not card["runs_on"]:  # the parent's: from now on the card says who runs it
-            with contextlib.suppress(RuntimeError):  # empty means the parent anyway
-                set_runs_on(t, machine_config()["name"])
-        return
-    why = "is off the board" if not card else f"runs on {card['runs_on'] or 'the parent'} now" if not mine(card) \
-        else f"is {card['status']} now"
-    if moved:
-        # no `started`: alive() would take it for a run on its way. The stage stays, so the next start here still
-        # passes on the comments this one read (never_ran)
-        close_display(t)
-        t.update(started="", resumed_at="", pid="", display="", workspace="", tab="", limit_until="")
-        save_run(t)
-        if card:
-            try:
-                set_status(t, before, reason=f"it {why}: not started here")
-            except RuntimeError as e:
-                why += f" (it could not be put back to {before}: {e})"
-    raise Elsewhere(why)
-
-
-def gone_elsewhere(t):
-    """Why a card whose start failed here must be left alone: another machine's now, or nobody can tell (the next check
-    reads it). "" when it is still this machine's, and always with one machine."""
-    if not machine_config():
-        return ""
-    try:
-        card = card_now(t)
-    except RuntimeError as e:
-        return f"cannot tell whether it is still this machine's: {e}"
-    return f"it runs on {card['runs_on'] or 'the parent'} now" if card and not mine(card) else ""
+    return start_run(t, "" if claimed else IN_PROGRESS)
 
 
 def start_run(t, status=""):
     """Start `task _run <number>` in the task's display (in place of the run's last tab there), or as a background
     process: for launch, and for relaunch when a run is resumed. status: the card's new Status, set once the run
-    record is saved and before the run begins (launch); the card of a resumed run stays where it is."""
+    record is saved and before the run begins (launch); the card of a resumed run stays where it is.
+    Returns "" once it is on its way. With several machines, a card that another one still works on is moved but not
+    started: its name (claim_run); Elsewhere when the card is not this machine's to start."""
     cmd = [sys.executable, str(BIN), "_run", t["id"]]  # alive() and task-rs know a run by this command
     wt = Path(t["worktree"])
     # with [sandbox] on, your shell, its prompt, and the run itself stay out of the worktree: a git-aware prompt (or
     # gh) there would run git as you on the config the agent can write
     here = wt if sandbox_mode() == "off" else DATA
     before = t.get("status")
-    if status:
-        confirm_start(t, before)
+    if status and machine_config():  # the board was read a while ago
+        try:
+            card = card_now(t)
+        except RuntimeError as e:
+            raise NetTimeout(f"cannot tell whether it is still this machine's: {e}") from None
+        if why := not_here(card, before):
+            raise Elsewhere(why)
     close_display(load_run(t["id"]))  # a re-run replaces this task's old tab or workspace, never anyone else's
     t["display"], t["workspace"], t["tab"] = "", "", ""
     display, begin = display_for(t), None  # begin stays None in a display that only shows the log
     if display:
         begin = display.open(t, read_asked(t), here, cmd)
         t["display"] = display.name if t["workspace"] else ""
+    if not status:
+        t["held"] = ""
     save_run(t)  # saved before the run starts: the run reads it, then records its pid
     if status:
         set_status(t, status)
-        confirm_start(t, before, moved=True)
+        if machine_config():
+            if on := claim_run(t, before):
+                close_display(t)  # opened again when it really starts
+                t["display"] = t["workspace"] = t["tab"] = ""
+                save_run(t)
+                return on
+            save_run(t)
     if begin:
         begin()
     else:
         start_logged(cmd, here, t["log"])
+    return ""
 
 
 def start_logged(cmd, cwd, log_path, keep=()):
@@ -3907,9 +3923,10 @@ def limit_relaunch(t):
     save_run(t)
     emit(t, "resumed", stage=t["stage"], reason=why)
     try:
-        start_run(t, IN_PROGRESS if t.get("status") != IN_PROGRESS else "")
+        return start_run(t, IN_PROGRESS if t.get("status") != IN_PROGRESS else "")
     except BaseException:  # sync blocks it for the human: limit_until is gone, so it is not tried again
-        t.update(resume_stage="", resume_why="", resumed_at="")
+        if not t.get("held"):  # else the next check starts it (go_on_held)
+            t.update(resume_stage="", resume_why="", resumed_at="")
         save_run(t)
         raise
 
@@ -3926,14 +3943,19 @@ def limit_resumed(t):
         why = resumable(run_, counted=False)
         if not why:
             try:
-                limit_relaunch(run_)
+                if t["status"] == IN_PROGRESS and (on := still_on(t["id"]) or claim_run(run_)):
+                    return [f"machine: task {t['id']} goes on here once {on} is done with it"]
+                on = limit_relaunch(run_)
                 t["status"] = IN_PROGRESS
+                if on:
+                    return [f"machine: task {t['id']} goes on here once {on} is done with it"]
                 return [f"resumed: task {t['id']} at {run_['stage']} (the usage limit of {agent} reset)"]
             except Elsewhere as e:
                 return [f"skipped: task {t['id']} {e}"]
             except (RuntimeError, OSError, ValueError) as e:  # blocked below, as a failed start
                 if isinstance(e, NetTimeout) and machine_config():  # nobody knows whose card it is: the next check
-                    save_run({**run_, "limit_until": t["limit_until"], "pid": t.get("pid", "")})  # as it was before
+                    if not run_.get("held"):
+                        save_run({**run_, "limit_until": t["limit_until"], "pid": t.get("pid", "")})  # as it was before
                     return [f"error: task {t['id']} not resumed, no answer from GitHub: {e}"]
                 why = f"could not resume it: {str(e)[:300]}"
         run_.update(limit_until="", stage="")
@@ -6287,6 +6309,7 @@ def cmd_run(a):
         signal.signal(s, interrupted)
     try:
         run_task(t, say)
+        tell_machines()
     except Interrupted as e:
         stopped(e.args[0])
     except KeyboardInterrupt:  # Ctrl-C outside the agent (agent_process has its own): never resumed
@@ -6376,7 +6399,18 @@ def run_task(t, say):
             write_atomic(finish_file(t), json.dumps({"code": code, "review": review, "blocked": review_blocked,
                                                      "verdict": record["review_verdict"]}))
         set_stage(t, "finishing")
-        if not take_own_card(t, say):
+        try:
+            own = take_own_card(t, say)
+        except RuntimeError as e:
+            if not machine_config():
+                raise
+            # nobody knows whose card it is, so nothing is said of it: the stage stays, and the machine whose card it
+            # is goes on from there at its next check (relaunch), or lets it go (let_go)
+            say(f"== cannot tell whether the card is still this machine's: {e}; the next check of the board goes on from here")
+            record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
+                        "status": "cut short"}, say)
+            return
+        if not own:
             set_stage(t, "")
             record_run({**record, **resume_record(t), "finished": now(), "seconds": round(time.time() - began),
                         "status": "given away"}, say)
@@ -6392,7 +6426,11 @@ def run_task(t, say):
                                     else "agent" if AgentReport(report).blocked else "no changes")
         if status == BLOCKED and not review_blocked:  # the agent's own Blocked, not one task-hub gave
             try:
-                record["replan"] = run_replan(t, report, say, record["usage"])
+                if why := claim_beside(t):
+                    record["replan"] = "skipped"
+                    say(f"== replanner: skipped, {why}")
+                else:
+                    record["replan"] = run_replan(t, report, say, record["usage"])
             except RuntimeError as e:  # the run itself is already on GitHub
                 record["replan"] = "failed"
                 say(f"== replanner failed: {e}")
@@ -6447,16 +6485,17 @@ def take_card(t):
 def take_own_card(t, say):
     """take_card for a run about to push, report and move its card: False when the card went to another machine
     meanwhile. Then this run does none of that, and its work stays in its worktree; the Issue says where, once. A card
-    that left the open columns went to no machine: its work is delivered, as with one machine."""
+    that left the open columns, or names no machine any more, went to no machine: its work is delivered, as with one
+    machine."""
     take_card(t)
-    if not t["item"] or mine(t):
+    if not t["item"] or not t["runs_on"] or mine(t):
         return True
     me, wt = machine_config()["name"], home(t["worktree"])
-    say(f"== the card runs on {t['runs_on'] or 'the parent'} now, not on {me}: nothing is pushed, and the card stays as it is")
+    say(f"== the card runs on {t['runs_on']} now, not on {me}: nothing is pushed, and the card stays as it is")
     say(f"== what this run did is kept in {wt}")
     try:
         comment(t, f"{RUNS_ON_MARK}\n\n## {MACHINE_FIELD}\n\nThe run on {me} ended after the card went to "
-                   f"{t['runs_on'] or 'the parent machine'}. It pushed nothing and did not move the card. What it did is "
+                   f"{t['runs_on']}. It pushed nothing and did not move the card. What it did is "
                    f"kept in {wt} on {me}.")
     except RuntimeError as e:  # never raised: the caller would block the other machine's card for it
         say(f"== could not say so on the Issue: {e}")
@@ -7061,8 +7100,8 @@ def local_ci_config(m):
 
 
 def read_queue():
-    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci, moved}; none when
-    the file is missing. moved: when another machine's card last changed its Status before it was approved. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
+    """The queue's entries: {id, repo, pr, queued, step, since, fixed, ci_wait, rerun, no_runner, local_ci}; none when the file
+    is missing. rerun: {sha, checks: [{name, link}]}, the commit whose failed checks the queue ran again, and those
     checks. no_runner: the cancelled checks that never got a runner (no_runner_of). local_ci: this machine's own test
     of a commit (local_ci)."""
     q = read_json(MERGE_QUEUE).get("queue")
@@ -7177,6 +7216,9 @@ def merge_worktree(t, head):
 
 def merge_block(t, e, reason):
     """The queue stops for this card: why, on the Issue and the card. The next PR of its repo goes on."""
+    if gone := approval_gone(t, e):  # sent back meanwhile, say: another machine may run it already
+        return gone
+    must_lead()
     comment(t, f"{MERGE_MARK}\n\n## Merge queue\n\nBlocked: {reason}\n\nPR: {e['pr']}\n\n"
                f"Fix it, then run `task merge {t['id']}` to queue it again.")
     set_status(t, BLOCKED, reason=f"merge queue: {reason}")
@@ -7188,6 +7230,7 @@ def close_merged(t, pull=None):
     """Its PR was merged: close the Issue (GitHub's "Closes ..." works only for PRs into the default branch, and can
     miss even those), move the card to Done, delete its branch on GitHub, clean up. pull: the merged PR (REST's
     shape), when the caller has it."""
+    must_lead()
     gh("issue", "close", t["id"], "--repo", board()["issues"])
     to_team(t, "the close", lambda team, n: team.close(n))  # GitHub did not close it either
     set_status(t, DONE)
@@ -7262,11 +7305,8 @@ def merge_step(t, e, column, settings):
         return f"left the queue ({t['status'] if t else 'no longer open'})"
     if t["running"]:
         return f"waiting for its run ({t.get('stage') or 'starting'})"
-    # sent back and redone on its own machine, whose `task send-back` cannot reach this queue: In review both times when
-    # the board has no wait for merge column, but nobody approved what the PR has now
-    if column == IN_REVIEW and ("moved" in e or not mine(t)) and card_now(t).get("status_at") != e.get("moved"):
-        queue_drop(e["id"])
-        return f"left the queue (moved since it was approved); `task merge {t['id']}` approves it as it is now"
+    if on := still_on(t["id"]):  # moved to wait for merge on GitHub while another machine runs it
+        return f"waiting for its run on {on}"
     pr = pr_view(e["pr"])
     if pr["state"] == "MERGED":  # merged by hand: the merge watch moves the card to Done
         queue_drop(e["id"])
@@ -7285,8 +7325,24 @@ def merge_step(t, e, column, settings):
     return line
 
 
+def approval_gone(t, e):
+    """With several machines, just before the queue changes the PR or the card: whether the card left wait for merge since this
+    check read the board (`task merge --cancel` or `task send-back` on another machine, which cannot reach the queue
+    here). Then the PR leaves the queue; returns the line that says so, else "". RuntimeError when nobody can tell."""
+    if not several_machines():
+        return ""
+    card = card_now(t)
+    if card.get("status") == WAIT_FOR_MERGE:
+        return ""
+    queue_drop(e["id"])
+    t["status"] = card.get("status") or t["status"]
+    return f"left the queue ({card.get('status') or 'off the board'})"
+
+
 def merge_update(t, e, pr, settings):
     """Merge the PR's base into its branch, a real merge commit; push it, or start the conflict fix."""
+    if gone := approval_gone(t, e):
+        return gone
     head, base = pr["headRefName"], pr["baseRefName"]
     wt = merge_worktree(t, head)
     base_sha = git_out(wt, "rev-parse", f"origin/{base}")
@@ -7296,6 +7352,7 @@ def merge_update(t, e, pr, settings):
         if git_out(wt, "rev-parse", "HEAD") == git_out(wt, "rev-parse", f"origin/{head}"):
             queue_set(e, step="ci", since=now())  # up to date already: its checks are the ones to wait for
             return merge_ci(t, e, pr, settings)
+        must_lead()
         failed = push_failed(wt, head)
         if failed:  # the merge commit stays in the worktree, never reset away: queued again, it is pushed then
             return merge_block(t, e, failed)
@@ -7312,7 +7369,8 @@ def merge_update(t, e, pr, settings):
     with launch_lock(t["id"]) as mine:
         if not mine or alive(load_run(t["id"])):
             return "its run is starting in another task-hub"
-        launch_fix(t, base, head)
+        if why := launch_fix(t, base, head):
+            return f"{files} conflict with {base}; no conflict fix yet: {why}"
     queue_set(e, step="update", fixed=base_sha)
     emit(t, "conflict-fix", pr=e["pr"], reason=f"{files} conflict with {base}; {t['agent']} is resolving them")
     return f"{files} conflict with {base}; started the conflict fix (`task log {t['id']}`)"
@@ -7397,6 +7455,9 @@ def merge_ci(t, e, pr, settings):
     # required, and GitHub merges an UNSTABLE PR. tested: every check passed but the one tested on this machine
     if state in MERGE_READY or (state == "UNSTABLE" and (settings["required"] or tested)):
         # only the commit whose checks passed: a push since then waits for its own
+        if gone := approval_gone(t, e):
+            return gone
+        must_lead()
         try:
             gh("pr", "merge", e["pr"], "--merge", "--match-head-commit", pr["headRefOid"])
         except RuntimeError as err:
@@ -7460,6 +7521,7 @@ def ran_again(x, keys, ids):
 
 def merge_rerun(repo, ids):
     """Run the failed (and cancelled) jobs of these Actions runs again; "" when GitHub took them all, else why not."""
+    must_lead()
     for run_id in ids:
         try:
             r = run(GH, "run", "rerun", run_id, "--failed", "--repo", repo, timeout=NET_SECONDS)
@@ -8319,6 +8381,7 @@ def revert_merge(w, failed):
     revert_pr, why = (found[0]["url"], "") if found else ("", "")
     if not revert_pr:
         repo_dir = ensure_clone(repo)  # fetches
+        must_lead()
         if run("git", "-C", repo_dir, "rev-parse", "-q", "--verify", f"origin/{branch}").returncode != 0:
             why = push_revert(repo_dir, base, sha, branch)
         if not why:
@@ -8333,6 +8396,7 @@ def revert_merge(w, failed):
             body.unlink(missing_ok=True)
     t = {"id": w["id"], "title": w.get("title", ""), "repo": repo}
     done = f"Opened the revert PR {revert_pr}." if revert_pr else f"Could not open a revert PR: {why}. Revert it by hand."
+    must_lead()
     comment(t, f"{MERGE_MARK}\n\n## Merge queue\n\nThe CI of `{base}` failed after the queue merged {w['pr']} "
                f"(merge commit {sha}), and had not failed before it:\n\n{runs}\n\n{done}\n\n"
                f"The merge queue of {repo} is paused until `{base}` is green again or you run "
@@ -8384,7 +8448,8 @@ def watch_conflict(t, pull, settings):
         with launch_lock(t["id"]) as mine:
             if not mine or alive(load_run(t["id"])):
                 return lines
-            launch_fix(t, base, head)
+            if why := launch_fix(t, base, head):
+                return [*lines, f"merge: task {t['id']}: no conflict fix yet: {why}"]
         emit(t, "conflict-fix", pr=t["pr"], sha=sha, reason=f"{t['agent']} is resolving the conflicts with {base}")
         lines.append(f"merge: task {t['id']}: started the conflict fix (`task log {t['id']}`)")
     return lines
@@ -8392,7 +8457,9 @@ def watch_conflict(t, pull, settings):
 
 def launch_fix(t, base, head):
     """Start `task _fix <number> <base>` in the background: the agent resolves the conflicts of base with the PR's
-    branch in the task's worktree. The card stays where it is; `task list` shows the run's stage."""
+    branch in the task's worktree. The card stays where it is; `task list` shows the run's stage. Returns "", or why
+    another machine's work on the card keeps it from starting."""
+    must_lead()
     t["agent"] = t.get("agent") or config()["runner"]["agent"]
     if not config().has_option("agents", t["agent"]):
         raise RuntimeError(f'unknown agent "{t["agent"]}" on the card')
@@ -8404,11 +8471,23 @@ def launch_fix(t, base, head):
     LOGS.mkdir(parents=True, exist_ok=True)
     # `started` stays the last run's: a re-run's prompt gets the comments since then, the review of the PR included
     t.update(worktree=str(wt), branch=head, log=str(LOGS / f"{t['id']}.log"), pid="", stage="conflict-fix",
-             stopping="")  # "yes" from a run stopped earlier: `task stop` would take the fix as stopping already
+             stopping="",  # "yes" from a run stopped earlier: `task stop` would take the fix as stopping already
+             held="yes" if machine_config() else "")
     save_run(t)  # before it starts: the run reads it
+    try:
+        why = claim_beside(t)
+        t["held"] = ""
+    finally:
+        if t["held"] or why:  # not told apart, or not to be: no fix is on its way
+            t.update(held="", stage="")
+            save_run(t)
+    if why:
+        tell_machines()
+        return why
     t["pid"] = str(start_logged([sys.executable, str(BIN), "_fix", t["id"], base],
                                    wt if sandbox_mode() == "off" else DATA, t["log"]).pid)
     save_run(t)  # alive() at once (the fix writes the same pid when it begins)
+    return ""
 
 
 def build_fix_prompt(t, base, conflicted):
@@ -8425,7 +8504,7 @@ def cmd_fix(a):
     t = {"id": a["id"], **load_run(a["id"])}
     # started from a shell without job control (`task watch &` in a script), it would ignore SIGINT: `task stop` sends it
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    t["pid"] = str(os.getpid())
+    t.update(pid=str(os.getpid()), held="")
     save_run(t)
     log = None if os.environ.get("TASK_RUN_LOGGED") else open(t["log"], "a")
 
@@ -8467,14 +8546,15 @@ def cmd_fix(a):
     posted = yields = False
     try:
         take_card(t)
-        yields = not mine(t) and t.get("status") in (READY, IN_PROGRESS)  # its own machine redoes it: not to be moved
+        # not to be moved: another machine is the parent, or the card was sent back meanwhile and its machine redoes it
+        yields = not leading() or not mine(t) and t.get("status") in (READY, IN_PROGRESS)
         body, kept = fit_report(t, parsed, render)
         if kept:
             say(f"== the report is too long for a comment: cut there, the whole of it is in {home(kept)}")
         comment(t, body)
         posted = True
         if reason and yields:
-            say(f"== the card is {t['status']} again on {t['runs_on'] or 'the parent'}: it stays there")
+            say(f"== the card stays {t.get('status')}")
         elif reason:
             set_status(t, BLOCKED, reason=f"merge queue: {reason}")
         else:
@@ -8486,19 +8566,15 @@ def cmd_fix(a):
             say(f"== the agent's report is kept in {home(keep_report(t, parsed.issue_comment()))}")
     shared_unlink(wt / REPORT_FILE)
     set_stage(t, "")
+    tell_machines()
     say(f"== task {t['id']}: conflict fix {'blocked' if reason else 'pushed'}.")
 
 
-def redone_elsewhere(t):
-    """Why a conflict fix must push nothing: its card's own machine cannot see the fix (it is the parent's), so the
-    card, sent back meanwhile, may run there now, on the same branch. "" when it does not, or nobody can tell."""
-    if not machine_config():
-        return ""
-    with contextlib.suppress(RuntimeError):
-        take_card(t)
-        if t["item"] and not mine(t) and t["status"] in (READY, IN_PROGRESS):
-            return f"the card is {t['status']} again on {t['runs_on'] or 'the parent'}, which works on the same branch"
-    return ""
+def lost_lead():
+    """Why a conflict fix must push nothing: this machine is not the parent any more, and the one that is may be fixing
+    the same branch. Asked just before the push, since a fix takes minutes. "" when it still is."""
+    machine_check()
+    return "" if leading() else "this machine is not the parent any more, or cannot tell"
 
 
 def fix_conflicts(t, wt, base, say):
@@ -8530,8 +8606,8 @@ def fix_conflicts(t, wt, base, say):
                                if re.search(CONFLICT_MARKER, (shared_read(wt / f) or b"").decode(errors="replace"))]
         if left:
             return f"conflict markers are left in {', '.join(dict.fromkeys(left))}", report, conflicted, False
-    if redone := redone_elsewhere(t):
-        return redone, report, conflicted, False
+    if lost := lost_lead():
+        return lost, report, conflicted, False
     git_shared(wt, "commit", "-q", "--no-edit", check=True)  # MERGE_HEAD: a commit with both parents
     failed = push_failed(wt, t["branch"])
     if failed:
@@ -8540,7 +8616,538 @@ def fix_conflicts(t, wt, base, say):
     return "", report, conflicted, False
 
 
-# ---------- several machines on one board: whose card it is (docs/architecture/designs/multi-machine.md) ----------
+# ---------- several machines on one board (docs/architecture/designs/multi-machine.md) ----------
+#
+# `Runs on` says which machine may try to start a card (mine); the machines' answers say whether it may really go on:
+# each machine writes the cards it works on into its answer and then reads the others', so of two that start one card
+# at the same moment at least one sees the other (claim_run). The parent is claimed the same way (machine_check).
+
+MACHINES_BODY = """Several machines run cards of one task-hub board. This Issue is where they find each other: please keep it.
+
+The shared settings, for all of them. A machine reads them when its `task watch` starts: stop every machine's watch \
+before you change them, then start them again.
+
+```ini
+parents = {name}
+```
+
+`parents`: the machine whose name comes first does what is done once per board (merges, triggers, assigning cards that \
+name no machine, ...).
+
+Each comment below is one machine's answer, which it rewrites itself.
+"""
+
+
+class NotWritten(RuntimeError):
+    """This machine's answer could not be written, so the others do not know what it was about to do."""
+
+
+def shared_settings(body):
+    """The shared settings of the machines' Issue: {parents: [names]}. ValueError says what does not read."""
+    found = [m[1] for line in body.splitlines() if (m := re.fullmatch(r"\s*parents\s*=([^;#]*)(?:[;#].*)?", line))]
+    if len(found) != 1:
+        raise ValueError(f"it needs one line `parents = <name>, <name>`, and has {len(found)}")
+    names = [x for x in re.split(r"[,\s]+", found[0].strip().lower()) if x]
+    bad = next((x for x in names if not re.fullmatch(MACHINE_NAME, x)), None)
+    if not names or bad or len(set(names)) < len(names):
+        raise ValueError(f"parents takes machine names, each once, with commas; got {found[0].strip()!r}")
+    return {"parents": names}
+
+
+def own_machine():
+    """This machine's record of its own answer (MACHINE): {id, name, beat, beat_at, leading, parent, comment,
+    published}. id: made once, so two machines with the same name in a copied config are told apart. beat: raised with
+    every write, so an idle machine's answer changes too. beat_at: when the last one was written, as this machine's
+    clock says. leading: what the answer claims; parent: that it claimed it and then saw no one else claim it.
+    published: the rest of what the answer says now, {} when that is not known."""
+    me, name = read_json(MACHINE), machine_config()["name"]
+    if not me.get("id"):
+        import uuid
+        me = {"id": uuid.uuid4().hex, "beat": 0}
+    if me.get("name") != name:  # renamed: it has to claim anew under the new name
+        me.update(name=name, parent=False, published={})
+    return me
+
+
+def save_machine(me):
+    write_atomic(MACHINE, json.dumps(me, indent=1))
+
+
+def answering(me):
+    """Whether this machine's last answer is young enough that no other machine may count it as gone yet."""
+    at = me.get("beat_at")
+    return isinstance(at, (int, float)) and 0 <= time.time() - at < ANSWER_SECONDS
+
+
+def known_machines():
+    """What this machine last read (MACHINES): {repo, issue, parents, seen, counted_at, told}. seen: {id: {answer,
+    same}}, each other machine's answer and how many checks in a row it stayed the same. told: the cards that name no
+    machine and that the person was told of."""
+    known, repo = read_json(MACHINES), board_config()[2]
+    if known.get("repo") != repo:
+        known = {"repo": repo}
+    for key, empty in (("parents", list), ("seen", dict), ("told", list)):
+        if not isinstance(known.get(key), empty):
+            known[key] = empty()
+    return known
+
+
+def others(known):
+    """The other machines that answer, as their answers say: the ones that count."""
+    return [x["answer"] for x in known["seen"].values() if x["same"] < NO_ANSWER_CHECKS]
+
+
+def machine_issue(known, search=False, make=True):
+    """The number of the machines' Issue, made by the first machine that looks for it. Of two made at the same moment
+    the older one counts, for both machines."""
+    if known.get("issue") and not search:
+        return known["issue"]
+    repo = known["repo"]
+
+    def found():
+        return sorted(i["number"] for i in gh_json(
+            "api", f"repos/{repo}/issues?labels={MACHINE_LABEL}&state=all&per_page=100")
+            if "pull_request" not in i and trusted((i.get("user") or {}).get("login")))
+    numbers = found()
+    if not numbers and not make:
+        raise RuntimeError(f"no machine has made the machines' Issue in {repo} yet; the first `task watch` does")
+    if not numbers:
+        gh("label", "create", MACHINE_LABEL, "--repo", repo, "--force", "--description",
+           "task-hub: the machines that share the board", "--color", "BFD4F2")
+        f = DATA / f"new-issue-{os.getpid()}.md"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(MACHINES_BODY.format(name=machine_config()["name"]))
+        try:
+            url = gh("issue", "create", "--repo", repo, "--title", "task-hub: the machines of this board",
+                     "--body-file", f, "--label", MACHINE_LABEL).strip().splitlines()[-1]
+        finally:
+            f.unlink(missing_ok=True)
+        made, numbers = int(url.rstrip("/").rsplit("/", 1)[-1]), found()
+        if not numbers:
+            raise RuntimeError(f"made the machines' Issue {url}, but GitHub does not list it yet")
+        if made != numbers[0]:
+            gh("issue", "close", made, "--repo", repo, "--comment", f"Another machine made #{numbers[0]} just before.")
+    known["issue"] = numbers[0]
+    return numbers[0]
+
+
+def read_settings(known, make=True):
+    """Read the shared settings into known; returns the lines about it. What does not read leaves the last ones that
+    did. RuntimeError when there never were any: then nobody knows who the parent is."""
+    try:
+        i = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known, search=True, make=make)}")
+        known.update(shared_settings(i.get("body") or ""))
+        return []
+    except (RuntimeError, ValueError) as e:
+        where = f"the shared settings (the body of {known['repo']}#{known.get('issue', '?')}) do not read: {e}"
+        if not known["parents"]:
+            raise RuntimeError(where) from None
+        return [f"error: machine: {where}; going on with parents = {', '.join(known['parents'])}"]
+
+
+def read_answers(known):
+    """Every machine's answer on the machines' Issue: {id: {..., comment: the comment's id}}. Only what a trusted
+    login wrote counts."""
+    rows, page = [], 1
+    try:
+        while True:
+            got = gh_json("api", f"repos/{known['repo']}/issues/{machine_issue(known)}/comments?per_page=100&page={page}")
+            rows += got
+            if len(got) < 100:
+                break
+            page += 1
+    except RuntimeError as e:
+        if re.search(r"\b(404|410)\b|Not Found", str(e)):
+            known.pop("issue", None)  # deleted: the next check looks for it again
+        raise
+    found = {}
+    for c in rows:
+        m = re.match(re.escape(MACHINE_MARK) + r"\s*(?:```json\s*)?(\{.*\})", c.get("body") or "", re.S)
+        if not m or not trusted((c.get("user") or {}).get("login")):
+            continue
+        with contextlib.suppress(ValueError):
+            a = json.loads(m[1])
+            if all(isinstance(a.get(k), str) and a[k] for k in ("id", "name")) and isinstance(a.get("beat"), int):
+                runs = a.get("runs") if isinstance(a.get("runs"), list) else []
+                parents = a.get("parents") if isinstance(a.get("parents"), list) else []
+                found[a["id"]] = {**a, "comment": c.get("id"), "parents": parents,
+                                  "runs": [r for r in runs if isinstance(r, dict) and r.get("id")]}
+    return found
+
+
+def note_answers(known, answers, me, count=False):
+    """Keep the others' answers just read. count: this is a check of `task watch`, so an answer that stayed the same
+    is one check nearer to counting as gone."""
+    since = time.time() - (known.get("counted_at") or 0)
+    count = count and not 0 <= since < COUNT_SECONDS
+    seen = {}
+    for id_, a in answers.items():
+        if id_ == me["id"]:
+            continue
+        last = known["seen"].get(id_)
+        same = last["same"] + count if last and last["answer"].get("beat") == a["beat"] else 0
+        seen[id_] = {"answer": a, "same": same}
+    known["seen"] = seen
+    if count:
+        known["counted_at"] = time.time()
+
+
+def own_runs():
+    """The cards this machine works on, for its answer: runs, conflict fixes and replanners, from its run records.
+    waits: the run has not begun, since another machine still works on the card (go_on_held)."""
+    runs = []
+    for f in sorted(RUNS.glob("*.json")) if RUNS.exists() else []:
+        r = load_run(f.stem)
+        if r.get("stage") and (r.get("held") or alive(r)):
+            runs.append({"id": f.stem, "stage": r["stage"], "started": r.get("started", ""),
+                         **({"waits": True} if r.get("held") not in (None, "", "yes") else {})})
+    return runs
+
+
+def runs_said(runs):
+    """What of own_runs makes a new answer worth writing when it changes."""
+    return [[r["id"], r["stage"], bool(r.get("waits"))] for r in runs]
+
+
+def write_answer(me, known, leads):
+    """Write this machine's answer; NotWritten when GitHub did not take it. leads: whether it claims to be the parent.
+    The caller holds MACHINE_LOCK. A machine that was silent for ANSWER_SECONDS may have been replaced meanwhile: it
+    is not the parent any more until machine_check says so again, and it looks first whether its comment is still its
+    own."""
+    try:
+        if not answering(me):
+            me["parent"] = False
+            save_machine(me)
+            note_answers(known, answers := read_answers(known), me)
+            if same_name(known):
+                raise RuntimeError(f"another machine is named {me['name']} too")
+            me["comment"] = (answers.get(me["id"]) or next(
+                (x["answer"] for x in known["seen"].values() if x["answer"]["name"] == me["name"]), {})).get("comment")
+        elif not leads and me.get("parent"):
+            me["parent"] = False
+            save_machine(me)  # before the answer says so: leading() here ends before another machine may begin
+        runs = own_runs()
+        me["beat"] = int(me.get("beat") or 0) + 1
+        at = time.time()  # before it is sent: the others see it later than this, never earlier
+        answer = {"name": me["name"], "id": me["id"], "leading": leads, "parents": known["parents"],
+                  "protocol": PROTOCOL, "beat": me["beat"], "runs": runs}
+        me["published"] = {}  # until GitHub said yes
+        save_machine(me)
+        body = f"{MACHINE_MARK}\n```json\n{json.dumps(answer)}\n```"
+        repo, made = f"repos/{known['repo']}/issues", None
+        if me.get("comment"):
+            try:
+                made = gh_json("api", f"{repo}/comments/{me['comment']}", "-X", "PATCH", "-f", f"body={body}")
+            except RuntimeError as e:
+                if not re.search(r"\b404\b|Not Found", str(e)):
+                    raise
+        if made is None:  # its first one, or someone deleted it
+            made = gh_json("api", f"{repo}/{machine_issue(known)}/comments", "-X", "POST", "-f", f"body={body}")
+    except (RuntimeError, OSError, ValueError) as e:
+        raise NotWritten(f"this machine's answer could not be written: {e}") from None
+    me.update(comment=made["id"], beat_at=at, leading=leads,
+              published={"parents": known["parents"], "runs": runs_said(runs)})
+    save_machine(me)
+
+
+def still_claims(me):
+    """Whether an answer written outside machine_check goes on claiming to be the parent: not after a silence, since
+    only machine_check looks afterwards who else claims it."""
+    return bool(me.get("leading")) and answering(me)
+
+
+def answer_due(me, known, leads):
+    """Whether the answer has to be written: it says something else than it should, or it is time for the next one."""
+    age = time.time() - (me.get("beat_at") or 0)
+    said = {"parents": known["parents"], "runs": runs_said(own_runs())}
+    return not answering(me) or leads != bool(me.get("leading")) or age >= BEAT_SECONDS \
+        or said["parents"] != (me.get("published") or {}).get("parents") \
+        or said != me.get("published") and age >= BEAT_CHANGE_SECONDS
+
+
+def same_name(known):
+    """Another machine that answers under this machine's name (a copied config), or None."""
+    return next((a for a in others(known) if a["name"] == machine_config()["name"]), None)
+
+
+def comes_first(name, parents, other):
+    """Of two machines that both claim to be the parent, whether the one named name keeps it: the first in the shared
+    settings; by name when they read different ones, so both decide the same."""
+    if parents == other["parents"] and {name, other["name"]} <= set(parents):
+        return parents.index(name) < parents.index(other["name"])
+    return name < other["name"]
+
+
+def machine_check(watching=False, restarted=False):
+    """With several machines, at the start of every check: read the others' answers, write this one's when it is due,
+    and settle who the parent is. Returns (why this machine must start, resume and block nothing now, or "", the lines
+    for the output). watching: a check of `task watch`; restarted: its first one, which reads the shared settings.
+
+    The parent is the first of `parents`. It claims it (leading: true in its answer), reads the answers again, and
+    begins only when no other machine that answers claims it too. When one does, the later of the two in `parents`
+    steps down, and the earlier waits until it has. A machine that stopped answering is not waited for, though its
+    comment still says `leading: true`: it stopped by itself before anyone could count it as gone (leading)."""
+    if not machine_config():
+        return "", []
+    with file_lock(MACHINE_LOCK, wait=True) as held:
+        if not held:
+            return "another task-hub on this machine is writing its answer", []
+        me, known = own_machine(), known_machines()
+        try:
+            why, lines = settle_parent(me, known, watching, restarted)
+        except (RuntimeError, OSError) as e:  # what it knew still counts, for as long as leading() says
+            why, lines = f"the other machines cannot be asked: {e}", []
+        save_machine(me)
+        write_cache(MACHINES, json.dumps(known, indent=1))
+    return why, lines + ([f"error: machine: {why}; no card is started or resumed here meanwhile"] if why else [])
+
+
+def settle_parent(me, known, watching, restarted):
+    """machine_check under its lock. Changes me and known; RuntimeError when GitHub cannot be asked."""
+    name, lines = me["name"], []
+    if restarted or not known["parents"]:
+        lines += read_settings(known)
+    answers = read_answers(known)
+    if (answers.get(me["id"]) or {}).get("beat", 0) > int(me.get("beat") or 0):
+        # someone else writes this machine's answer: its files were copied to another machine, the id with them. A new
+        # id makes them two machines with one name, which same_name stops
+        import uuid
+        me.update(id=uuid.uuid4().hex, beat=0, beat_at=0, parent=False, published={}, comment=None)
+    note_answers(known, answers, me, count=watching)
+    me["comment"] = (answers.get(me["id"]) or {}).get("comment") or me.get("comment")
+    rivals = [a for a in others(known) if a.get("leading") is True]
+    why = ""
+    if same_name(known):  # it does not answer either: the one that was there first goes on
+        why = f"another machine is named {name} too ([machine] name in {home(CONFIG)}); give each its own name. After " \
+              f"{home(MACHINE)} was removed, it is this machine's own earlier answer: wait {NO_ANSWER_CHECKS} checks"
+    elif not board().get("runs_on") and (set(known["parents"]) - {name} or others(known)):
+        why = f'several machines share this board, but the Project has no single-select field "{MACHINE_FIELD}": add ' \
+              "it, with one option per machine"
+    if why:
+        me["parent"] = False
+        return why, lines
+    first = known["parents"][0] == name
+    leads = first and all(comes_first(name, known["parents"], a) for a in rivals)
+    if answer_due(me, known, leads):
+        claimed = leads and bool(me.get("leading")) and answering(me)
+        write_answer(me, known, leads)
+        if leads and not claimed:  # write, then read: of two that claim it at once, at least one sees the other
+            note_answers(known, read_answers(known), me)
+            rivals = [a for a in others(known) if a.get("leading") is True]
+    me["parent"] = leads and not rivals and not same_name(known)
+    if first and rivals:
+        lines.append(f"error: machine: {rivals[0]['name']} is the parent too (its parents: "
+                     f"{', '.join(map(str, rivals[0]['parents']))}; here: {', '.join(known['parents'])}); "
+                     + (f"{name} waits until it has stepped down" if leads else f"{name} leaves it to that machine")
+                     + "; stop `task watch` on both, then start both again")
+    named = next((a for a in others(known) if a["name"] == known["parents"][0]), None)
+    if named and not rivals and named["parents"][:1] != [named["name"]]:  # it read other settings: nobody claims it
+        lines.append(f"error: machine: nobody is the parent: {named['name']} still goes by other shared settings (parents: "
+                     f"{', '.join(map(str, named['parents']))}); start its `task watch` again")
+    if not first and not rivals and known["parents"][0] not in {x["answer"]["name"] for x in known["seen"].values()}:
+        lines.append(f"error: machine: nobody is the parent: no machine named {known['parents'][0]} has answered yet "
+                     f"(parents: {', '.join(known['parents'])}); start its `task watch`, or correct parents in the "
+                     "machines' Issue (`task machine` shows it) and start `task watch` again")
+    parent = rivals[0] if rivals else None
+    if parent and not me["parent"] and parent.get("protocol") != PROTOCOL:
+        why = f"{parent['name']}, the parent, runs a task-hub that reads the cards differently (protocol " \
+              f"{parent.get('protocol')}, here {PROTOCOL}): `task update` on both"
+    return why, lines
+
+
+def still_on(tid, machines=None, begun=False):
+    """`linux (review)` when another machine that answers says it works on the card, else ""; from what this machine
+    last read, or from machines (ask_machines). begun: not when it only waits to (own_runs)."""
+    if not machine_config():
+        return ""
+    return next((f"{a['name']} ({r.get('stage') or 'starting'})" for a in (
+        others(known_machines()) if machines is None else machines) for r in a["runs"]
+                 if str(r["id"]) == str(tid) and not (begun and r.get("waits"))), "")
+
+
+def ask_machines(write=False):
+    """The other machines that answer, read from GitHub now. write: this machine's own answer first, with the cards it
+    works on as its run records are now (NotWritten when it cannot be): write, then read."""
+    with file_lock(MACHINE_LOCK, wait=True) as held:
+        if not held:
+            raise NotWritten("another task-hub on this machine is writing its answer")
+        me, known = own_machine(), known_machines()
+        if write:
+            write_answer(me, known, still_claims(me))
+        note_answers(known, read_answers(known), me)
+        write_cache(MACHINES, json.dumps(known, indent=1))
+        if same_name(known):
+            raise RuntimeError(f"another machine is named {me['name']} too")
+        return others(known)
+
+
+def tell_machines():
+    """Write this machine's answer now, when a run or a conflict fix ended or gave way: the next machine to work on
+    the card need not wait for the next check here. Never raises: that check writes it otherwise."""
+    if machine_config():
+        with contextlib.suppress(RuntimeError, OSError), file_lock(MACHINE_LOCK, wait=True) as held:
+            if held:
+                write_answer(me := own_machine(), known_machines(), still_claims(me))
+
+
+class Elsewhere(Exception):
+    """The card is not this machine's to start: it was moved, or given to another machine, since the board was read."""
+
+
+def claim_run(t, back=""):
+    """With several machines, just before a run of the card starts here: say so in this machine's answer, then read
+    the card and the others' answers. Whoever else starts it does the same, so at least one of the two sees the other,
+    whatever people change on the board meanwhile (multi-machine.md has the model). Returns "" to go on, or who still
+    works on the card: then the run stays said here, and the next check asks again (go_on_held).
+    Raises Elsewhere when the card is not this machine's any more, and NetTimeout when nobody can tell; no agent
+    starts then. back: the Status the card had, to give it back where nobody else runs it; "" leaves the Status."""
+    if not machine_config():
+        return ""
+    t["held"] = t.get("held") or "yes"
+    save_run(t)
+    try:
+        machines = ask_machines(write=True)
+        card = card_now(t)
+    except NotWritten as e:  # the others do not know of it: as if it never began
+        why = str(e)
+        if back:
+            try:
+                set_status(t, back, reason=f"not started: {why}")
+            except RuntimeError as x:  # still said here (held): the next check asks again
+                raise NetTimeout(f"{why}; {x}") from None
+        drop_start(t, new=bool(back))
+        raise NetTimeout(why) from None
+    except RuntimeError as e:
+        if not back:
+            drop_start(t, new=False)
+        raise NetTimeout(f"cannot tell whether another machine works on it: {e}") from None
+    on = still_on(t["id"], machines)
+    why = not_here(card, READY, IN_PROGRESS)
+    if not why:
+        t["held"] = on
+        if on:
+            save_run(t) if back else drop_start(t, new=False)
+        return on
+    drop_start(t, new=bool(back))
+    tell_machines()  # first: the machine it went to finds it free
+    if back and card and card["status"] == IN_PROGRESS and not on:
+        try:
+            set_status(t, back, reason=f"it {why}: not started here")
+        except RuntimeError as e:
+            why += f" (it could not be put back to {back}: {e})"
+    raise Elsewhere(why)
+
+
+def drop_start(t, new):
+    """The run that was about to start here does not. new: its start made its record anew. Then no `started` is left:
+    alive() would take it for a run on its way (one that waited for a usage limit keeps it: it began long ago). The
+    stage stays, so the next start here still passes on the comments this one read (never_ran)."""
+    t["held"] = ""
+    if new:
+        close_display(t)
+        t.update(resumed_at="", pid="", display="", workspace="", tab="", **({} if t.get("resume_stage") else {"started": ""}))
+    save_run(t)
+
+
+def claim_beside(t):
+    """claim_run for what works on a card that is not In progress: the merge queue's conflict fix and the replanner.
+    Returns why it must not begin, or "". Its record already names it (stage), so it is in this machine's answer; the
+    card must not be about to run, nor another machine be on it. RuntimeError when nobody can tell."""
+    if not machine_config():
+        return ""
+    on = still_on(t["id"], ask_machines(write=True))
+    card = card_now(t) if t.get("item") else {}
+    return f"{on} works on the card" if on else f"the card is {card['status']} again" \
+        if card.get("status") in (READY, IN_PROGRESS) else ""
+
+
+def gone_elsewhere(t):
+    """Why a card whose start failed here must be left alone: another machine's now, or nobody can tell (the next check
+    reads it). "" when it is still this machine's, and always with one machine."""
+    if not machine_config():
+        return ""
+    try:
+        card = card_now(t)
+    except RuntimeError as e:
+        return f"cannot tell whether it is still this machine's: {e}"
+    return f"it runs on {card['runs_on'] or 'no machine'} now" if card and not mine(card) else ""
+
+
+def go_on_held(t):
+    """The run of an In progress card that another machine still worked on when it was to start here (claim_run): ask
+    again, and start it now when that machine is done. Returns its lines."""
+    with launch_lock(t["id"]) as lock:
+        run_ = {**t, **load_run(t["id"])}
+        if not lock or not run_.get("held"):
+            return []  # another task-hub on this machine is starting it
+        limit = bool(run_.get("resume_stage"))  # it was to go on after a usage limit
+        if t["status"] != IN_PROGRESS or not limit and run_.get("stage") != "preparing":
+            t["held"] = ""
+            drop_start(run_, new=limit or run_.get("stage") == "preparing")  # someone moved the card, or a resume was cut short right here: as without the start
+            return []
+        try:
+            if on := claim_run(run_, BLOCKED if limit else READY):
+                return [f"machine: task {t['id']} starts here once {on} is done with it"]
+            if limit:
+                run_["resumed_at"] = now()
+                start_run(run_)
+            else:  # anew: the branch, the Goal and the comments may have changed since
+                launch(run_, claimed=True)
+        except Elsewhere as e:
+            t["status"] = run_["status"]
+            return [f"skipped: task {t['id']} {e}"]
+        except NetTimeout as e:
+            t["status"] = run_["status"]
+            if limit and not run_.get("held"):  # back in Blocked: the limit has reset, so the next check tries again
+                save_run({**run_, "limit_until": clock().isoformat(), "resume_stage": "", "resume_why": ""})
+            return [f"error: task {t['id']} not started, no answer from GitHub: {e}"]
+        except (RuntimeError, OSError, ValueError) as e:
+            drop_start(run_, new=True)
+            if gone := gone_elsewhere(t):  # while it was prepared here: not this machine's to block
+                return [f"error: task {t['id']} could not start here: {e} ({gone})"]
+            report_comment(t, blocked=f"could not start: {str(e)[:300]}")
+            set_status(t, BLOCKED, reason=f"could not start: {str(e)[:300]}")
+            return [f"error: task {t['id']} could not start: {e}"]
+    return [f"machine: task {t['id']} started here: no other machine works on it any more"]
+
+
+def take_unassigned(t):
+    """The parent gives a Ready card that names no machine to itself, just before it starts it. Read before (a person
+    may have chosen a machine meanwhile) and after. Raises Elsewhere when the card is not this machine's to start
+    then, NetTimeout when nobody can tell."""
+    try:
+        card = card_now(t)
+        if card.get("runs_on") == "" and card["status"] == READY:
+            must_lead()
+            set_runs_on(t, machine_config()["name"])
+            card = card_now(t)
+    except RuntimeError as e:
+        raise NetTimeout(f"cannot tell whether it is still this machine's: {e}") from None
+    if why := not_here(card, READY):
+        raise Elsewhere(why)
+    t["runs_on"] = card["runs_on"]
+
+
+def not_here(card, *statuses):
+    """Why a card as card_now read it is not this machine's to start (it has to be in one of statuses); "" when it is."""
+    return "is off the board" if not card else f"runs on {card['runs_on']} now" if card["runs_on"] and not mine(card) \
+        else f"is {card['status']} now" if card["status"] not in statuses else \
+        "" if mine(card) else "names no machine now"
+
+
+def name_own_run(t):
+    """An In progress card that names no machine, but whose run is this machine's (it began before the field was there,
+    or a person cleared the field): the card says so from now on. The same for one that waits for a usage limit here.
+    Not one whose run here is over (no stage): someone else moved it to In progress since."""
+    if t.get("runs_on") != "" or not (t["running"] or t.get("stage")) or still_on(t["id"]) or not (
+            t["status"] == IN_PROGRESS or t["status"] == BLOCKED and t.get("limit_until")):
+        return []
+    card = card_now(t)
+    if card.get("runs_on") != "" or card["status"] != t["status"]:
+        return []
+    set_runs_on(t, machine_config()["name"])
+    return [f"machine: task {t['id']} runs on {t['runs_on']}: its run is here"]
+
 
 # where a run's card is In progress because of that run: not a replanner or a conflict fix, whose card is elsewhere, and
 # not finishing, which looks at the card's machine itself (take_own_card)
@@ -8548,56 +9155,78 @@ WORKING_STAGES = ("preparing", "setup", "agent", "review", "retry")
 
 
 def keep_running_card(t):
-    """With several machines, what GitHub says of a card whose run is alive here, put right. Ready: another machine that
-    lost the start to this one put it back; In progress again. Given to another machine by hand while it runs: a run
-    cannot move, so the card is taken back, once per run; a second change stands, and the run then keeps its work to
-    itself (take_own_card). Moved to Ready with it, it is the human's way to start it over there: left alone.
-    Returns its lines."""
-    if not machine_config() or not t["running"] or t.get("stage") not in WORKING_STAGES:
+    """With several machines, what GitHub says of a card whose run is alive here, put right. Ready: someone moved it, or
+    a machine that lost the start to this one put it back; In progress again. Given to another machine while it runs: a
+    run cannot move, so the card is taken back, once per run; a second change stands, and the run then keeps its work
+    to itself (take_own_card) while the other machine waits for it to end (claim_run). Returns its lines."""
+    if not machine_config() or not t["running"] or t.get("stage") not in WORKING_STAGES \
+            or t["status"] not in (READY, IN_PROGRESS) or still_on(t["id"], begun=True):
+        # the last: this machine did not answer for a while, and a person had the card started elsewhere. That run has
+        # it now, and this one keeps its work to itself (take_own_card)
         return []
-    me = machine_config()["name"]
-    if mine(t):
-        if t["status"] != READY:
+    me, lines = machine_config()["name"], []
+    if not mine(t):
+        if any(e.get("id") == t["id"] and e.get("time", "") >= t["started"] for e in events_named("runs on")):
             return []
+        given = t["runs_on"] or "no machine"
+        set_runs_on(t, me)
+        reason = f"it was given to {given} while {me} runs it; a run cannot move, so it is {me}'s again"
+        emit(t, "runs on", reason=reason)
+        with contextlib.suppress(RuntimeError):  # the person may look at another machine
+            comment(t, f"{RUNS_ON_MARK}\n\n## {MACHINE_FIELD}\n\nThis card was given to {given} while {me} is running it. A "
+                       f"run cannot move to another machine, so the card is {me}'s again. To run it elsewhere, wait for the "
+                       f"run to end (or stop it with `task stop {t['id']}` on {me}), then choose the machine and move the "
+                       f"card to {READY}.")
+        lines.append(f"machine: task {t['id']}: {reason}")
+    if t["status"] == READY:
         with launch_lock(t["id"]) as held:  # another task-hub here may be starting it: the board read is behind then
-            if not held or not alive(load_run(t["id"])) or card_now(t).get("status") != READY:
-                return []
-            set_status(t, IN_PROGRESS, reason=f"its run on {me} is still going")
-        return [f"machine: task {t['id']} is {IN_PROGRESS} again: its run here is still going"]
-    if t["status"] != IN_PROGRESS or any(e.get("id") == t["id"] and e.get("time", "") >= t["started"]
-                                         for e in events_named("runs on")):
-        return []
-    given = t["runs_on"] or "no machine"
-    set_runs_on(t, me)
-    reason = f"it was given to {given} while {me} runs it; a run cannot move, so it is {me}'s again"
-    emit(t, "runs on", reason=reason)
-    with contextlib.suppress(RuntimeError):  # the only word the person gets of it from a worker
-        comment(t, f"{RUNS_ON_MARK}\n\n## {MACHINE_FIELD}\n\nThis card was given to {given} while {me} is running it. A run "
-                   f"cannot move to another machine, so the card is {me}'s again. To run it elsewhere, wait for the run to "
-                   f"end (or stop it with `task stop {t['id']}` on {me}), then choose the machine and move the card to {READY}.")
-    return [f"machine: task {t['id']}: {reason}"]
+            if held and alive(load_run(t["id"])) and card_now(t).get("status") == READY:
+                set_status(t, IN_PROGRESS, reason=f"its run on {me} is still going")
+                lines.append(f"machine: task {t['id']} is {IN_PROGRESS} again: its run here is still going")
+    return lines
 
 
 def let_go(t):
     """The card is another machine's, In progress or Blocked: an earlier run of it here must never go on from its
     stage, not even when the card comes back. Returns its lines: a run that waited for a usage limit goes on nowhere
     now, though the Issue says it would."""
-    if not t.get("stage") and not t.get("limit_until"):
+    if not t.get("runs_on") or not t.get("stage") and not t.get("limit_until"):
         return []
     with launch_lock(t["id"]) as held:
         saved = load_run(t["id"])
         if not held or not saved or alive(saved):
             return []
-        save_run({**saved, "stage": "", "limit_until": ""})
+        save_run({**saved, "stage": "", "limit_until": "", "held": ""})
     waited, t["stage"], t["limit_until"] = t.get("limit_until"), "", ""
-    return [f"machine: task {t['id']} runs on {t['runs_on'] or 'the parent'} now: its run here does not go on after the "
+    return [f"machine: task {t['id']} runs on {t['runs_on']} now: its run here does not go on after the "
             f"usage limit; move it to {READY} to start it there"] if waited and t["status"] == BLOCKED else []
+
+
+def tell_unassigned(open_):
+    """The parent's word on the In progress cards that name no machine and that no machine works on, once each: no
+    machine blocks them, since the one that runs it may only not answer."""
+    if not several_machines() or not leading():
+        return []
+    known = known_machines()
+    lost = [t for t in open_ if t["status"] == IN_PROGRESS and t.get("runs_on") == "" and not t["running"]
+            and not still_on(t["id"])]
+    told = [t["id"] for t in lost]
+    for t in lost:
+        if t["id"] not in known["told"]:
+            emit(t, "runs on", reason=f"it is {IN_PROGRESS}, but names no machine and none says it runs it; choose its "
+                                      f"machine, or move it to {READY} to start it again")
+    if told != known["told"]:
+        with file_lock(MACHINE_LOCK, wait=True):
+            write_cache(MACHINES, json.dumps({**known_machines(), "told": told}, indent=1))
+    return [f"machine: task {t['id']} is {IN_PROGRESS}, but names no machine and none says it runs it"
+            for t in lost if t["id"] not in known["told"]]
 
 
 class Unowned:
     """The In progress cards of this machine that it has no live run of, and since when (UNOWNED). With several machines
-    such a card is blocked only once two checks in a row saw it so, SETTLE_SECONDS apart: the machine that runs it may
-    be about to take it back (keep_running_card). With one machine, at once, as before."""
+    such a card is blocked only once two checks in a row saw it so, SETTLE_SECONDS apart, and no other machine says it
+    works on it: the machine that runs it may be about to take it back (keep_running_card). With one machine, at once,
+    as before."""
 
     def __init__(self):
         self.several = machine_config() is not None
@@ -8606,6 +9235,8 @@ class Unowned:
     def settled(self, t, lines):
         if not self.several:
             return True
+        if still_on(t["id"]):
+            return False
         since = self.before.get(t["id"])
         known = isinstance(since, (int, float)) and since <= time.time()
         self.now[t["id"]] = since if known else time.time()
@@ -8619,23 +9250,60 @@ class Unowned:
             write_cache(UNOWNED, json.dumps(self.now))
 
 
+def cmd_machine(_):
+    """The machines that share the board, as their answers say now; read only."""
+    if not this_machine():
+        fail("this machine has no [machine]", f"it is for several machines on one board: see docs/setup.md, then set "
+                                              f"[machine] name in {home(CONFIG)}")
+    with file_lock(MACHINE_LOCK, wait=True):
+        me, known = own_machine(), known_machines()
+        lines = read_settings(known, make=False)
+        parents, answers = known["parents"], read_answers(known)
+        note_answers(known, answers, me)
+        known["parents"] = known_machines()["parents"] or parents  # what counts here is read when `task watch` starts
+        write_cache(MACHINES, json.dumps(known, indent=1))
+    rows = []
+    for id_, a in sorted(answers.items(), key=lambda x: x[1]["name"]):
+        same = 0 if id_ == me["id"] else known["seen"][id_]["same"]
+        ok = answering(me) if id_ == me["id"] else same < NO_ANSWER_CHECKS
+        rows.append({"name": a["name"] + (" (this one)" if id_ == me["id"] else ""), "answers": "yes" if ok else "no",
+                     "parent": "yes" if ok and a.get("leading") else "no",
+                     "runs": " ".join(f"#{r['id']}" for r in a["runs"]) or "-"})
+    out(*(table("machines", rows, ["name", "answers", "parent", "runs"]) if rows else
+          ["machines: none has answered yet: start `task watch`"]),
+        f"parents: {', '.join(parents)}",
+        *([f"note: this machine goes on with parents = {', '.join(known['parents'])} until its `task watch` starts again"]
+          if known["parents"] != parents else []),
+        f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines)
+
+
 # ---------- sync: board and runs in, new runs out ----------
 
 def sync(started_here=False):
     """started_here: someone ran `task` or `task start` by hand, so the tasks it starts belong where they are.
     Not for `task watch`: it starts whatever becomes Ready, wherever it happens to run.
     With several machines ([machine]), each one starts, resumes and blocks only its own cards (mine), and what is done
-    once per board is the parent's alone."""
+    once per board is the parent's alone (leading)."""
     slots = parallel()  # a bad value stops before anything changes
-    parent = is_parent()
-    merge = merge_config() if parent else {"queue": False}
-    autopilot = autopilot_config() if parent else set()
     readiness = readiness_mode()
     limits = limit_resume(strict=True)
     comments_from("", strict=True)
     this_machine()  # last: it reads the Project
-    lines, changed, errors = [], [], []
+    halted, lines = machine_check(watching=bool(_watching))
+    parent = leading()
+    merge = merge_config() if parent else {"queue": False}
+    autopilot = autopilot_config() if parent else set()
+    if merge["queue"] and several_machines() and queue_column() == IN_REVIEW:
+        # an approved card would look like any In review card: a cancel or a send-back on another machine could not
+        # reach the queue, and the PR would be merged all the same
+        merge = {**merge, "queue": False}
+        lines.append(f"error: machine: [merge] queue needs the Status {WAIT_FOR_MERGE} when several machines share the "
+                     "board; nothing is merged until the Project has it")
+    changed, errors = [], []
     open_ = tasks()
+    if parent and not merge["queue"] and several_machines():  # `task merge` on another machine cannot know
+        lines += [f"merge: task {t['id']} is in {WAIT_FOR_MERGE}, but [merge] queue is not on here, on the parent"
+                  for t in open_ if t["status"] == WAIT_FOR_MERGE]
     queued = {e["id"] for e in read_queue()} if merge["queue"] else set()
     # a card that left the open columns (GitHub moves it to Done when its Issue closes, e.g. the PR
     # was merged) no longer needs its worktree or tab: clean up from local state only
@@ -8657,12 +9325,15 @@ def sync(started_here=False):
             # GitHub moved it to Done (its "Item closed" workflow, about a second after the Issue closed), so no
             # set_status wrote the event. Once per run, as check_slow does: `task done` or the merge watch may have
             # written it already
-            if parent and card and card["status"] == DONE and not any(
+            if card and card["status"] == DONE and not any(
                     e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "") for e in events_named(DONE)):
-                move_to_top(card)
-                to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
+                here = leading() or mine(card)  # GitHub is told by the parent and the machine that ran it
+                if here:
+                    move_to_top(card)
+                    to_team(t, f"the Status {DONE}", lambda team, n: team.move(n, DONE, share_config(team.repo)))
                 emit(t, DONE, pr=t.get("pr", ""))
-                delete_merged_branch(t)  # only when its PR was merged (its "Closes ..." closed the Issue)
+                if here:
+                    delete_merged_branch(t)  # only when its PR was merged (its "Closes ..." closed the Issue)
             left = cleanup(t)
             if left and (started_here or left != t.get("cleanup")):  # what it kept: a watch says it once
                 lines.append(f"cleanup: task {t['id']}: {left}; trying again at the next check")
@@ -8675,9 +9346,14 @@ def sync(started_here=False):
     for t in open_:
         before, pull = t["status"], None
         try:
-            lines += keep_running_card(t)
-            if not mine(t) and before in (IN_PROGRESS, BLOCKED) and not t["running"]:
-                lines += let_go(t)  # the machine that runs it resumes or blocks it
+            if not halted:
+                lines += name_own_run(t)
+                lines += keep_running_card(t)
+            if (halted or not mine(t)) and before in (IN_PROGRESS, BLOCKED) and not t["running"]:
+                # the machine that runs it resumes or blocks it; one that names none is blocked by nobody
+                lines += [] if halted else let_go(t)
+            elif t.get("held") and not halted:
+                lines += go_on_held(t)
             elif mine(t) and limits and t.get("limit_until") and before in (BLOCKED, IN_PROGRESS) and not alive(t):
                 # stopped at its agent's usage limit (limit_stop): from its stage once it reset, in a free slot
                 if limit_due(t) and (busy < slots or before == IN_PROGRESS):
@@ -8688,9 +9364,12 @@ def sync(started_here=False):
                                           datetime.datetime.fromisoformat(t["limit_until"]))
                     report_comment(t, blocked=reason)
                     set_status(t, BLOCKED, reason=reason)
-            elif mine(t) and before == IN_PROGRESS and not alive(t):
+            elif mine(t) and t["status"] == IN_PROGRESS and not alive(t):
                 why = resumable(t, counted=not never_ran(t)) if t.get("started") else "no run here"
                 why, failed = why and f"not resumed: {why}", False
+                if not why and (on := still_on(t["id"])):  # said without a claim, which would say each time it runs here
+                    lines.append(f"machine: task {t['id']} goes on here once {on} is done with it")
+                    continue
                 if not why:  # once (MAX_RESUMES): it goes on from its stage, and the card stays In progress
                     with launch_lock(t["id"]) as held:
                         run_ = {**t, **load_run(t["id"])}
@@ -8702,6 +9381,14 @@ def sync(started_here=False):
                         why = why and f"not resumed: {why}"
                         if not why:
                             counted = not never_ran(run_)  # read before relaunch, which sets resumed_at
+                            try:  # before the one resume is counted: another machine may have run it meanwhile
+                                if on := claim_run(run_):
+                                    lines.append(f"machine: task {t['id']} goes on here once {on} is done with it")
+                                    continue
+                            except (Elsewhere, NetTimeout) as e:
+                                lines.append(f"skipped: task {t['id']} not resumed: it {e}" if isinstance(e, Elsewhere)
+                                             else f"error: task {t['id']} not resumed, no answer from GitHub: {e}")
+                                continue
                             try:
                                 relaunch(run_, counted=counted)
                                 lines.append(f"resumed: task {t['id']} at {run_['resume_stage']} ({run_['interrupted']}), "
@@ -8727,7 +9414,7 @@ def sync(started_here=False):
                 slow = check_slow(t)
                 if slow:
                     lines.append(f"slow: task {t['id']} {slow} ({slow_advice(t['id'])})")
-            elif parent and StatusLifecycle.needs_merge_watch(t):
+            elif leading() and StatusLifecycle.needs_merge_watch(t):
                 merged, pull = pr_merged(t)
                 if merged:
                     close_merged(t, pull)  # None (found by its branch): read again by the branch
@@ -8737,7 +9424,7 @@ def sync(started_here=False):
             errors.append({"id": t["id"], "error": str(e)})
         lost = bool(errors) and errors[-1]["id"] == t["id"]
         # last: what the checks above moved on, a PR merged meanwhile say, waits for nobody any more
-        if parent and before in StatusLifecycle.to_decide and t["status"] == before and t["id"] not in queued \
+        if leading() and before in StatusLifecycle.to_decide and t["status"] == before and t["id"] not in queued \
                 and not (limits and t.get("limit_until")) and not alive(t):
             try:
                 lines += tell_waiting(t, pull, noted, lost)
@@ -8748,22 +9435,28 @@ def sync(started_here=False):
         if t["status"] != before:
             changed.append({"id": t["id"], "title": t["title"], "now": t["status"]})
     unowned.save()
+    lines += tell_unassigned(open_)
     # the repos whose PRs task-hub merges or watches for a merge: does their GitHub delete merged branches too?
     merging = {r.lower(): r for r in autopilot} | {t["repo"].lower(): t["repo"] for t in open_
                                                     if StatusLifecycle.needs_merge_watch(t)}
     if parent:
         lines += repo_setting_lines(set(merging.values()))
-    if autopilot:
+    if autopilot and merge["queue"]:
         autopilot_merge(open_, autopilot, lines, changed, errors)
     if merge["queue"]:
         merge_queue(open_, merge, lines, changed, errors)
-    if parent and any(c["now"] in (DONE, "cleaned up (card is Done)") for c in changed):
+    if leading() and any(c["now"] in (DONE, "cleaned up (card is Done)") for c in changed):
         try:
             lines += archive_lines(archive_overflow())
         except RuntimeError as e:  # the next card that gets Done tries again
             errors.append({"id": "", "error": f"archiving old Done cards: {e}"})
     board_ = tasks() if changed else open_
-    own = [t for t in board_ if mine(t)]
+    # what this machine may start; the parent takes the ones that name no machine too, when it starts them
+    parent = leading()
+    own = [] if halted else [t for t in board_ if mine(t) or parent and not t["runs_on"]]
+    for t in own:
+        if t["status"] == READY and (on := still_on(t["id"])):  # a conflict fix, a replanner, its last run
+            t["waits_for"] = ", ".join(filter(None, [t["waits_for"], f"{on}, which still works on it"]))
     readiness_gate(board_ if parent else own, readiness, autopilot, errors=errors)  # before autopilot: require holds its Backlog cards too
     if autopilot:  # before the starts: what it approves starts in this same check
         # not another machine's: whether it ran before is known only there, and a card back in Backlog is the human's
@@ -8793,7 +9486,11 @@ def sync(started_here=False):
             try:
                 if started_here:  # Issues made without `task new` (gh, GitHub, other skills) have no workspace yet
                     remember_where_asked(t, keep=True)
-                launch(t)
+                if not mine(t):
+                    take_unassigned(t)
+                if on := launch(t):
+                    lines.append(f"machine: task {t['id']} starts here once {on} is done with it")
+                    continue
             # still holding the lock: no other start sees the card Ready in between. OSError and ValueError too (a
             # file in the way, a read-only copy): the card is blocked with why, instead of ending a watch that would
             # fail on it again after every restart, and start no other card
@@ -8908,6 +9605,7 @@ def autopilot_ready(board_, repos, lines, errors):
         if t["id"] in left:
             continue
         try:
+            must_lead()
             set_status(t, READY)
             emit(t, "autopilot", action="ready", reason=f"moved to Ready: [autopilot] repos lists {t['repo']}")
         except RuntimeError as e:  # the next check tries again
@@ -8954,6 +9652,7 @@ def autopilot_merge(open_, repos, lines, changed, errors):
                                                                           f"{t['id']}` queues it)")
                 lines.append(f"autopilot: task {t['id']} left to you: {why}")
                 continue
+            must_lead()
             e, n = enqueue(t)
         except ValueError:  # its PR is gone or its run is back: the next check looks again
             continue
@@ -9184,6 +9883,7 @@ def check_triggers(open_):
                 write_atomic(TRIGGERS, json.dumps(state))
             t = None
             try:
+                must_lead()
                 labels = [RESEARCH_LABEL] if o.get("research") else []
                 if labels:
                     research_label()
@@ -10029,21 +10729,22 @@ def cmd_watch(_):
         raise
 
 
-def worker_ignores():
-    """One line on what a worker's config asks for that only the parent does; none on the parent."""
+def parents_only():
+    """One line on what this machine's config asks for that only the parent does; none on the parent."""
     c = config()
     asked_ = [name for name, there in (("[triggers]", c.has_section("triggers") and bool(c.options("triggers"))),
                                        ("[merge] queue", c["merge"].get("queue", "").strip().lower() == "on"),
                                        ("[autopilot]", bool(autopilot_repos())),
                                        ("[digest]", bool(c["digest"].get("at", "").strip()))) if there]
-    return [f"note: this machine is a worker, so {', '.join(asked_)} in {home(CONFIG)} is left to the parent"] \
-        if asked_ and not is_parent() else []
+    return [f"note: {', '.join(asked_)} in {home(CONFIG)} works only while this machine is the parent"] \
+        if asked_ and not parent_here() else []
 
 
 def watch_loop():
     m = this_machine()
     parallel(), comments_from("", strict=True)  # fail fast on a bad config
-    if is_parent():
+    said = machine_check(restarted=True)[1]
+    if parent_here():
         autopilot_config(), digest_at()
         try:
             trigger_config()
@@ -10051,14 +10752,15 @@ def watch_loop():
             fail(str(e), f"fix [triggers] in {home(CONFIG)} (see docs/triggers.md)")
     out(f"watch: checking {board()['url']} every {WATCH_SECONDS}s (Ctrl-C to stop)")
     if m:
-        out(f"machine: {m['name']} ({m['role']}): starts only the cards whose {MACHINE_FIELD} is {m['name']}"
-            + (" or empty" if is_parent() else ""), *worker_ignores())
+        parents = known_machines()["parents"]
+        out(f"machine: {m['name']}, starts the cards whose {MACHINE_FIELD} is {m['name']}; the parent is "
+            f"{parents[0] if parents else 'not known yet'}", *said, *parents_only())
     if watch_lines():  # the last check stays: a watch that dies before its first check, again and again, must not look alive
         mark = {k: v for k, v in read_json(WATCH_MARK).items() if k in ("started", "checked_at")}
     else:
         mark = {"started": time.time()}
         write_cache(WATCH_MARK, json.dumps({**mark, "pid": os.getpid()}))
-    if is_parent():
+    if leading():
         try:  # afterwards, each card that gets Done checks again
             out(*archive_lines(archive_overflow()))
         except RuntimeError as e:
@@ -10066,22 +10768,23 @@ def watch_loop():
     _watching.update({**mark, "pid": os.getpid(), "alive_at": 0, "wait": 0})
     while True:
         config.cache_clear()  # pick up edits between checks, while each check uses one configuration
-        check = UpdateCheck()
+        check, readable = UpdateCheck(), True
         try:
             lines, board_ = sync()
-            if is_parent():
+            if leading():
                 lines += check_triggers(board_)  # after the starts: a Ready card made now starts at the next check
         except RuntimeError as e:  # a GitHub hiccup must not end the watch
             lines = [f"error: {e}"]
         except SystemExit:  # a config edited into a bad state meanwhile: fail() said why; the next check reads it again
-            lines = []
+            lines, readable = [], False
         except Exception as e:  # a bug must not end it either: under launchd it would fail the same way at every start
             import traceback
             lines = [f"error: unexpected {type(e).__name__}: {e} (please report it with this log)"]
             traceback.print_exc()
         lines += update_notice(check)
         try:
-            lines += daily_digest() if is_parent() else []
+            # readable: with a typo in [machine] this machine would take itself for the only one, so for the parent
+            lines += daily_digest() if readable and leading() else []
         except SystemExit:  # [digest] at edited into a bad value: fail() said why; the next check reads it again
             pass
         except Exception as e:  # a digest that cannot be built must not end the watch; today's is not retried
@@ -10275,7 +10978,7 @@ def action_message(m):
     if token in used:
         return refuse(f"this button was already used ({used[token]})")
     try:
-        if action == "merge" and not merge_config()["queue"]:
+        if action == "merge" and leading() and not merge_config()["queue"]:
             return refuse("the merge queue is off ([merge] queue = on)")
         t = next((x for x in tasks() if x["id"] == tid), None)
         if not t:
@@ -10290,7 +10993,11 @@ def action_message(m):
             return refuse(f"the card's PR is {e['pr'] if e else 'none'}, not this one")
         queued = next((x for x in read_queue() if x["id"] == tid), None)
         if action == "merge":
-            if queued:
+            if not leading():  # the parent queues it from its column
+                hand_to_queue(t)
+                done = f"moved to {WAIT_FOR_MERGE} for the parent's merge queue"
+                reply(f"PR approved: {t['title']}", f"the parent machine queues it at its next check\n{url}")
+            elif queued:
                 done = None
                 reply(f"already queued: {t['title']}", f"step {queued.get('step') or 'update'}\n{url}")
             else:
@@ -10300,6 +11007,8 @@ def action_message(m):
         else:
             if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED) or t["running"]:
                 return refuse(f"the card is {t['status']}{' and running' if t['running'] else ''}")
+            if machine_config() and (on := still_on(tid, ask_machines())):
+                return refuse(f"the card is still running on {on}")
             gh("pr", "close", url, "--comment", f"Rejected from the phone (task-hub, task {board()['issues']}#{tid}).")
             if queued:
                 queue_drop(tid)
@@ -10337,7 +11046,6 @@ def intake_stream(server, topic, token, since):
 
 def cmd_intake(_):
     import http.client
-    parent_only("task intake")
     server, topic, token, secret, repo = intake_config()
     board()  # fail fast on a bad config
     since = (read_json(INTAKE_STATE) or {}).get("since") or str(int(time.time()))  # the first start: from now on
@@ -11092,7 +11800,7 @@ def cmd_new(a):
     if a["base"] and check_base(a["base"]):
         fail(check_base(a["base"]), code=2)
     check_agent(a["agent"])
-    machine = named_machine(a["machine"]) if a["machine"] else ""
+    machine = named_machine(a["machine"]) if a["machine"] is not None else ""
     blockers = [x.strip().lstrip("#") for x in (a["blocked_by"] or "").split(",") if x.strip()]
     if not all(x.isdigit() for x in blockers):
         fail(f"--blocked-by takes task numbers, e.g. 12 or 12,14; got {a['blocked_by']!r}", code=2)
@@ -11178,15 +11886,19 @@ def pick(candidates):
 
 
 def refuse_running_elsewhere(t, then):
-    """Stop when another machine is running the card: two machines must never work on one card."""
-    if t["status"] == IN_PROGRESS and not ours(t):
-        fail(f"task {t['id']} is running on {t['runs_on'] or 'the parent machine'}", then)
+    """Stop when another machine works on the card (a run, a conflict fix, a replanner): two machines must never work
+    on one card. Asked of GitHub now, with several machines only."""
+    if not machine_config():
+        return
+    on = still_on(t["id"], ask_machines())
+    if on or t["status"] == IN_PROGRESS and t["runs_on"] and not ours(t):
+        fail(f"task {t['id']} is running on {on or t['runs_on']}", then)
 
 
 def give_to_machine(t, name):
     """`task start --machine`: the card's machine first, then the Status read again, so a start on the machine it had
-    is seen by one of the two (confirm_start)."""
-    had = t["runs_on"]
+    is seen here or there (claim_run). name "": none, for the parent to choose."""
+    had = t["runs_on"] or ""
     if had.lower() == name:
         return
     if t["running"]:  # a replanner after Blocked, a conflict fix
@@ -11199,14 +11911,16 @@ def give_to_machine(t, name):
 
 def starts_elsewhere(t):
     """The output line of a card that `task start` or `task send-back` moved to Ready for another machine."""
-    return [f"  runs_on: {t['runs_on'] or 'the parent machine'} (it starts there at that machine's next check, not here)"] \
-        if t["status"] == READY and not mine(t) else []
+    if t["status"] != READY or mine(t) or not t["runs_on"] and leading():
+        return []
+    return [f"  runs_on: {t['runs_on']} (it starts there at that machine's next check, not here)" if t["runs_on"] else
+            "  runs_on: none yet (the parent machine takes it at its next check)"]
 
 
 def cmd_start(a):
     check_agent(a["agent"])
     this_machine()
-    machine = named_machine(a["machine"]) if a["machine"] else ""
+    machine = named_machine(a["machine"]) if a["machine"] is not None else None
     tid = a.get("id")
     if tid is None:
         candidates = [t for t in tasks() if t["status"] in StatusLifecycle.startable_by_human]
@@ -11226,13 +11940,13 @@ def cmd_start(a):
     t = get(tid)
     refuse_running_elsewhere(t, "wait for that run to end, or stop it there with `task stop`; two machines never run "
                                 "one card")
-    if t["status"] in (READY, IN_PROGRESS) and not a["agent"] and machine in ("", t["runs_on"].lower()):
+    if t["status"] in (READY, IN_PROGRESS) and not a["agent"] and machine in (None, (t["runs_on"] or "").lower()):
         out(f"task: #{t['id']} already {t['status']} (no-op)", *starts_elsewhere(t))
         return
     if t["status"] not in StatusLifecycle.startable_explicitly:
         fail(f"task {t['id']} is {t['status']}; only Backlog or Blocked tasks can be started")
     parallel(), comments_from("", strict=True)  # a bad config stops before the card moves
-    if machine:
+    if machine is not None:
         give_to_machine(t, machine)
     if a["agent"]:
         set_text(t, "Agent", a["agent"])
@@ -11321,6 +12035,7 @@ def cmd_send_back(a):
              why or None)
     if t["running"]:  # a replanner after Blocked, or the merge queue's conflict fix in its worktree
         fail(f"task {t['id']} is still running ({t.get('stage') or 'starting'})", "send it back once it has finished")
+    refuse_running_elsewhere(t, "send it back once that has finished")
     parallel(), comments_from("", strict=True)  # a bad config stops before anything changes
     before = t["status"]
     url = human_comment(t, text)  # first: the comment is on the Issue whatever fails next
@@ -11363,7 +12078,7 @@ def cmd_done(a):
     branch = delete_merged_branch(t) if StatusLifecycle.needs_merge_watch({**t, "status": status}) or \
         status == BLOCKED else ""
     try:
-        archived = archive_lines(archive_overflow()) if is_parent() else []
+        archived = archive_lines(archive_overflow()) if leading() else []
     except RuntimeError as e:  # the next card that gets Done tries again
         archived = [f"error: archiving old Done cards: {e}"]
     out("task:", f"  id: {t['id']}", f"  status: {DONE}", *([f"  branch: {branch}"] if branch else []),
@@ -11372,32 +12087,46 @@ def cmd_done(a):
 
 def enqueue(t):
     """`task merge <id>` and the phone's Merge button: the card's PR joins the merge queue, as (entry, position).
-    Raises ValueError(why, what to do) when it cannot; the caller has made sure it is not queued yet."""
-    if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
-        raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
-                         "can be queued")
-    if t["running"]:
-        raise ValueError(f"task {t['id']} is still running ({t.get('stage') or 'starting'})",
-                         "queue it once it has finished")
-    e = queue_entry(t)
-    if not e:
-        raise ValueError(f"task {t['id']} has no open PR to merge",
-                         "a research task's report has nothing to merge: `task done` it")
-    column = queue_column()
-    if not mine(t) and column == IN_REVIEW:  # as it is approved: merge_step tells a card redone there since from it
-        if t["status"] != column:
-            set_status(t, column)
-        e["moved"] = card_now(t).get("status_at", "")
+    Raises ValueError as mergeable_entry; the caller has made sure it is not queued yet."""
+    if several_machines() and queue_column() == IN_REVIEW:  # sync says why
+        raise ValueError(f"the merge queue needs the Status {WAIT_FOR_MERGE} when several machines share the board",
+                         "add it to the Project's Status field (docs/setup.md)")
+    e = mergeable_entry(t)
     n = change_queue(lambda q: q.append(e) or position(q, e))
+    column = queue_column()
     if t["status"] != column:
         set_status(t, column)
     emit(t, "queued", pr=e["pr"], reason=f"position {n} in the merge queue of {e['repo']}")
     return e, n
 
 
+def mergeable_entry(t):
+    """The queue entry of a card that may join the merge queue; ValueError(why, what to do) when it may not."""
+    if t["status"] not in (IN_REVIEW, WAIT_FOR_MERGE, BLOCKED):
+        raise ValueError(f"task {t['id']} is {t['status']}; only In review, {WAIT_FOR_MERGE} or Blocked tasks with a PR "
+                         "can be queued")
+    if t["running"]:
+        raise ValueError(f"task {t['id']} is still running ({t.get('stage') or 'starting'})",
+                         "queue it once it has finished")
+    if machine_config() and (on := still_on(t["id"], ask_machines())):
+        raise ValueError(f"task {t['id']} is still running on {on}", "queue it once it has finished")
+    e = queue_entry(t)
+    if not e:
+        raise ValueError(f"task {t['id']} has no open PR to merge",
+                         "a research task's report has nothing to merge: `task done` it")
+    return e
+
+
 def cmd_merge(a):
-    """Approve a PR for the merge queue (or, with --cancel, take it out); no id: the queue as it is."""
-    parent_only("task merge")
+    """Approve a PR for the merge queue (or, with --cancel, take it out); no id: the queue as it is. The queue is the
+    parent's: on another machine the card's column says it, and the parent reads that at its next check."""
+    if machine_config() and not leading() and parent_here():  # its watch is stopped, say: it may still be the parent
+        this_machine(), machine_check()
+    if not leading() and a.get("id") is not None:
+        return merge_from_here(a)
+    if not parent_here():
+        fail("the merge queue is on the parent machine, and this is another one", "run it there; `task merge <id>` "
+             "and `task merge <id> --cancel` work here too")
     if not merge_config()["queue"]:
         fail("the merge queue is off", f"set  [merge]  queue = on  in {home(CONFIG)} (docs/operations.md)")
     if a.get("resume"):
@@ -11443,8 +12172,43 @@ def cmd_merge(a):
                     f"`task merge {t['id']} --cancel` takes it out")
 
 
+def merge_from_here(a):
+    """`task merge <id>` and its --cancel while this machine is not the parent: only the card's column changes."""
+    this_machine()
+    t = get(a["id"])
+    if a["cancel"]:
+        if any(e["id"] == t["id"] for e in read_queue()):  # the parent itself, with its watch stopped
+            queue_drop(t["id"])
+        if t["status"] != WAIT_FOR_MERGE:
+            out(f"merge: #{t['id']} is not in {WAIT_FOR_MERGE} (no-op)")
+            return
+        set_status(t, IN_REVIEW)
+        out("merge:", f"  id: {t['id']}", "  queued: no (the parent takes it out before it is merged)",
+            f"  status: {t['status']}")
+        return
+    if t["status"] == WAIT_FOR_MERGE:
+        out(f"merge: #{t['id']} is in {WAIT_FOR_MERGE} already (no-op)")
+        return
+    try:
+        e = hand_to_queue(t)
+    except ValueError as x:
+        fail(*x.args)
+    out("merge:", f"  id: {t['id']}", f"  pr: {e['pr']}", f"  status: {t['status']}",
+        "  position: the parent machine queues it at its next check")
+
+
+def hand_to_queue(t):
+    """Approve the card's PR on a machine that is not the parent: the card moves to wait for merge, from where the
+    parent's merge queue takes it, once (merge_queue). ValueError when it cannot, as enqueue."""
+    if queue_column() != WAIT_FOR_MERGE:
+        raise ValueError(f"the merge queue needs the Status {WAIT_FOR_MERGE} when several machines share the board",
+                         "add it to the Project's Status field (docs/setup.md)")
+    e = mergeable_entry(t)
+    set_status(t, WAIT_FOR_MERGE)
+    return e
+
+
 def cmd_share(a):
-    parent_only("task share")
     to, project = a["to"] or "", a["project"] or ""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", to):
         fail(f"--to must be the team's repo as owner/name, got {to!r}", f"usage: {COMMANDS['share'][3]}", 2)
@@ -11452,8 +12216,8 @@ def cmd_share(a):
         fail(f"--project must look like owner/number, got {project!r}", f"usage: {COMMANDS['share'][3]}", 2)
     this_machine()
     t = get(a["id"])
-    refuse_running_elsewhere(t, "share it once that run has ended: a shared card runs on the parent, whose [share] its "
-                                "copy needs")
+    refuse_running_elsewhere(t, "share it once that run has ended: a shared card runs on the machine that shared it, "
+                                "whose [share] its copy needs")
     i = issue(t)
     if i["link"]:  # the same share again changes nothing; one task has one copy
         out(f"share: #{t['id']} already shared as {i['link']} (no-op)",
@@ -11498,7 +12262,7 @@ COMMANDS = {
     # name: (handler, positional args (optional ones end with ?), flags(name -> takes_value), help)
     "start": (cmd_start, ["id?"], {"agent": True, "machine": True},
               "task start [<id>] [--agent name] [--machine name]  # approve a Backlog task or re-run a Blocked one; no "
-              "id = pick one; --machine: on that machine, when several share the board ([machine])"),
+              "id = pick one; --machine: on that machine (or any), when several share the board ([machine])"),
     "watch": (cmd_watch, [], {}, f"task watch  # start Ready cards automatically (checks every {WATCH_SECONDS}s)"),
     "intake": (cmd_intake, [], {}, "task intake  # turn messages on the [intake] ntfy topic into Backlog cards (from "
                "the phone)"),
@@ -11553,6 +12317,8 @@ COMMANDS = {
              "task list [--watch] [--max-age seconds]  # the open cards, read only: starts nothing (use `task` to start "
              f"Ready cards); --watch redraws them every {WATCH_SECONDS}s; the board read by any task-hub command in the "
              f"last --max-age seconds (default {LIST_MAX_AGE}) is shown without asking GitHub, 0 always asks"),
+    "machine": (cmd_machine, [], {}, "task machine  # the machines that share the board ([machine]), and which one is "
+                "the parent"),
     "events": (cmd_events, [], {"follow": False, "next": False, "after": True, "only": True, "digest": False},
                "task events [--follow | --next [--after N] | --after N] [--only \"In review,Blocked\"] [--digest]  # what "
                "task-hub did lately; --follow prints each new event as it happens, --next waits for the next ones and "
