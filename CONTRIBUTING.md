@@ -133,7 +133,6 @@ python3 -m unittest tests.test_task.TaskTest.test_version -v
 |---|---|
 | `tests/test_task.py` | `bin/task` をサブプロセスとして動かす。GitHub(`gh`)、エージェント、herdr、Rex はフェイクに置き換え、git は本物を使う |
 | `tests/test_install.py` | Kiro 用のインストーラ(`kiro/install.sh` など) |
-| `tests/test_orders.py` | 1 つのボードを使う 2 台のマシンの、GitHub の呼び出しと人の操作の順番を全部試す。どの順番でも、1 枚のカードのエージェントは 1 台だけで動き、親は 1 台まで。本物の `bin/task_hub.py` を、メモリの中の GitHub につなぐ |
 | `tests/test_run.py` | `tests/run.py` の既定の並べる数、低い優先度、全部のテストのロック、出力の文字コードで書けない失敗の表示。Windows の GitHub Actions でも動く |
 | `tests/test_fast.py` | `tests/fast.py` そのもの。温めた Python で動かしたスクリプトの出力、終わり方、kill が、`python3` で動かしたときと同じ。`hash()` の種と先に読んだモジュールが、不具合を隠さない。失敗、時間切れ、途中で消えたプロセスを見逃さない。何台かに分けても、全部のテストが 1 回ずつ動く。1 件が偽物を書き換えても、ほかのテストに移らない |
 | `tests/test_windows.py` | Windows だけで動く(ほかでは skip)。GitHub Actions の `windows-latest` で、push のたびに動く |

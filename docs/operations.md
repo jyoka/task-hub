@@ -191,7 +191,7 @@ Kiro Workflows の `watch` が呼ぶ `kiro/task-events-watch` も同じものを
 `event` は列の名前(`Backlog`、`Ready`、`In progress`、`In review`、`Blocked`、`Done`)か、replanner が仕分けたときの
 `replan`、カードのエージェントの準備ができておらず `[runner] fallback` のエージェントで始めたときの `agent fallback`([エージェントの代わり](agents.md#エージェントの代わりrunner-fallback))、実行がいつもより長引いているときの `slow`、あなたを待っているカードの `reminder` と、そのチェックの `checks failed`、`checks passed`([止まっているものを知る](#止まっているものを知る))、実行が予算を超えたときの `over budget`([予算と残高](#予算と残高))、
 エージェントが利用の上限に当たったときの `limit`(`agent`、`stage`、`until`。[利用の上限で止まった](#利用の上限で止まった))、
-止まった実行を続けたときの `resumed`、実行中のカードの担当が変えられて元に戻したときと、担当も動かしているマシンもない In progress のカードを親が見つけたときの `runs on`([2 台以上で使う](setup.md#2-台以上で-1-つのボードを使うmachine))、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
+止まった実行を続けたときの `resumed`、マージキューの出来事(`queued`、`updated`、`conflict-fix`、`ci-wait`、`ci-rerun`、
 `ci-rerun-result`、`no-runner`、`local-ci-start`、`local-ci-passed`、`local-ci-failed`、`merged`、`conflict`、`reverted`、`base-unchecked`。[マージキュー](#マージキュー))、マージしたあとの GitHub のブランチの `branch`([マージしたあとのブランチ](#マージしたあとのブランチ))、片付けで変更を残したときの `cleanup`([片付けで残した変更](#片付けで残した変更))です。`reason`(Blocked の 1 行、`slow` では
 `running 40 min, usually 8 min for kiro` のような経過時間といつもの時間)、`pr`、`decision`、`digest` は、あるときだけ
 入ります。マシンごとのファイルで、そのマシンの task-hub が動かしたものだけが書かれます。
@@ -287,8 +287,7 @@ ntfy = https://ntfy.sh/<トピック>   ; 既定は空(送らない)。自分の
 ntfy_token = tk_...                ; 任意。アクセス制御のあるトピックのトークン(Authorization: Bearer で送る)
 ```
 
-通知は、このマシンで task-hub が書いた出来事だけです(events.jsonl と同じ)。2 台以上で 1 つのボードを使うときは、それぞれのマシンが
-自分の分を知らせます。macOS で通知が見えないときは、
+通知は、このマシンで task-hub が書いた出来事だけです(events.jsonl と同じ)。macOS で通知が見えないときは、
 システム設定の「通知」で、herdr または「スクリプトエディタ」(osascript の通知はこの名前で出ます)が許可されて
 いるか確かめます。
 
@@ -933,7 +932,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | `usage limit of <エージェント>; task-hub resumes it at <時刻>` | エージェントが利用の上限に当たりました。何もしなくてかまいません。時刻を過ぎると task-hub が止まった段階から続けます([利用の上限で止まった](#利用の上限で止まった)) |
 | `the usage limit of <エージェント> reset, but the run does not go on: <わけ>`、`usage limit of <エージェント> (until <時刻>), after waiting for it 3 times: not resumed` | 上限は戻りましたが、続けられませんでした(worktree が消えた、誰かがコミットした、1 つの実行で 3 回より多く上限に当たった、など)。`task log <番号>` を見てから Ready に戻します |
 | `the run stopped unexpectedly` | 実行は終わっていましたが、カードを動かす前に GitHub に届きませんでした。残ったレポートはこのコメントに載っています。再開した実行が終わったあとでも、この理由です |
-| `no run of this task on this machine` | カードが手で In progress に移されましたが、このマシンでは何も動いていません。Ready に移してください。2 台以上で使っているのに `[machine]` を書いていないときにも出ます([setup.md](setup.md#2-台以上で-1-つのボードを使うmachine)) |
+| `no run of this task on this machine` | カードが手で In progress に移されましたが、このマシンでは何も動いていません。Ready に移してください |
 | `could not start: ...` | クローン、worktree の準備、カードの Target repo や Agent に問題があります。`gh auth status` とカードの欄を確認します |
 | `could not start: git -C ... could not lock config file .git/config: File exists` | 別の git が、同じリポジトリのクローンの設定を 10 秒を超えて書いているか、途中で落ちた git がロックを残しています。`~/.local/share/task-hub/repos/<owner>/<name>` で動いている git がないことを確かめてから、その `.git/config.lock` を消して Ready に戻します。task-hub は、使用中かもしれないので消しません |
 | `could not start: the run did not start in herdr tab ...` | herdr のペインが 16 秒の間に `task _run` を始めませんでした(シェルが立ち上がらない、など)。そのタブを見てから Ready に戻します(戻すと、そのタブは閉じます)。あとからそのタブで実行が始まることはありません |

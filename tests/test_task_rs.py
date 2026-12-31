@@ -2696,26 +2696,6 @@ class ListIsTaskListTest(TuiCase):
                     self.assertIn(",not checked", listed)
                     self.assertIn(",goal changed", listed)
 
-    def test_fetch_keeps_each_cards_machine_in_the_board_file_bin_task_reads(self):
-        hub = test_task.TaskTest("task")
-        hub.setUp()
-        self.addCleanup(hub.tearDown)
-        tid, state = hub.new("ok"), hub.root / ".local/state/task-hub"
-
-        def fetched():
-            r = subprocess.run([str(self.binary), "fetch"], capture_output=True, text=True, timeout=30, env=hub.env)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            return json.loads((state / "board-cache.json").read_text())["items"][0]
-        self.assertNotIn("runs_on", fetched())  # one machine: GitHub is asked nothing of the field
-        (state / "board-meta.json").unlink(missing_ok=True)
-        hub.add_runs_on_field()
-        hub.write_config("\n[machine]\nname = mac\n")
-        hub.runs_on(tid, "linux")
-        self.assertEqual([*fetched()["runs_on"].values()], ["linux"])  # the field's name from GitHub
-        hub.task("list", "--max-age", "0")
-        self.assertIn("runs_on", json.loads((state / "board-meta.json").read_text())["board"])
-        self.assertEqual([*fetched()["runs_on"].values()], ["linux"])  # ... and from the file bin/task keeps
-
 
 class NoTerminalCase(TuiCase):
     """`task-rs tui` started with no terminal, as an agent does. Rex is off (TASK_REX=0) unless a test turns it on."""

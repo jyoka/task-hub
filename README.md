@@ -130,7 +130,7 @@ A PR that changes only documents gets a light review of the Goal and the diff; `
 ([how](docs/task-format.md#docs-だけの変更の軽い確かめrunner-light_review)).
 Comments on the PR reach the agent only from you and the people you name in `[comments] from` ([how](docs/task-format.md#聞く人を決めるcomments)).
 [docs/setup.md](docs/setup.md) tells you how to prepare the GitHub Project (columns and fields), install the
-skills, keep `task watch` running, and share one board between several machines (`[machine]`).
+skills, and keep `task watch` running.
 
 ## Usage
 
@@ -209,7 +209,6 @@ In Kiro or Claude Code, just say it in the chat ("make this a task", "start #12"
 | `task open <id>` | Opens the worktree in your IDE (`[ide] open`) |
 | `task events [--follow \| --next]` | Shows recent events (column moves, triage, long runs) |
 | `task stats [--flaky-days N]` | Sums up the runs (reviews, send-backs, Blocked reasons, tokens, cost), and the tests that failed when the merge queue ran CI again ([flaky tests](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |
-| `task machine` | Lists the machines that share the board and the cards each one runs ([setup.md](docs/setup.md#2-台以上で-1-つのボードを使うmachine)) |
 | `task digest [--since 24h]` | Summarizes what finished, awaits review, is blocked, and runs (`[digest] at` sends it to ntfy daily) |
 | `task merge [<id>] [--cancel] [--resume <owner/name>]` | Approves the PR for the merge queue (`[merge] queue = on`, off by default): `task watch` brings it up to date with its base, has an agent fix conflicts, waits for its checks, and merges it, one PR per repo at a time. If a merge turns the base's CI red, it opens a revert PR and pauses that repo's queue; `--resume` restarts it. CI that never got a GitHub runner is run again, not counted as failed ([operations.md](docs/operations.md#マージキュー)) |
 | `task done <id>` | Closes or cancels a task by hand |
