@@ -76,6 +76,19 @@ test('引用された値は JSON 文字列として読む(bin/task の q() は j
   expect(b.cards).toEqual([{ id: '1', title, status: 'Blocked', repo: 'jyoka/x', agent: '', waitsFor: '' }])
 })
 
+test('2 台以上のときの machine の列とマシンの行は、カードの読み方を変えない', () => {
+  const list = `counts: In progress=1
+tasks[1]{id,title,status,repo,agent,waits_for,review,machine}:
+  "12",画面,In progress,jyoka/x,"","","",linux
+needs_you: 0 (Backlog to approve, In review, Blocked)
+machine mac: this one, parent, 6500 MB free, load 0.4, version 0.21.0
+machine linux: no answer for 16 checks, about a minute each, it ran #12 (agent), version 0.21.0
+`
+  const b = parseList(list, '11:00')
+  expect(b.cards).toEqual([{ id: '12', title: '画面', status: 'In progress', repo: 'jyoka/x', agent: '', waitsFor: '' }])
+  expect(b.counts).toEqual({ 'In progress': 1 })
+})
+
 test('普段の時間は bin/task の slow_threshold と同じ(tests/test_task.py も同じ表で確かめる)', () => {
   const metrics = cases.metrics.join('\n')
   for (const [agent, [limit, usual]] of Object.entries(cases.cases)) {

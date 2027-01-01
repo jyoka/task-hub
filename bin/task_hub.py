@@ -185,6 +185,9 @@ NET_SECONDS = float(os.environ.get("TASK_NET_SECONDS") or 120)
 # the Kiro extension gives up on the whole command (60 seconds)
 PR_SECONDS = float(os.environ.get("TASK_PR_SECONDS") or 10)
 CONFIG_LOCK_SECONDS = float(os.environ.get("TASK_CONFIG_LOCK_SECONDS") or 10)  # how long git_config waits for the lock
+# how long one command on another machine may take ([machines], call_there), connecting included: a connection that hangs
+# once it is made must end too, whatever the command itself does about it
+MACHINE_SECONDS = float(os.environ.get("TASK_MACHINE_SECONDS") or 30)
 REX_SECONDS = float(os.environ.get("TASK_REX_SECONDS") or 10)  # one call of Rex's CLI, which gives up after 5 itself
 REX_TOLD_SECONDS = float(os.environ.get("TASK_REX_TOLD_SECONDS") or 3)  # how long notify waits for Rex to have a state
 HERDR_START_SECONDS = float(os.environ.get("TASK_HERDR_START_SECONDS") or 8)  # tests: a dead pane fails in seconds
@@ -460,7 +463,7 @@ def kill_call(proc):
             os.killpg(proc.pid, signal.SIGKILL)
     if proc.args[:3] == ["sudo", "-n", "-u"]:  # as_agent
         kill_as_agent(proc.pid, proc.args[3])
-    for pipe in (proc.stdout, proc.stderr):
+    for pipe in filter(None, (proc.stdout, proc.stderr)):  # None: the call writes to files (call_there)
         with contextlib.suppress(OSError, ValueError):
             pipe.close()
     with contextlib.suppress(subprocess.TimeoutExpired):
@@ -9005,9 +9008,9 @@ def was_silent(t):
 
 def known_machines():
     """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, phone, settings_error, phone_said,
-    seen, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
+    seen, read_at, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
     adopted, parent_said}. seen: {id: {answer, same, steady}}, each other machine's answer, how many checks in a row it
-    stayed the same, and over how many it has gone on answering (note_answers); absent: {name: checks} of the field's names
+    stayed the same, and over how many it has gone on answering (note_answers); read_at: when they were read; absent: {name: checks} of the field's names
     nobody answers under.
     told: the cards that name no machine and that the person was told of. The parent's: chosen: {id: names} it gave
     each card to itself, [name], or [the last one, the new one] while it is not known whether GitHub took the new one
@@ -9191,7 +9194,7 @@ def note_answers(known, answers, me, count=False):
         # back_at only says that it was away meanwhile, by its own clock: never compared with this one's
         stayed = last and last["same"] < gone_after(last["answer"]) and last["answer"].get("back_at") == a.get("back_at")
         seen[id_] = {"answer": a, "same": 0, "steady": last.get("steady", 0) + last["same"] + count if stayed else 0}
-    known["seen"] = seen
+    known["seen"], known["read_at"] = seen, time.time()
     if count:
         known["counted_at"] = time.time()
         there = {me["name"], *(x["answer"]["name"] for x in seen.values())}
@@ -9811,7 +9814,7 @@ def about_machine(me):
             "agent": config()["runner"]["agent"].strip().lower(),
             "agents": own_agents(), "repos": m["repos"], "prepared": prepared_repos(),
             "share": any(v.strip() for v in config()["share"].values()), "ntfy": ntfy_target() is not None,
-            "card_mb": card_sizes(),
+            "card_mb": card_sizes(), "version": VERSION,
             "limits": {a: until.isoformat() for a, until in agent_limits().items()} if limit_resume() else {},
             "short": sorted(me.get("short") or {})}
 
@@ -10449,10 +10452,13 @@ def change_shared(what, name):
 
 
 def cmd_machine(a):
-    """The machines that share the board, as their answers say now; with parent, pause or resume and a name, that first."""
+    """The machines that share the board, as their answers say now; with parent, pause or resume and a name, that first.
+    With check and a name: only how far this machine gets on its way to that one (check_machine)."""
     what, name = a.get("what"), a.get("name")
-    if what and (what not in ("parent", "pause", "resume") or not name):
-        fail("task machine takes parent, pause or resume, and a machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
+    if what and (what not in ("parent", "pause", "resume", "check") or not name):
+        fail("task machine takes parent, pause, resume or check, and a machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
+    if what == "check":
+        return answer_for(a["for"], lambda: "ok") if a.get("for") is not None else check_machine(name.strip().lower())
     if not this_machine():
         fail("this machine has no [machine]", f"it is for several machines on one board: see docs/setup.md, then set "
                                               f"[machine] name in {home(CONFIG)}")
@@ -10471,13 +10477,324 @@ def cmd_machine(a):
                      "parent": "yes" if ok and x.get("leading") else "no",
                      "runs": " ".join(f"#{r['id']}" for r in x["runs"]) or "-",
                      "paused": "yes" if x["name"] in known["paused"] else "no",
-                     "room_mb": room.get("mem_mb", "-"), "load": room.get("load", "-")})
+                     "room_mb": room.get("mem_mb", "-"), "load": room.get("load", "-"), "version": said_version(x)})
     out(*([f"machine: {did}"] if did else []),
-        *(table("machines", rows, ["name", "answers", "parent", "runs", "paused", "room_mb", "load"]) if rows else
+        *(table("machines", rows, ["name", "answers", "parent", "runs", "paused", "room_mb", "load", "version"]) if rows else
           ["machines: none has answered yet: start `task watch`"]),
         f"parents: {', '.join(known['parents'])}", f"take_over: {period(known['take_over'])}",
         f"phone: {phone_machine() or 'none has [notify] ntfy'}",
         f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines, *parent_lines())
+
+
+# ---------- several machines: what this one shows of the others, and its way to them ([machines]) ----------
+
+def machines_shown():
+    """Whether `task list` and `task show` say which machine has a card: only when there is more than one."""
+    return bool(machine_config()) and len((board(saved_ok=True).get("runs_on") or {}).get("options") or {}) > 1
+
+
+def said_version(answer):
+    """The task-hub of a machine's answer: its version, and its protocol when it is not the one here."""
+    version = clip_cells(answer["version"], 40) if isinstance(answer.get("version"), str) else ""
+    version = version or "unknown"
+    return version if answer.get("protocol") == PROTOCOL else f"{version} (protocol {answer.get('protocol')}, here {PROTOCOL})"
+
+
+def machine_state(name, known):
+    """What this machine knows of the one named name, in one line: whether it answers, what it runs, its room and its
+    version. Of another one, only as last read (known_machines): nothing is asked of GitHub."""
+    me = read_json(MACHINE)
+    if name == machine_config()["name"]:
+        said = ["this one", *["no answer from it lately: is `task watch` running here?"] * (not answering(me))]
+        a, there = {"version": VERSION, "protocol": PROTOCOL, "room": own_room(), "runs": own_runs()}, True
+    else:
+        x = min((x for x in known["seen"].values() if x["answer"]["name"] == name), key=lambda x: x["same"], default=None)
+        if not x:
+            return "has not answered yet"
+        a, there = x["answer"], x["same"] < gone_after(x["answer"])
+        said = ["answers" if there else f"no answer for {x['same']} checks, about a minute each"]
+        with contextlib.suppress(TypeError):
+            if (old := time.time() - known.get("read_at")) > BEAT_SECONDS:
+                said[0] += f" (as read {waited(old)} ago)"
+    said += ["parent"] * (parent_name(known) == name) + ["paused"] * (name in known["paused"])
+    said += ["its config does not read"] * bool(a.get("stopped"))
+    if a["runs"]:
+        said.append(("runs " if there else "it ran ") + " ".join(f"#{r['id']} ({r.get('stage') or 'starting'})" for r in a["runs"]))
+    room = a.get("room") if isinstance(a.get("room"), dict) else {}
+    if there and "mem_mb" in room:
+        said.append(f"{room['mem_mb']} MB free, load {room.get('load', '-')}")
+    # one line without control characters, whatever that machine's answer has in it
+    return clip_cells(", ".join([*said, f"version {said_version(a)}"]), 1000)
+
+
+def machine_lines():
+    """`task list`: one line per machine of the board. They begin with `machine <name>:`, and none with two spaces: the
+    mod and the Kiro extension read such a line as a card."""
+    if not machines_shown():
+        return []
+    known, names = known_machines(), board(saved_ok=True)["runs_on"]["options"]
+    return [f"machine {n}: {machine_state(n, known)}" for n in names]
+
+
+OTHER_TASK = "~/.local/bin/task"  # [machines] <name>.task by default: `task` need not be on the PATH there
+SSH_EXAMPLE = "ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
+HERE = "here: "  # what `task ... --for` prints first and last, each with one JSON object (answer_for)
+REACHED = "task-hub-reached"  # what check_machine has the other machine say
+# what ssh says on stderr when the machine is there but does not let this one in
+NOT_LET_IN = r"(?i)permission denied|host key verification failed|authentication fail|tailscale ssh requires"
+
+
+class Refused(RuntimeError):
+    """The other machine's task-hub answered and did nothing, or it was never started: args are why, what to do, and the
+    step of check_machine that this is about when it is not `task`."""
+
+
+class Unanswered(RuntimeError):
+    """Nobody can tell whether the other machine did what it was asked: args are why, and what to do."""
+
+
+def machine_way(name):
+    """How this machine runs a command on the one named name: ([machines] <name>.command, <name>.task), both as
+    arguments; the first is [] when it is not set. Read when it is used, so a mistake there stops nothing else."""
+    s = config()["machines"] if config().has_section("machines") else {}
+    way = []
+    for key, default in ((f"{name}.command", ""), (f"{name}.task", OTHER_TASK)):
+        try:
+            words = shlex.split(s.get(key, "").strip() or default)
+        except ValueError as e:  # a quote left open
+            fail(f"[machines] {key} in {home(CONFIG)} cannot be read: {e}", "check its quotes (see docs/setup.md)")
+        # only the program here: a ~ of <name>.task is the other machine's
+        way.append([os.path.expanduser(words[0]), *words[1:]] if words and not default else words)
+    return way
+
+
+def no_way(name):
+    """What to do without [machines] <name>.command."""
+    return f"set  [machines]  {name}.command = {SSH_EXAMPLE} {name}  in {home(CONFIG)} (see docs/setup.md)"
+
+
+def call_there(argv, seconds):
+    """Run one command of [machines]: (its exit code, None when it had to be stopped after seconds; its stdout; the
+    lines it wrote to stderr). Never asks anything: it has no stdin and no terminal. Its output goes to files, not pipes: an
+    ssh that stays behind to share its connection (ControlPersist) would keep a pipe open, and what a call said
+    before it was stopped is still there. It is in a session of its own, so it is stopped here too when a signal ends
+    this command (a closed tab): nothing else would end one that hangs."""
+    import tempfile
+
+    def ended(number, _):
+        raise SystemExit(128 + number)
+    before = {}
+    with tempfile.TemporaryFile() as out_, tempfile.TemporaryFile() as err_:
+        try:
+            for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if number and signal.getsignal(number) == signal.SIG_DFL:  # not one that nohup has ignored
+                    before[number] = signal.signal(number, ended)
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_, stderr=err_, **AGENT_GROUP)
+            try:
+                code = proc.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                kill_call(proc)
+                code = None
+            except BaseException:
+                kill_call(proc)
+                raise
+        except OSError as e:
+            return 127, "", [f"{argv[0]}: {e.strerror or e}"]
+        finally:
+            for number, handler in before.items():
+                signal.signal(number, handler)
+        said = []
+        for f in (out_, err_):
+            f.seek(0)
+            said.append(without_controls(f.read().decode(errors="replace")))
+    return code, said[0], [line.strip() for line in said[1].splitlines() if line.strip()]
+
+
+def answer_for(name, act):
+    """`--for <name>`: another machine asks this one, which it takes for the one named name (ask_there). The first line
+    says that a task-hub is here, before anything can fail; the last one what act() did. Without the last one the other
+    side knows that it cannot tell. Only what is on this machine counts: nothing is sent on, and GitHub is not asked."""
+    out(HERE + json.dumps({"protocol": PROTOCOL, "version": VERSION}))
+    own = (machine_config() or {}).get("name")
+    if own != name.strip().lower():
+        fail(f"this is {own or 'a machine without [machine] in its config'}, not {name}",
+             f"correct [machines] {name}.command on the machine that asked, or [machine] name on this one")
+    out(HERE + json.dumps({"result": act()}))
+
+
+def heard(text):
+    """What came back of a `task ... --for`: (its first line's {protocol, version}, or None; the lines between; its last
+    line's result, or ""). Whatever a login prints before is left out."""
+    lines, marks = text.splitlines(), []
+    for n, line in enumerate(lines):
+        if line.startswith(HERE):
+            with contextlib.suppress(ValueError):
+                said = json.loads(line[len(HERE):])
+                if isinstance(said, dict):
+                    marks.append((n, said))
+    if not marks or "protocol" not in marks[0][1]:
+        return None, lines, ""
+    first, (last, end) = marks[0], marks[-1]
+    done = len(marks) > 1 and isinstance(end.get("result"), str)
+    return first[1], lines[first[0] + 1:last if done else None], end["result"] if done else ""
+
+
+def ask_there(name, args, results, seconds=0):
+    """Run `task <args>` on the machine named name: (its hello, what it printed, its result, one of results), or Refused or
+    Unanswered.
+    Only what that task-hub itself says counts, never an exit code alone: a command that is no ssh may end with 0 whatever
+    happened. seconds: MACHINE_SECONDS when left out."""
+    command, task_ = machine_way(name)
+    if not command:
+        raise Refused(f"[machines] {name}.command is not set here", f"on {name}: `task {' '.join(args)}`; or {no_way(name)}")
+    seconds = seconds or MACHINE_SECONDS
+    code, text, errors = call_there([*command, *task_, *args, "--for", name], seconds)
+    why = clip(errors[-1], 300) if errors else ""
+    hello, lines, result = heard(text)
+    says = lambda key: next((x[len(key):].strip() for x in lines if x.startswith(key)), "")
+    look = f"`task machine check {name}` shows how far this machine gets"
+    # a log may hold a line like the last one, so a log that was cut there must not count as whole
+    if result in results and (code == 0 or args[0] != "log"):
+        return hello, lines, result
+    if result and result not in results:
+        raise Unanswered(f"{name} answered {result!r}, which this task-hub does not know", "`task update` on both")
+    if code is None:
+        raise Unanswered(f"no answer from {name} in {seconds:g}s{f' ({why})' if why else ''}", look)
+    if hello and lines and lines[0].startswith("error:"):  # only there: a log has such lines of its own
+        raise Refused(f"{name} says: {lines[0][len('error:'):].strip()}", says("help:") or look, "name")
+    if hello:
+        raise Unanswered(f"the connection to {name} ended halfway (exit {code}{f', {why}' if why else ''})", look)
+    if re.match(r"unknown (command|flag)", says("error:")):
+        raise Refused(f"the task-hub on {name} is older and does not know this", f"run `task update` on {name}", "protocol")
+    if code == 127 and not shutil.which(command[0]):
+        raise Refused(f"{command[0]} was not found on this machine", f"correct [machines] {name}.command in {home(CONFIG)}")
+    if code == 127:
+        raise Refused(f"no {task_[0]} on {name} ({why or 'exit 127'})",
+                      f"set  [machines]  {name}.task  to where `task` is on {name}, in {home(CONFIG)}")
+    if code == 0:
+        raise Unanswered(f"[machines] {name}.command gave back nothing of `task` on {name}",
+                         f"it has to run what is put behind it there and print its output here, as ssh does; {look}")
+    raise Unanswered(f"cannot reach `task` on {name}: {why or says('error:') or f'the command ended with {code}'}", look)
+
+
+def runs_elsewhere(tid, what):
+    """The other machines `task log` or `task stop` (what) of the card may be about, the likeliest first; [] for this one.
+    A run that goes on here counts before all. Then the machine that says it works on the card: a person may have
+    changed its Runs on since, and a conflict fix or a replanner runs where the card is not. Then, for a log, the one
+    that ran it last (AWAY); then the card's machine; for a stop also one that said so before it stopped answering."""
+    if not machine_config() or not re.fullmatch(r"[0-9]+", tid):
+        return []
+    run_ = load_run(tid)
+    if run_.get("stage") and alive(run_):
+        return []
+    if what == "stop":  # as it is now: "not running" must not come from what this machine read long ago
+        with contextlib.suppress(RuntimeError):
+            ask_machines()
+    says_so = lambda answers: [a["name"] for a in answers for r in a["runs"] if str(r["id"]) == tid and not r.get("waits")]
+    known = known_machines()
+    found = says_so(others(known))
+    try:  # what another task-hub read lately will do for a log, not for a stop: the card may have just started
+        t = next((t for t in tasks(max_age=LIST_MAX_AGE if what == "log" else 0) if t["id"] == tid), {})
+    except RuntimeError as e:
+        if found or what == "log" and run_.get("log"):
+            return found
+        raise RuntimeError(f"cannot tell which machine runs task {tid}: {e}") from None
+    own, on, running = machine_config()["name"], (t.get("runs_on") or "").lower(), t.get("status") == IN_PROGRESS
+    if t and what == "log" and not running:
+        last = read_json(AWAY / f"{tid}.json")
+        if last.get("ran") and last.get("mark") == f"{t['updated']} {t['touched']}":
+            on = last["ran"]
+    found.append(on)
+    if running and what == "stop":
+        found += says_so([x["answer"] for x in known["seen"].values()])
+        if t.get("runs_on") == "" and not any(found):
+            fail(f"unknown which machine runs task {tid}: it is {IN_PROGRESS}, but names none, and none says that it runs it",
+                 "look at `task machine`, and ask again after the next check of each machine")
+    return [n for n in dict.fromkeys(found) if n and n != own]
+
+
+def log_there(name, a):
+    """`task log` of a card another machine ran. This machine may have a log of the task too: an earlier run, or the
+    parent's conflict fix. It is shown when there is no way to the other one, and named otherwise."""
+    tid, old = a["id"], load_run(a["id"]).get("log")
+    old = old if old and Path(old).exists() else ""
+    if old and not machine_way(name)[0]:
+        out(f"note: task {tid} is on {name}; below is what ran on this machine",
+            f"help: on {name}: `task log {tid}`; or {no_way(name)}")
+        return log_here(a)
+    try:
+        _, lines, result = ask_there(name, ["log", tid, *["--full"] * a["full"]], ("log", "none"), NET_SECONDS if a["full"] else 0)
+    except (Refused, Unanswered) as e:
+        fail(f"no log of task {tid}, which is on {name}: {e.args[0]}",
+             e.args[1] + (f". What ran on this machine: {home(old)}" if old else ""))
+    if result == "none":
+        out(f"log: task {tid} has not run on {name}", *(["note: below is what ran on this machine"] if old else []))
+        return log_here(a) if old else None
+    out(f"machine: {name}", *lines, *([f"note: what ran on this machine: {home(old)}"] if old else []))
+
+
+def stop_there(names, tid):
+    """`task stop` of a run on another machine, the first of names that has one. Three ends, never mixed up: it has the
+    signal (and still has to stop), none of them runs it, or nobody can tell, which is an error. Nothing is started
+    anywhere because of any of them."""
+    for name in names:
+        try:
+            _, lines, result = ask_there(name, ["stop", tid], ("stopping", "not running"))
+        except Refused as e:
+            fail(f"task {tid} was not stopped: {e.args[0]}", e.args[1])
+        except Unanswered as e:
+            fail(f"unknown whether the run of task {tid} on {name} got the stop: {e.args[0]}",
+                 f"{e.args[1]}; then `task log {tid}` shows whether it still runs, and `task stop {tid}` may be sent again: a "
+                 "second one changes nothing")
+        if result == "stopping":
+            out(f"machine: {name}", *lines, f"note: {name} has the signal, and the run is still stopping: the card goes "
+                                            f"{BLOCKED} once it has stopped (`task list`)")
+            return
+    out(f"task: #{tid} is not running on {' or '.join(names)} (no-op)")
+
+
+def check_machine(name):
+    """`task machine check <name>`: the way to another machine, one step after the other. Says where it ends and what to do."""
+    if not re.fullmatch(MACHINE_NAME, name):
+        fail(f"{name!r} is no machine's name", f"usage: {COMMANDS['machine'][3]}", 2)
+    if name == (machine_config() or {}).get("name"):
+        fail(f"{name} is this machine", "check it from another one", 2)
+    command, task_ = machine_way(name)
+    if not command:
+        fail(f"[machines] {name}.command is not set here", no_way(name))
+    steps = dict.fromkeys(("reach", "log_in", "task", "protocol", "name"), "not checked")
+
+    def show(*more):
+        out(f"check: {name}", *(f"  {k}: {v}" for k, v in steps.items()), *more)
+
+    def stop_at(step, why, help_):
+        steps[step] = "failed"
+        show()
+        fail(f"{name}, {step}: {why}", help_)
+    if not shutil.which(command[0]):
+        stop_at("reach", f"{command[0]} cannot be run on this machine", f"correct [machines] {name}.command in {home(CONFIG)}")
+    code, text, errors = call_there([*command, "echo", REACHED], MACHINE_SECONDS)
+    why = clip(errors[-1], 300) if errors else ""
+    if REACHED not in text.split():
+        if re.search(NOT_LET_IN, "\n".join(errors)):  # any of them: Tailscale's last line is the address to open
+            steps["reach"] = "ok"
+            stop_at("log_in", why, f"open the address, if that names one; else let this machine in on {name} (its key in ~/.ssh/authorized_keys, or Tailscale SSH), "
+                                   "without a password: nobody can type one here (docs/rex.md)")
+        stop_at("reach", why or (f"no answer in {MACHINE_SECONDS:g}s" if code is None else "the command gave back nothing of what "
+                                 f"ran there (exit {code})"),
+                f"is {name} awake and on the network? Try it by hand: {shlex.join(command)} echo hello")
+    steps.update(reach="ok", log_in="ok")
+    try:
+        hello, _, _ = ask_there(name, ["machine", "check", name], ("ok",))
+    except (Refused, Unanswered) as e:
+        why, help_, step = (*e.args, "task")[:3]
+        steps.update({k: "ok" for k in ("task", "protocol")[:("task", "protocol", "name").index(step)]})
+        stop_at(step, why, help_)
+    steps["task"] = f"ok ({clip_cells(str(hello.get('version')), 40)})"
+    if hello["protocol"] != PROTOCOL:
+        stop_at("protocol", f"{clip_cells(str(hello['protocol']), 40)} there, {PROTOCOL} here", "`task update` on both")
+    steps.update(protocol=f"ok ({PROTOCOL})", name="ok")
+    show(f"`task log` and `task stop` here reach the runs on {name}")
 
 
 # ---------- several machines: what happened on another one, taken in here ----------
@@ -11948,19 +12265,22 @@ def decide_lines(board_):
 def list_lines(board_):
     """`task list`'s lines below decide_lines; the row of board_[i] is line i + 2 here (list_watch marks it before it
     puts the others above). A pre_start_check column only with it on, in [runner] or a card's Goal, a review
-    column only when the Project has the Review field (a run's review makes it)."""
+    column only when the Project has the Review field (a run's review makes it), and the machines only when there are
+    several (machines_shown)."""
     counts = {s: sum(t["status"] == s for t in board_) for s in STATUSES if s != DONE}
     mode = readiness_mode()
     cols = ["id", "title", "status", "repo", "agent", "waits_for",
             *["pre_start_check"] * any(card_readiness(t, mode) != "off" for t in board_),
-            *["review"] * bool(board(saved_ok=True).get("review"))]
+            *["review"] * bool(board(saved_ok=True).get("review")),
+            *["machine"] * machines_shown()]  # last: the mod and the Kiro extension read a row by position
     return ["counts: " + ", ".join(f"{s}={n}" for s, n in counts.items()),
             *(table("tasks", [{**t, "status": shown_status(t),
-                                "pre_start_check": READINESS_SHOWN.get(t.get("readiness"), t.get("readiness", ""))}
+                                "pre_start_check": READINESS_SHOWN.get(t.get("readiness"), t.get("readiness", "")),
+                                "machine": t.get("runs_on")}
                                for t in board_], cols)
               if board_ else ["tasks: 0 open tasks"]),
             f"needs_you: {StatusLifecycle.needs_user_count(counts)} (Backlog to approve, In review, Blocked)",
-            *limit_lines(), *parent_lines()]
+            *limit_lines(), *machine_lines(), *parent_lines()]
 
 
 CLEAR_SCREEN, MARK, UNMARK = "\033[H\033[2J", "\033[1;33m", "\033[0m"  # ANSI: home + clear, bold yellow, reset
@@ -12585,6 +12905,8 @@ def cmd_show(a):
     lines = ["task:"] + [f"  {k}: {q(shown_status(t) if k == 'status' else t.get(k))}"
                          for k in ("id", "title", "status", "repo", "base", "agent", "url", "pr") if t.get(k)] \
         + ([f"  waits_for: {q(t['waits_for'])}"] if t.get("waits_for") else [])
+    if t.get("runs_on") and machines_shown():
+        lines += [f"  machine: {q(t['runs_on'])}", f"  machine_state: {q(machine_state(t['runs_on'].lower(), known_machines()))}"]
     body = i["body"].strip() + ("\n\n" + i["report"].replace(REPORT_MARK, "").strip() if i["report"] else "") \
         + ("\n\n" + i["replans"][-1].replace(REPLAN_MARK, "").strip() if i["replans"] else "")
     if len(body) > 1500 and not a["full"]:
@@ -12653,14 +12975,25 @@ def show_digest(t, i):
 
 
 def cmd_log(a):
+    """The output of the task's run: on this machine, or on the one that runs the card ([machines])."""
+    if a.get("for") is not None:
+        return answer_for(a["for"], lambda: log_here(a))
+    if on := runs_elsewhere(a["id"], "log"):
+        return log_there(on[0], a)
+    log_here(a)
+
+
+def log_here(a):
+    """Print the log on this machine; returns "log", or "none" when the task has not run here."""
     t = {"id": a["id"], **load_run(a["id"])}
     if not t.get("log") or not Path(t["log"]).exists():
         out(f"log: task {t['id']} has not run on this machine")
-        return
+        return "none"
     lines = Path(t["log"]).read_text(errors="replace").splitlines()
     shown = lines if a["full"] else lines[-40:]
     out(f"log: {home(t['log'])} ({len(lines)} lines)", *shown,
         *([f"help: Run `task log {t['id']} --full` for all lines"] if len(lines) > len(shown) else []))
+    return "log"
 
 
 VIEW_APP = "task-hub"
@@ -12776,14 +13109,24 @@ def cmd_view(a):
 
 
 def cmd_stop(a):
+    """Stop the task's run: on this machine, or on the one that runs the card ([machines])."""
+    if a.get("for") is not None:
+        return answer_for(a["for"], lambda: stop_here(a))
+    if on := runs_elsewhere(a["id"], "stop"):
+        return stop_there(on, a["id"])
+    stop_here(a)
+
+
+def stop_here(a):
     """Stop the task's run (or its conflict fix) on this machine as Ctrl-C in its pane does: SIGINT to `_run` alone,
-    which stops its agent itself. Reads and writes nothing on GitHub: the run moves its card."""
+    which stops its agent itself. Reads and writes nothing on GitHub: the run moves its card. Returns "stopping" once
+    the run has the signal (it has not stopped yet), or "not running"."""
     t = {"id": a["id"], **load_run(a["id"])}
     tid = t["id"]
     # no stage: the run is over and its process only ends (a record with no pid yet is of a run on its way)
     if not t.get("stage") or not alive(t):
         out(f"task: #{tid} is not running on this machine (no-op)")
-        return
+        return "not running"
     # it has a console of its own there (DETACHED), out of reach of a Ctrl-C from here; killed, it would push nothing
     # and be resumed
     if WINDOWS:
@@ -12791,14 +13134,14 @@ def cmd_stop(a):
              f"`task log {tid}` shows what it is doing")
     if t.get("stopping"):
         out(f"task: #{tid} is already stopping (no-op)")
-        return
+        return "stopping"
     if not t.get("pid"):
         fail(f"task {tid} is only starting: it has no process to stop yet", f"run `task stop {tid}` again in a few seconds")
     try:
         os.kill(int(t["pid"]), signal.SIGINT)
     except ProcessLookupError:  # it ended since alive()
         out(f"task: #{tid} is not running on this machine (no-op)")
-        return
+        return "not running"
     if t["stage"] == "conflict-fix":
         then = "its merge is undone, nothing is pushed, and the card goes Blocked"
     elif t.get("agent_pid"):
@@ -12806,6 +13149,7 @@ def cmd_stop(a):
     else:  # cmd_run ends at once there (stopped)
         then = "no agent is running, so nothing more is pushed; the next check of the board makes the card Blocked"
     out(f"stopping: task {tid} (pid {t['pid']}, {t['stage']})", f"  as with Ctrl-C: {then}")
+    return "stopping"
 
 
 def cmd_open(a):
@@ -13346,8 +13690,8 @@ def cmd_start(a):
     if gone and gone == machine:
         fail(f"{gone} does not answer, and task {t['id']} runs there", "choose another machine, or any")
     if not gone:
-        refuse_running_elsewhere(t, "wait for that run to end, or stop it there with `task stop`; two machines never run "
-                                    "one card. If that machine is gone: once `task machine` here says it does not answer, "
+        refuse_running_elsewhere(t, f"wait for that run to end, or stop it with `task stop {t['id']}`; two machines never "
+                                    "run one card. If that machine is gone: once `task machine` here says it does not answer, "
                                     f"`task start {t['id']} --machine <name or any>` starts it elsewhere")
     if not gone and t["status"] in (READY, IN_PROGRESS) and not a["agent"] and machine in (None, (t["runs_on"] or "").lower()):
         if machine:  # the machine the parent had chosen: from now on it is the person's choice
@@ -13471,8 +13815,8 @@ def cmd_done(a):
     if t["status"] == DONE:
         out(f"task: #{t['id']} already Done (no-op)")
         return
-    refuse_running_elsewhere(t, "stop it there with `task stop` first; if that machine is gone for good, close the "
-                                "Issue on GitHub")
+    refuse_running_elsewhere(t, f"stop it with `task stop {t['id']}` first; if that machine is gone for good, close "
+                                "the Issue on GitHub")
     # the lock: a sync may be resuming the run (its pane was closed) right now
     with launch_lock(t["id"]) as mine:
         if t["running"] or not mine or alive(load_run(t["id"])):  # whatever the Status: a replanner runs after Blocked
@@ -13699,10 +14043,12 @@ COMMANDS = {
              "task show <id> [--full | --digest | --json [--files]]  # the Issue and its latest report; --digest: only "
              "what to decide from; --json: the card, the Issue's body, its latest report and its comments as one JSON "
              "object; --files: also the size of its PR and the files it changes"),
-    "log": (cmd_log, ["id"], {"full": False}, "task log <id> [--full]  # the run's output on this machine"),
-    "stop": (cmd_stop, ["id"], {},
-             "task stop <id>  # stop the task's run on this machine, as Ctrl-C in its tab: what it did so far is pushed "
-             "and the card goes Blocked (not on Windows)"),
+    # --for: internal, how another machine asks this one (answer_for)
+    "log": (cmd_log, ["id"], {"full": False, "for": True}, "task log <id> [--full]  # the run's output, from the machine "
+            "that runs the card ([machines] <name>.command) when several share the board"),
+    "stop": (cmd_stop, ["id"], {"for": True},
+             "task stop <id>  # stop the task's run, on the machine that runs the card, as Ctrl-C in its tab: what it "
+             "did so far is pushed and the card goes Blocked (not on Windows)"),
     "open": (cmd_open, ["id"], {},
              "task open <id>  # open the task's worktree in your IDE ([ide] open), or print its path"),
     "new": (cmd_new, [], {"title": True, "repo": True, "base": True, "agent": True, "goal": True, "goal-file": True,
@@ -13746,9 +14092,10 @@ COMMANDS = {
              "task list [--watch] [--max-age seconds]  # the open cards, read only: starts nothing (use `task` to start "
              f"Ready cards); --watch redraws them every {WATCH_SECONDS}s; the board read by any task-hub command in the "
              f"last --max-age seconds (default {LIST_MAX_AGE}) is shown without asking GitHub, 0 always asks"),
-    "machine": (cmd_machine, ["what?", "name?"], {}, "task machine [parent <name> | pause <name> | resume <name>]  # the machines that "
+    "machine": (cmd_machine, ["what?", "name?"], {"for": True}, "task machine [parent <name> | pause <name> | resume <name> | "
+                "check <name>]  # the machines that "
                 "share the board ([machine]), which one is the parent, and the room each has; parent: that machine becomes the parent; pause: that machine starts no "
-                "new card, and what runs there goes on"),
+                "new card, and what runs there goes on; check: whether `task log` and `task stop` here reach that machine, step by step"),
     "events": (cmd_events, [], {"follow": False, "next": False, "after": True, "only": True, "digest": False},
                "task events [--follow | --next [--after N] | --after N] [--only \"In review,Blocked\"] [--digest]  # what "
                "task-hub did lately; --follow prints each new event as it happens, --next waits for the next ones and "

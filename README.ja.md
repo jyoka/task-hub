@@ -197,12 +197,12 @@ Kiro や Claude Code なら、チャットで言えば済みます(「これを�
 | `task check <番号> [--no-write]` | 着手前チェック。書いた人が気づきにくい Goal の書き漏れを、Goal とコードだけを渡されたエージェントが探し、GO か、書き足す文言つきの NO-GO を Issue と Project の Pre-start check 欄に書く(`[runner] pre_start_check` の既定の `warn` は GO のないカードの開始を知らせ、`require` なら始めない) |
 | `task review <番号> --no-write --ref <コミット>` | カードのコードのあるコミットで自動レビューを試し、判定を表示する。過去のカードで `[runner] review_mode` や安いレビューを比べる用。何も書かない |
 | `task show <番号> [--full \| --digest \| --json [--files]]` | Issue と最新のレポート(`--json` は Kiro の拡張などのプログラム向け。`--files` は PR の大きさと変えたファイルも出す) |
-| `task log <番号> [--full]` | このマシンでの実行の出力 |
-| `task stop <番号>` | このマシンでの実行を止める。タブの Ctrl-C と同じで、途中までを push し、カードは Blocked になる。動いていなければ何もしない。Windows では使えない |
+| `task log <番号> [--full]` | 実行の出力。2 台以上で使うときは、カードを動かしているマシンから読む([setup.md](docs/setup.md#ほかのマシンのログを読む止める)) |
+| `task stop <番号>` | 実行を、カードを動かしているマシンで止める。タブの Ctrl-C と同じで、途中までを push し、カードは Blocked になる。動いていなければ何もしない。Windows では使えない |
 | `task open <番号>` | worktree を IDE で開く(`[ide] open`) |
 | `task events [--follow \| --next]` | 最近の出来事(列の移動、仕分け、長引いている実行) |
 | `task stats [--flaky-days N]` | 実行の集計(レビュー、差し戻し、Blocked の理由、トークン数、費用)と、マージキューが CI を走らせ直したときに落ちたテスト([ときどき落ちるテスト](docs/usage.md#ときどき落ちるテストtask-stats-の-flaky_tests)) |
-| `task machine [parent \| pause \| resume <名前>]` | 1 つのボードを使うマシンの一覧。動かしているカードと、メモリの余裕も出す。`parent` は、そのマシンを割り当て、マージ、トリガーの受け持ち(親)にする。`pause` は、そのマシンで新しいカードを始めない([setup.md](docs/setup.md#2-台以上で-1-つのボードを使うmachine)) |
+| `task machine [parent \| pause \| resume \| check <名前>]` | 1 つのボードを使うマシンの一覧。動かしているカードと、メモリの余裕も出す。`parent` は、そのマシンを割り当て、マージ、トリガーの受け持ち(親)にする。`pause` は、そのマシンで新しいカードを始めない。`check` は、そのマシンに届くかを 1 段ずつ確かめる([setup.md](docs/setup.md#2-台以上で-1-つのボードを使うmachine)) |
 | `task digest [--since 24h]` | 終わったもの、レビュー待ち、Blocked、実行中のまとめ(`[digest] at` で毎日 ntfy に送る) |
 | `task merge [<番号>] [--cancel] [--resume <owner/name>]` | PR をマージキューに入れる(`[merge] queue = on`。既定はオフ)。`task watch` が base に追いつかせ、競合はエージェントが解き、チェックが通ったらリポジトリごとに 1 つずつマージする。マージで base の CI が赤くなったら revert の PR を作り、そのリポジトリのキューを止める(`--resume` で再開)。GitHub の runner が付かなかった CI は、失敗に数えずもう一度動かす([operations.md](docs/operations.md#マージキュー)) |
 | `task done <番号>` | 手で閉じる・取り消す |

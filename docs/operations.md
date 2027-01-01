@@ -22,6 +22,7 @@
   ボードから作ったカードなど)も、Rex が動いていれば、herdr より先に Rex に開きます。タブは In review と Blocked でも残り、Done か次の開始で閉じます。
   実行はバックグラウンドなので、タブの Ctrl-C では止まりません。`task stop <番号>` で止めます([rex.md](rex.md))。
 - **herdr なしの場合**: `task log <番号>` で最後の 40 行を、`task log <番号> --full` ですべてを表示します。
+- **ほかのマシンの実行**: 同じ `task log <番号>` で読めます。先に `[machines]` を書きます([setup.md](setup.md#ほかのマシンのログを読む止める))。
 - **途中経過**: 組み込みのエージェント(claude、codex、pi、kiro)は、手順ごとに 1 行をログ(herdr のタブ、`task log`、
   task-rs の `l`)に出します。ツールの呼び出しは `· ツール名: 何を`、エージェントの文は先頭の 1 行、サブエージェントの
   手順は 2 字下げです。最後の結果の文は全部残ります。ツールの結果の中身は出さず、1 行は 200 字までです。
@@ -1027,7 +1028,8 @@ task-hub はカードを動かしません(確認するのは PR がマージさ
 | そのほか、エージェントの外(git、GitHub の呼び出し) | その場で終わります。push はせず、変更は worktree に残ります。次の確認でカードが Blocked になります |
 | マージキューの競合の解消(`conflict-fix`) | マージを取り消します。何も push せず、カードを Blocked にします |
 | 止めている途中(もう一度打った) | 何もしません(`is already stopping (no-op)`)。push の途中で切らないためです |
-| 動いていない、別のマシンで動いている | 何もしません(`is not running on this machine (no-op)`)。終了コードは 0 です |
+| 動いていない | 何もしません(`is not running on this machine (no-op)`)。終了コードは 0 です |
+| 別のマシンで動いている(`[machine]` があるとき) | そのマシンに送ります。届いたか分からなければエラーで終わります([setup.md](setup.md#ほかのマシンのログを読む止める)) |
 | 始まったばかりで、プロセスがまだない | `is only starting` のエラーです。数秒待ってもう一度打ちます |
 | Windows | `task stop` は使えません。何も送らず、エラーで終わります([windows.md](windows.md#mac-との違い)) |
 

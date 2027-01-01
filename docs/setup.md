@@ -537,9 +537,9 @@ systemctl --user disable --now task-hub-intake  # 止めて登録も外す
 `task machine` で、マシンの一覧が見えます。読むだけです。
 
 ```
-machines[2]{name,answers,parent,runs,paused,room_mb,load}:
-  linux,yes,no,"#12",no,21400,"0.3"
-  mac (this one),yes,yes,-,no,6500,"0.4"
+machines[2]{name,answers,parent,runs,paused,room_mb,load,version}:
+  linux,yes,no,"#12",no,21400,"0.3",0.21.0
+  mac (this one),yes,yes,-,no,6500,"0.4",0.21.0
 parents: mac, linux
 take_over: ask
 phone: mac
@@ -552,6 +552,20 @@ settings: https://github.com/you/tasks/issues/90
 | `runs` | 今動かしているカード |
 | `paused` | 休ませているか |
 | `room_mb`、`load` | 最後の返事のときの、使えるメモリ(MB)と、CPU のコア 1 つあたりの混み具合。測れないマシンは `-` |
+| `version` | そのマシンの task-hub の版。カードの読み方の決まり(protocol)がこのマシンと違えば、それも出す |
+
+`task list` にも、カードの担当とマシンの様子が出ます(2 台以上のときだけ)。担当は表の最後の `machine` の列です。
+このマシンの `task watch` が最後に読んだ返事から出すので、GitHub の呼び出しは増えません。
+
+```
+tasks[1]{id,title,status,repo,agent,waits_for,machine}:
+  "12",検索を速くする,In progress,you/app,"","",linux
+machine mac: this one, parent, 6500 MB free, load 0.4, version 0.21.0
+machine linux: answers, runs #12 (agent), 21400 MB free, load 0.3, version 0.21.0
+```
+
+返事がなければ `machine linux: no answer for 16 checks, about a minute each, it ran #12 (agent), ...` と出ます。
+1 枚だけ見るなら `task show <番号>` の `machine` と `machine_state` です。
 
 次のときは、何も始めずに `error:` と直し方を出します。`task list` は読むだけなので動きます。
 
@@ -714,9 +728,68 @@ phone = linux   ; いつも起きているマシンがよい
   Blocked のあとの仕分け(replanner)も「動いている」に入ります
 - `task merge <番号>` と `--cancel` は、どのマシンでも打てます。親でなければ列だけを変え、親が次の確認で受け取ります。
   キューの一覧と `--resume` は、親で打ちます。どれが親かは `task machine` で分かります。`--cancel` したカードは、`[autopilot]` がもう一度入れません
-- `task log`、`task stop`、変更の画面は、動かしているマシンで使います
+- `task log` と `task stop` は、どのマシンでも打てます([下](#ほかのマシンのログを読む止める))。変更の画面と `task open` は、動かしているマシンで使います
 
 いつ何を変えても、1 枚のカードのエージェントは 1 台でだけ動きます。
+
+### ほかのマシンのログを読む、止める
+
+`task log` と `task stop` は、カードを動かしているマシンに送られます。そのために、相手で命令を動かす方法を `config.ini` に書きます。
+どちらからも使うなら、両方のマシンに相手の分を書きます。一覧、差し戻し、マージの承認は GitHub を通すので、この設定は要りません。
+
+```ini
+[machines]
+linux.command = ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 linux
+linux.task = ~/.local/bin/task   ; 相手で動かす task の場所。省くと、この値
+```
+
+- `linux` は `Runs on` の名前です。最後の `linux` は SSH の接続先で、`you@linux` のようにも書けます
+- 次に打った命令から効きます。`task watch` の再起動は要りません。命令の書き間違いで困るのは、`task log` と `task stop` だけです。
+  ただし `=` のない行や同じ名前の 2 行は、`config.ini` の全体が読めなくなります。動いている `task watch` は止まらず、`error:` を出して、直るまで新しいカードを始めません
+- パスワードや確認を聞かれる設定では使えません。答える画面がないためです(`BatchMode=yes` は、聞かずに失敗させます)
+- `ServerAliveInterval` と `ServerAliveCountMax` は、つながった後に固まった接続を約 15 秒で切ります。`ConnectTimeout` は、つながるまでしか
+  見ません。それでも終わらない命令は、`task` が 30 秒で止めます(`task log --full` は 120 秒)
+- SSH のほかの命令も書けます。条件は、後ろに付けた命令を相手で動かし、その出力をそのまま返すことです。シェルを通さない命令なら、
+  `linux.task` に `~` を使わずに全部の場所を書きます
+- **`rex -S linux` は、そのままでは書けません。** `rex -S` に渡せるのは Rex のコマンドで、`rex run` の出力は相手の Rex のタブに出るためです
+
+つないだら、1 段ずつ確かめます。
+
+```sh
+task machine check linux
+```
+
+```
+check: linux
+  reach: ok
+  log_in: ok
+  task: ok (0.21.0)
+  protocol: ok (3)
+  name: ok
+`task log` and `task stop` here reach the runs on linux
+```
+
+| 失敗した段 | 意味 | すること |
+|---|---|---|
+| `reach` | 届かない | 相手が起きているか、接続先の名前が合うかを見る |
+| `log_in` | 届いたが、入れない | 開くアドレスが出れば、ブラウザーで開いて確認する(Tailscale)。なければ、相手に鍵を登録する。初めての相手なら、手で 1 回つないでホストの鍵を確かめる |
+| `task` | 相手に `task` がない、または動かない | `linux.task` に場所を書く。相手の Python が 3.10 より古いときもここで止まる |
+| `protocol` | 版の決まりが違う | 両方で `task update` |
+| `name` | 別のマシンに着いた | `linux.command` の接続先か、相手の `[machine] name` を直す |
+
+`task stop` の結果は 3 つに分かれます。
+
+| 出力 | 意味 | 終了コード |
+|---|---|---|
+| `stopping: ...` と `linux has the signal, and the run is still stopping` | 合図が届きました。**まだ止まっていません。** 止まるとカードが Blocked になります | 0 |
+| `is not running on linux (no-op)` | linux では動いていませんでした | 0 |
+| `error: unknown whether the run ... got the stop` | 届いたか分かりません。接続が切れた、時間切れなどです。どのマシンが動かしているか分からないとき(`unknown which machine`)も同じです。`task log <番号>` で見てから、もう一度打ちます。2 回届いても害はありません | 1 |
+
+相手の `task` が断ったときは `error: task 12 was not stopped: linux says: ...` と、相手の理由が出ます。どの場合も、別のマシンで自動では始めません。
+
+`command` がなければ、動かしているマシンで打つ命令が `help:` に出ます。前にこのマシンでも動いていれば、`task log` はその分のログを、断り書きを付けて出します。
+
+SSH の鍵の置き方と狭め方は、[rex.md の「Linux のマシンを足す」](rex.md#linux-のマシンを足す)にあります。Rex を使わない人も同じです。
 
 | 人がしたこと | 起きること |
 |---|---|

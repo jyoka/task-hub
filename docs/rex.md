@@ -6,7 +6,7 @@ Ghostty と herdr から Rex に移っても、task-hub は今のまま使えま
 - **Rex が動いていれば、実行のログは Rex のタブに出ます。** herdr で頼んだタスクは、herdr のタブに出ます。実行はバックグラウンドで動くので、タブを閉じても止まりません
 - **返事待ち、完了、失敗は、Rex の印と通知で分かります。** Mac の Rex のアプリで確かめました
 - **Rex のタブの中で herdr を使い続けることもできます。** herdr で頼んだタスクのタブと通知は、今までと同じです
-- **task-hub を動かす Mac は 1 台のままです。** ほかの端末は、Rex でその Mac につなぎます
+- **ほかの端末は、Rex で task-hub の動く Mac につなぎます。** Linux のマシンも足して 2 台で動かすなら、[下の手順](#linux-のマシンを足す)です
 
 2026-12-28 に、macOS と Rex Server 1.1.0-preview.4 をもとに書きました。確かめていないことは、その場所に「未確認」と書いています。
 なぜこの形なのかは、設計メモ [rex-migration.md](architecture/designs/rex-migration.md) にあります。
@@ -136,7 +136,71 @@ iPad やもう 1 台の Mac からは、Rex で「task-hub が動いている Ma
 | `[machine]` を書かずに、2 台目のマシンで `task watch` や引数なしの `task` を動かす | 2 台目が、1 台目で実行中のカードを Blocked にするため。2 台で動かすなら、先に [setup.md の手順](setup.md#2-台以上で-1-つのボードを使うmachine)で設定します |
 | `rex run --host` で、task-hub を別のマシンで動かす | 上と同じで、2 台で動かすことになるため |
 
-この形は、カード #463 の調べものをもとにしています。結論は公開の Issue
+## Linux のマシンを足す
+
+Mac と Linux の 2 台でカードを動かし、どちらの前でも、同じボードを見て操作できるようにします。Rex は必須ではありません。
+1 から 4 と 6 は、Rex を使わない人も同じです。
+
+ボードの分け方と、`task` の動きは [setup.md](setup.md#2-台以上で-1-つのボードを使うmachine) にあります。ここは、つなぎ方だけです。
+
+| # | すること | 理由 |
+|---|---|---|
+| 1 | 両方に Tailscale を入れ、同じアカウントで入る。`tailscale status` に相手の名前が出れば、つながっている | 家の外でも、同じ名前で届くため |
+| 2 | Mac から Linux に入れるようにする。Linux で `tailscale set --ssh` を打つか、Mac の公開鍵を Linux の `~/.ssh/authorized_keys` に足す | Mac の前で、Linux のログを読み、止めるため |
+| 3 | Linux から Mac に入れるようにする。Mac の「リモートログイン」を入れ、**この用だけに作った鍵**の公開鍵を Mac の `~/.ssh/authorized_keys` に足す | Linux の前でも同じことをするため。要らなければ飛ばす。専用の鍵なら、ほかに響かずに外せる |
+| 4 | それぞれで 1 回、`ssh linux`、`ssh mac` と手で入る | ホストの鍵の確認は、`task` からは答えられないため |
+| 5 | Rex を使うなら、Linux に Rex のサーバーを入れ、Mac のアプリの Add Remote Host に `ssh://<ユーザー名>@<Linux の名前>` を入れる | Linux の端末を、Mac の画面に出すため |
+| 6 | 両方の `config.ini` に `[machines]` を書き、`task machine check linux`(Linux では `mac`)を打つ | `task log` と `task stop` が届くかを、1 段ずつ見るため([setup.md](setup.md#ほかのマシンのログを読む止める)) |
+
+- 手順 2 の `tailscale set --ssh` は、Tailscale を通る今の SSH の接続を止めます。Linux の画面の前で打ちます
+- Tailscale SSH の設定に確認(check mode)があると、ブラウザーでの確認を求められ、`task` からは入れません。`task machine check` の `log_in` で止まります
+- Mac を Tailscale SSH の受け手にできるのは、オープンソース版の `tailscaled` を使うときだけです。アプリ版の Mac では、手順 3 の鍵を使います
+- Linux の Rex は、サーバーと `rex` コマンドだけです。Linux の画面に Mac の Rex のタブを出すアプリは、まだありません。`ssh mac` で入ります
+
+### 両方向の鍵を置く前に
+
+**手順 2 と 3 の両方をすると、片方のマシンで動く AI からも、もう片方のシェルに届きます。** エージェントはあなたのユーザーで動き、
+あなたの SSH の設定と鍵を使えるためです。`task log` と `task stop` だけには絞られません。届く範囲を狭める方法は 3 つです。
+
+| 方法 | やり方 | 残ること |
+|---|---|---|
+| 片方向だけにする | 手順 2 か 3 の片方をしない。ない向きでは、`help:` に相手で打つ命令が出る | 残した向きには届く |
+| 鍵を使える場所を絞る | 相手の `authorized_keys` のその行の先頭に `from="100.64.0.5"`(つなぐ側の Tailscale のアドレス)と `restrict` を付ける | そのマシンの AI からは、今までどおり届く。防げるのは、盗まれた鍵を別の場所で使われること |
+| エージェントを別のユーザーで動かす | Linux は [sandbox.md](sandbox.md) の専用ユーザーにする | Mac では使えない |
+
+```text
+from="100.64.0.5",restrict ssh-ed25519 AAAA... task-hub linux
+```
+
+会社のマシンや、同僚に渡す窓には使いません。入れた端末は、相手のマシンのシェルと同じことができるためです。
+
+### 外し方
+
+| 外すもの | すること |
+|---|---|
+| Linux から Mac | Mac の `~/.ssh/authorized_keys` から、その鍵の行を消す |
+| Mac から Linux | Linux で `tailscale set --ssh=false`(先に、ほかの入り方を用意する)。鍵なら、同じように行を消す |
+| `task` の道 | 両方の `config.ini` から `[machines]` を消す。カードはそのまま 2 台で動く |
+| Linux でカードを動かすこと | `task machine pause linux`。やめるなら [setup.md の「マシンを休ませる」](setup.md#マシンを休ませる) |
+| Rex のつなぎ先 | アプリの Remote Hosts から消す(消す画面は未確認) |
+
+### 確かめたことと、読んだだけのこと
+
+2027-01-01 の時点です。
+
+| こと | どう確かめたか |
+|---|---|
+| Mac から `ssh you@linux`、Linux から `ssh mac` で入れる。Mac の Rex に Linux のつなぎ先を登録できる | 本物の 2 台で、持ち主が確かめた(2026-12-31) |
+| Mac から Linux に `task machine check` を打つと、`reach`、`log_in`、`task` が通る | 本物で確かめた。Linux は v0.20.0 なので、`protocol` で「古い」と出て止まる |
+| 両方向の一覧、差し戻し、承認、ログ、停止。固まった接続、切れた接続の扱い | 偽物の GitHub と、偽物の接続のテストだけ。**本物の 2 台では未確認** |
+| `rex -S` に渡せるのは Rex のコマンドで、`rex run` は新しい block で動く | Rex 1.1.0-preview.4 の `--help` で読んだ |
+| `tailscale set --ssh` とその外し方、check mode、Mac が受け手になれる条件 | [Tailscale の文書](https://tailscale.com/kb/1193/tailscale-ssh)で読んだだけ |
+| `from=` と `restrict` | [sshd の文書](https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT)で読んだだけ |
+| Linux の Rex の入れ方、Add Remote Host | [Rex の文書](https://www.superlogical.com/rex/docs/linux/remote-access)で読んだだけ |
+
+## この文書のもと
+
+複数の端末からつなぐ形は、カード #463 の調べものをもとにしています。結論は公開の Issue
 [#172(#463 の元の Issue)](https://github.com/jyoka/task-hub/issues/172) で読めます。#463 のカードは非公開のボードにあります。
 
 ## 安全

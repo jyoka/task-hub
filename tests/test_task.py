@@ -15222,9 +15222,10 @@ sys.exit(code)
         self.assertEqual({n: (a["leading"], a["parents"], a["protocol"]) for n, a in self.answers().items()},
                          {"mac": (True, ["mac"], 3), "linux": (False, ["mac"], 3)})
         self.assertEqual(self.tasks_made(), 0)  # it is on no board
+        version = self.task("--version").strip()
         self.assertEqual(self.task("machine").splitlines(), [
-            "machines[2]{name,answers,parent,runs,paused,room_mb,load}:", '  linux,yes,no,-,no,16000,"0.1"',
-            '  mac (this one),yes,yes,-,no,16000,"0.1"', "parents: mac", "take_over: ask", "phone: none has [notify] ntfy",
+            "machines[2]{name,answers,parent,runs,paused,room_mb,load,version}:", f'  linux,yes,no,-,no,16000,"0.1",{version}',
+            f'  mac (this one),yes,yes,-,no,16000,"0.1",{version}', "parents: mac", "take_over: ask", "phone: none has [notify] ntfy",
             "settings: https://github.com/jyoka/tasks/issues/1"])
 
     def other(self, **seen):
@@ -17174,6 +17175,313 @@ sys.exit(code)
         self.assertIn("pushed the merge of", self.task("log", tid, "--full"))
         self.assertIn("machine: mac is not the parent any more", self.watch_once())
         self.assertEqual(self.parents_state("merge-queue.json")["queue"], [])
+
+    # --- either machine shows both, and reaches the other's runs ([machines]) ---
+
+    def way(self, name, script, *more, also=""):
+        """This machine reaches the one named name by a command: script, a sh program that gets what is run there as its
+        arguments."""
+        f = self.root / f"to-{name}"
+        f.write_text(f"#!/bin/sh\n{script}\n")
+        f.chmod(0o755)
+        cfg = self.root / ".config/task-hub/config.ini"
+        cfg.write_text(cfg.read_text().split("\n[machines]\n")[0] +
+                       "\n[machines]\n" + "\n".join([f"{name}.command = {shlex.join([str(f), *more])}", also]) + "\n")
+
+    def ssh_to(self, name, home, then=""):
+        """What ssh does: the words joined, for the login shell there, in its home. gh is not to be found there: a login
+        without a terminal may have a PATH without it, and nothing here needs it."""
+        there = home / ".local/bin/task"
+        there.parent.mkdir(parents=True, exist_ok=True)
+        there.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(BIN))} "$@"\n')
+        there.chmod(0o755)
+        self.way(name, f'echo "$*" >> {home}/asked\nexport HOME={home} TASK_GH=/no/gh\ncd\nsh -c "$*"\ncode=$?\n{then}\nexit $code')
+
+    def both_ways(self):
+        """told_machines, each with a way to the other."""
+        self.told_machines(mac="\n[merge]\nqueue = on\n", linux="\n[merge]\nqueue = on\n")
+        mac = self.root
+        self.ssh_to("linux", self.linux)
+        with self.on_linux():
+            self.ssh_to("mac", mac)
+
+    def running(self, tid):
+        """The card's agent works on this machine."""
+        self.watch_once()
+        self.wait_for(lambda: self.run_state(tid).get("agent_pid") and "waiting" in Path(self.run_state(tid)["log"]).read_text())
+
+    def test_mac_shows_and_steers_what_runs_on_linux(self):
+        self.shows_and_steers(self.on_linux, contextlib.nullcontext, "linux", "mac")
+
+    def test_linux_shows_and_steers_what_runs_on_mac(self):
+        self.shows_and_steers(contextlib.nullcontext, self.on_linux, "mac", "linux")
+
+    def shows_and_steers(self, there, here, name, other):
+        """One run on the machine named name (there) is read and stopped from the other one (here), and one is sent back
+        and approved from here, with nothing done there but its watch."""
+        self.both_ways()
+        slow = self.new("slow", "Slow one", "jyoka/app", "--machine", name)
+        ok = self.new("ok", "Add hello", "jyoka/app", "--machine", name)
+        self.move(slow, "Ready")
+        with there():
+            self.running(slow)
+        self.move(ok, "Ready")
+        with there():
+            self.watch_once()
+            self.assertEqual(self.wait(ok), "In review", self.comments(ok))
+            self.wait_ended(ok)
+            self.watch_once()
+        with here():
+            self.edited_on_github()
+            self.watch_once()
+            said = self.task("list")
+            self.assertRegex(said, r"tasks\[\d+\]\{id,title,status,repo,agent,waits_for,review,machine\}:")
+            self.assertRegex(said, rf'(?m)^  "{slow}",Slow one,In progress,.*,{name}$')
+            self.assertRegex(said, rf"(?m)^machine {name}: answers,( parent,)? runs #{slow} \(agent\), \d+ MB free, "
+                                   r"load 0\.1, version \d")
+            self.assertRegex(said, rf"(?m)^machine {other}: this one,( parent,)? \d+ MB free")
+            self.assertRegex(self.task("show", slow), rf'(?m)^  machine: {name}\n  machine_state: "answers,.*#{slow} \(agent\)')
+            log = self.task("log", slow)
+            self.assertTrue(log.startswith(f"machine: {name}\nlog: ~/"), log)
+            self.assertIn("waiting", log)
+            self.assertNotIn("here:", log)
+            said = self.task("stop", slow)
+            self.assertRegex(said, rf"\Amachine: {name}\nstopping: task {slow} \(pid \d+, agent\)\n")
+            self.assertIn(f"note: {name} has the signal, and the run is still stopping", said)
+            self.assertNotIn("stopped:", said)
+        with there():
+            self.assertEqual(self.wait(slow), "Blocked")
+            self.wait_ended(slow)
+            self.assertIn("== stopped with Ctrl-C", self.task("log", slow, "--full"))
+        with here():
+            self.assertIn("== stopped with Ctrl-C", self.task("log", slow, "--full"))
+            self.assertEqual(self.task("stop", slow), f"task: #{slow} is not running on {name} (no-op)\n")
+            self.assertIn(f"runs_on: {name}", self.task("send-back", ok, "Say it louder."))
+        with there():
+            self.watch_once()
+            self.assertEqual(self.wait(ok), "In review", self.comments(ok))
+            self.wait_ended(ok)
+        self.assertIn("Say it louder.", self.agent_calls()[-1]["prompt"])
+        with here():
+            self.watch_once()
+            self.assertIn("status: wait for merge", self.task("merge", ok))
+        for _ in range(3):
+            self.both_check()
+        self.assertEqual(self.status(ok), "Done")
+        self.task("done", slow)
+
+    def test_a_command_that_is_no_ssh_needs_no_change_here(self):
+        """One with words of its own, which starts the program itself (no shell: its place is spelled out)."""
+        self.two_machines()
+        tid = self.new("slow", "Slow one", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.running(tid)
+        self.ssh_to("linux", self.linux)
+        self.way("linux", f'[ "$1 $2 $3" = "-S linux --" ] || exit 9\nshift 3\necho welcome\nHOME={self.linux} "$@"\necho bye',
+                 "-S", "linux", "--", also=f"linux.task = {self.linux}/.local/bin/task")
+        self.assertIn("  name: ok", self.task("machine", "check", "linux"))
+        self.assertIn("waiting", self.task("log", tid))
+        self.assertIn("linux has the signal", self.task("stop", tid))
+        with self.on_linux():
+            self.assertEqual(self.wait(tid), "Blocked")
+            self.wait_ended(tid)
+
+    def test_a_stop_nobody_can_tell_the_end_of_is_never_a_success(self):
+        self.env["TASK_MACHINE_SECONDS"] = "3"
+        self.two_machines()
+        tid = self.new("slow", "Slow one", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.running(tid)
+        hello = 'echo \'here: {"protocol": 3, "version": "1"}\''
+        for script, why in (
+                ("echo 'ssh: connect to host linux port 22: Operation timed out' >&2; exit 255",
+                 "cannot reach `task` on linux: ssh: connect to host linux port 22: Operation timed out"),
+                ("sleep 30", "no answer from linux in 3s"),
+                (f"{hello}; sleep 30 & wait", "no answer from linux in 3s"),  # frozen once it was connected
+                (f"{hello}; echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255",
+                 "the connection to linux ended halfway (exit 255, client_loop: send disconnect: Broken pipe)"),
+                (f"{hello}", "the connection to linux ended halfway (exit 0)"),
+                ("exit 0", "gave back nothing of `task` on linux"),
+                ('echo "stopping: $*"', "gave back nothing of `task` on linux"),
+                (f"{hello}; echo 'here: {{\"result\": \"paused\"}}'", "which this task-hub does not know")):
+            with self.subTest(script):
+                self.way("linux", script)
+                began = time.monotonic()
+                said = self.task("stop", tid, code=1)
+                self.assertLess(time.monotonic() - began, 15)
+                self.assertTrue(said.startswith(f"error: unknown whether the run of task {tid} on linux got the stop: "), said)
+                self.assertIn(why, said)
+                self.assertRegex(said, rf"(?m)^help: .*`task log {tid}` shows whether it still runs")
+                self.assertIn(f"no log of task {tid}, which is on linux: ", self.task("log", tid, code=1))
+        self.way("linux", f"{hello}; echo 'log: x (9 lines)'; echo 'error: npm test failed'; exit 255")
+        self.assertIn("the connection to linux ended halfway (exit 255)", self.task("log", tid, code=1))
+        # what the task-hub there says itself is told apart from the connection, and is no doubt: nothing was stopped
+        for script, why in (
+                (f"{hello}; echo 'error: task {tid} is only starting'; echo 'help: try again'; exit 1",
+                 f"linux says: task {tid} is only starting\nhelp: try again"),
+                ("echo 'error: unknown flag --for for `stop`'; exit 2", "the task-hub on linux is older and does not know this"),
+                ("echo 'sh: no such file' >&2; exit 127", "no ~/.local/bin/task on linux (sh: no such file)")):
+            with self.subTest(script):
+                self.way("linux", script)
+                self.assertIn(f"error: task {tid} was not stopped: {why}", self.task("stop", tid, code=1))
+        self.assertEqual((self.status(tid), self.runs_on(tid)), ("In progress", "linux"))  # nothing starts it elsewhere
+        self.assertEqual(len(self.agent_calls()), 1)
+        with self.on_linux():
+            self.assertFalse(self.run_state(tid).get("stopping"))
+        # the signal went, and only the way back broke: what was said still counts
+        self.ssh_to("linux", self.linux, then="code=255")
+        self.assertIn("linux has the signal", self.task("stop", tid))
+        with self.on_linux():
+            self.assertEqual(self.wait(tid), "Blocked")
+            self.wait_ended(tid)
+
+    def test_a_stop_finds_the_run_whatever_its_card_says_meanwhile(self):
+        """A person changed or cleared Runs on while linux runs the card, and linux has not put it back yet."""
+        self.two_machines()
+        tid = self.new("slow", "Slow one", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.running(tid)
+            self.wait_for(lambda: self.watch_once() and self.answers()["linux"]["runs"])
+        for name in ("mac", ""):
+            with self.subTest(name):
+                self.runs_on(tid, name)
+                self.edited_on_github()
+                self.assertIn("[machines] linux.command is not set here", self.task("stop", tid, code=1))
+        db = self.gh()
+        issue = db["issues"][db["machines_issue"]]
+        issue["comments"], kept = [], issue["comments"]
+        self.save_db(db)
+        self.assertIn(f"error: unknown which machine runs task {tid}", self.task("stop", tid, code=1))
+        db["issues"][db["machines_issue"]]["comments"] = kept
+        self.save_db(db)
+        self.ssh_to("linux", self.linux)
+        self.assertIn("linux has the signal", self.task("stop", tid))
+        with self.on_linux():
+            self.wait_ended(tid)
+
+    def test_a_command_to_another_machine_ends_with_the_one_that_sent_it(self):
+        """A closed tab (SIGHUP) or SIGTERM: the command has a session of its own, and would hang on for good."""
+        self.two_machines()
+        self.way("linux", f"echo $$ > {self.root}/way-pid\nexec sleep 60")
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number):
+                (self.root / "way-pid").unlink(missing_ok=True)
+                sent = subprocess.Popen([str(BIN), "machine", "check", "linux"], env=self.env, stdout=subprocess.DEVNULL)
+                self.addCleanup(sent.kill)
+                self.wait_for(lambda: (self.root / "way-pid").exists() and (self.root / "way-pid").read_text().strip())
+                pid = int((self.root / "way-pid").read_text())
+                sent.send_signal(number)
+                self.assertEqual(sent.wait(timeout=10), 128 + number)
+                self.wait_for(lambda: process_gone(pid))
+
+    def test_without_a_way_to_the_machine_the_command_to_type_there_is_shown(self):
+        self.two_machines()
+        tid = self.new("slow", "Slow one", "jyoka/app", "--machine", "linux")
+        self.move(tid, "Ready")
+        with self.on_linux():
+            self.running(tid)
+        for what in ("log", "stop"):
+            said = self.task(what, tid, code=1)
+            self.assertIn("[machines] linux.command is not set here", said)
+            self.assertRegex(said, rf"help: on linux: `task {what} {tid}`; or set  \[machines\]  linux.command = ssh .*"
+                                   r"ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 linux")
+        self.way("linux", "exit 0", also='mac.command = "left open')  # a mistake there is the commands' alone
+        cfg = self.root / ".config/task-hub/config.ini"
+        cfg.write_text(cfg.read_text().replace("linux.command = ", "linux.command = '"))
+        self.assertIn("[machines] linux.command in ~/.config/task-hub/config.ini cannot be read", self.task("stop", tid, code=1))
+        self.assertNotIn("error:", self.watch_once())
+        self.assertNotIn("error:", self.task("list"))
+        with self.on_linux():
+            self.task("stop", tid)
+            self.assertEqual(self.wait(tid), "Blocked")
+            self.wait_ended(tid)
+
+    def test_the_way_to_a_machine_is_checked_one_step_after_the_other(self):
+        self.env["TASK_MACHINE_SECONDS"] = "3"
+        self.two_machines()
+        self.assertIn("[machines] linux.command is not set here", self.task("machine", "check", "linux", code=1))
+        self.zero_calls()
+        self.ssh_to("linux", self.linux)
+        version = self.task("--version").strip()
+        self.assertEqual(self.task("machine", "check", "linux").splitlines()[:6], [
+            "check: linux", "  reach: ok", "  log_in: ok", f"  task: ok ({version})", "  protocol: ok (3)", "  name: ok"])
+        hello = 'case "$*" in echo*) echo task-hub-reached; exit;; esac; '
+        for script, ok, failed, why in (
+                ("echo 'ssh: Could not resolve hostname linux' >&2; exit 255", 0, "reach", "Could not resolve hostname"),
+                ("sleep 30", 0, "reach", "no answer in 3s"),
+                ("exit 0", 0, "reach", "gave back nothing"),
+                ("echo 'you@linux: Permission denied (publickey).' >&2; exit 255", 1, "log_in", "Permission denied"),
+                ("echo '# Tailscale SSH requires an additional check.' >&2; echo '# To authenticate, visit: https://login.tailscale.com/a/1' "
+                 ">&2; sleep 30", 1, "log_in", "visit: https://login.tailscale.com/a/1"),
+                (hello + "echo 'sh: task: not found' >&2; exit 127", 2, "task", "no ~/.local/bin/task on linux"),
+                (hello + "echo 'SyntaxError: invalid syntax' >&2; exit 1", 2, "task", "SyntaxError"),
+                (hello + "echo 'error: unknown command'; exit 2", 3, "protocol", "is older"),
+                (hello + """echo 'here: {"protocol": 2, "version": "0.1"}'; echo 'here: {"result": "ok"}'""", 3, "protocol", "2 there, 3 here")):
+            with self.subTest(script):
+                self.way("linux", script)
+                said = self.task("machine", "check", "linux", code=1)
+                steps = re.findall(r"(?m)^  (\w+): (ok|failed|not checked)", said)
+                self.assertEqual([k for k, _ in steps], ["reach", "log_in", "task", "protocol", "name"])
+                self.assertEqual([v for _, v in steps], ["ok"] * ok + ["failed"] + ["not checked"] * (4 - ok))
+                self.assertRegex(said, rf"(?m)^error: linux, {failed}: .*{re.escape(why)}")
+                self.assertRegex(said, r"(?m)^help: \S")
+        (self.root / "to-linux").chmod(0o644)  # this machine's own "Permission denied"
+        self.assertRegex(self.task("machine", "check", "linux", code=1), "error: linux, reach: .*to-linux cannot be run on this machine")
+        self.way("linux", hello + """printf 'here: {"protocol": 3, "version": "\\\\u001b]0;x\\\\u0007\\\\n  1"}\\nhere: {"result": "ok"}\\n'""")
+        self.assertIn("  task: ok (]0;x 1)\n", self.task("machine", "check", "linux"))
+        self.ssh_to("linux", self.root)  # it leads back here: nothing of this machine's is shown or stopped for linux's
+        self.assertIn("error: linux, name: linux says: this is mac, not linux", self.task("machine", "check", "linux", code=1))
+        self.assertEqual(self.gh()["gh_calls"], [])
+        for bad in ("mac", "my linux"):
+            self.task("machine", "check", bad, code=2)
+
+    def test_a_machine_that_does_not_answer_is_said_in_the_list(self):
+        self.two_machines()
+        self.assertIn("machine linux: has not answered yet", self.task("list"))
+        self.both_check()
+        self.watch_once()
+        self.share_settings("paused = linux")
+        self.watch_once()
+        self.assertRegex(self.task("list"), r"(?m)^machine linux: answers, paused, 16000 MB free")
+        self.other(same=16)
+        self.assertRegex(self.task("list"), r"(?m)^machine linux: no answer for 16 checks, about a minute each, paused, version")
+        f = self.state_file("machines.json")
+        f.write_text(json.dumps({**json.loads(f.read_text()), "read_at": time.time() - 7200}))
+        self.assertIn("about a minute each (as read 2 h ago)", self.task("list"))
+        known = json.loads(f.read_text())
+        for x in known["seen"].values():  # whatever an answer has in it: the mod would take such a line for a card
+            x["answer"].update(version='1\n  "99",fake', runs=[{"id": "1", "stage": "a\n  b\x1b[2J"}])
+        f.write_text(json.dumps(known))
+        self.assertEqual([x for x in self.task("list").splitlines() if x.startswith("  ") or "\x1b" in x], [])
+        self.runs_on_options("mac")  # one machine: as before there were several
+        self.task("list", "--max-age", "0")
+        self.assertNotIn("machine", self.task("list"))
+
+    def test_the_log_of_a_card_is_the_one_of_the_machine_that_ran_it_last(self):
+        self.both_ways()
+        tid = self.linux_ran()
+        self.watch_once()
+        self.runs_on(tid, "mac")  # for its next run
+        self.edited_on_github()
+        self.assertTrue(self.task("log", tid).startswith("machine: linux\nlog: "))
+        self.task("send-back", tid, "Again.")
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.watch_once()
+        self.assertTrue(self.task("log", tid).startswith("log: "))
+        with self.on_linux():
+            self.watch_once()
+            said = self.task("log", tid)
+            self.assertTrue(said.startswith("machine: mac\nlog: "))
+            self.assertIn(f"note: what ran on this machine: ~/.local/state/task-hub/logs/{tid}.log", said)
+            cfg = self.root / ".config/task-hub/config.ini"
+            cfg.write_text(cfg.read_text().replace("mac.command", "win.command"))
+            said = self.task("log", tid)  # no way there: its own log, as before there was one, and says so
+            self.assertTrue(said.startswith(f"note: task {tid} is on mac; below is what ran on this machine\nhelp: on mac: `task log {tid}`"))
+            self.assertIn("\nlog: ~/", said)
 
     def test_the_line_for_other_machines_is_in_comments_only_with_machine_and_stays_out_of_the_rest(self):
         with unittest.mock.patch.dict(os.environ, self.env):
