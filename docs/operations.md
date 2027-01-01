@@ -115,7 +115,8 @@ help: restart it with `launchctl kickstart -k gui/501/com.task-hub.watch`; if yo
   読めないときも、`error:` の前に `watch:` の行が出ます。時刻が新しければ GitHub の側、古ければ `task watch` の側の問題です
 - **長い確認**: 大きな clone や GitHub の時間切れが続くと、1 回の確認が 5 分を超えることがあります。中の処理が進んでいる間は
   異常にせず、`; the next one is still going on` と付けます。clone は最長 10 分かかるので、その間は 11 分まで待ちます
-- **スリープ**: スリープから戻った直後は異常と出ることがあります。1 分ほどで次の確認が終わると消えます
+- **スリープ**: スリープから戻った直後は異常と出ることがあります。1 分ほどで次の確認が終わると消えます。
+  自動のスリープは `keep_awake` で防げます([実行中にマシンを眠らせない](#実行中にマシンを眠らせないkeep_awake))
 - **やめたとき**: Ctrl-C で止めるか、アンインストールすると、何も出なくなります。ほかの止め方(`launchctl bootout`、
   ペインを閉じる)は、事故で止まったときと区別できないので、異常と出ます。`help:` の行のファイルを消せば、すぐに出なくなります。
   消さなくても、プロセスがなければ 7 日で出なくなります
@@ -907,6 +908,7 @@ OpenAI には API キーで残高を読む公式の API が見当たりません
 | トリガーが作ったものの記録([triggers.md](triggers.md)) | `~/.local/state/task-hub/triggers.json` |
 | 毎日のまとめを送った日 | `~/.local/state/task-hub/digest.json` |
 | `task watch` の最後の確認の時刻 | `~/.local/state/task-hub/watch.json` |
+| `keep_awake` が効かないと最後に知らせた理由 | `~/.local/state/task-hub/keep-awake.json` |
 | 直近に読んだボード(`task list` が共有) | `~/.local/state/task-hub/board-cache.json`、`board-meta.json` |
 | リポジトリのクローン | `~/.local/share/task-hub/repos/<owner>/<name>` |
 | worktree | `~/.local/share/task-hub/worktrees/<番号>` |
@@ -1072,6 +1074,55 @@ Issue を閉じるか、`task done <番号>` を実行します。そのタス�
 `~/.config/task-hub/config.ini` の `[runner]` に `parallel = <数>` を書きます(1 以上、既定 5)。次の確認から
 その数まで始めます。エージェントの CLI は 1 つで数百 MB のメモリを使うので、性能の低い PC では 1 か 2 にします。
 0 や数でない値を書くと、`error: [runner] parallel must be a whole number, 1 or more` で止まります。
+
+## 実行中にマシンを眠らせない(`keep_awake`)
+
+`~/.config/task-hub/config.ini` の `[runner]` に `keep_awake` を書くと、マシンが自動で眠るのを防ぎます。画面は今までどおり消えます。
+
+| 値 | 自動のスリープを防ぐ間 |
+|---|---|
+| `off`(既定) | 防がない |
+| `runs` | カードの実行と、マージキューの競合の解消が動いている間 |
+| `always` | `runs` の間に加えて、`task watch` が動いている間 |
+
+- 実行ごとに 1 つずつ防ぐので、2 枚が同時に動くときは、両方が終わるまで続きます
+- 実行や `task watch` を強制終了しても、防ぐプロセスは残りません
+- 利用の上限で止まって待つ間、手元のマシンでの CI のテスト、`task check` と `task review` の間は、`runs` では防ぎません
+- `task watch` は、書き換えた値を次の確認で読みます。動いている実行には効かず、次の実行から効きます
+- マシンの電源の設定は変えません。`sudo` も使いません
+
+効いているかは、実行中に次で見ます。
+
+| OS | 使う命令 | 確かめ方 |
+|---|---|---|
+| Mac | `caffeinate -i` | `pmset -g assertions` に `caffeinate` の `PreventUserIdleSystemSleep` が出る |
+| Linux | `systemd-inhibit` | `systemd-inhibit --list` に `task-hub` が出る |
+
+### 効かない場合
+
+| 場合 | 起きること |
+|---|---|
+| ノート PC のふたを閉じた | 眠ります。防ぐのは、操作がないときの自動のスリープだけです |
+| 手でスリープを選んだ | Mac は眠ります。Linux の systemd 257 以上では、実行の間の `systemctl suspend` が断られます |
+| systemd が 257 より古い Linux | デスクトップ(GNOME など)が自分で眠るときは、防げないことがあります。古い systemd は、同じユーザーが頼んだ防止を無視するためです |
+| ログインの画面のないサービスから動かす Linux | systemd がスリープの防止を断ることがあります。そのときは弱い防止(`idle`)だけを使い、実行のログに 1 行書きます。systemd 自身の自動のスリープ(`IdleAction`)だけに効きます |
+| Windows | 対応していません。Windows の電源の設定で、眠らないようにします |
+
+Mac は本物で確かめました(macOS 26、2027-01-02)。**Linux は本物では未確認です。** 偽物の `systemd-inhibit` のテストと、
+[systemd の変更履歴](https://github.com/systemd/systemd/blob/main/NEWS)(257 の節)、
+[systemd の文書](https://systemd.io/INHIBITOR_LOCKS/)、systemd と GNOME のコードから書いています。
+
+### `keep_awake: ...; this machine may sleep by itself while a task runs`
+
+防げていません。実行はそのまま続きます。実行のログに 1 回出し、通知も出します。通知は、同じ理由なら 1 回だけです。
+`[notify] events` に書いていなくても出ます。
+
+| 文 | すること |
+|---|---|
+| `[runner] keep_awake must be off, runs or always; got ...` | 値を直します。直すまでは `off` と同じです |
+| `... cannot be run` | その命令が `PATH` にあるかを見ます。systemd のない Linux では使えません |
+| `... ended (...)` | かっこの中が理由です。その実行では、もう防ぎません。次の実行でまた試します。`task watch` の分は、再起動するとまた試します |
+| `keep_awake works on macOS and Linux only` | Windows です。`keep_awake` の行を消します |
 
 ## ディスクの整理
 

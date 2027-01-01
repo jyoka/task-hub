@@ -1705,6 +1705,30 @@ ONE_RUN_CALLS = ["field-list", "item-list", "item-edit", "move-to-top", "item-li
 STATUS_OPTIONS = ["Backlog", "Ready", "In progress", "In review", "Blocked", "Done"]  # GitHub's spelling
 
 
+# systemd-inhibit: notes how it was called, and runs its command while it "holds the lock", as the real one does. The
+# file inhibit-mode says what goes wrong: "no-sleep" (only the idle lock is allowed), "none" (neither), "no-bus"
+FAKE_INHIBIT = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+root = os.path.dirname(os.path.abspath(__file__))
+options = [a for a in sys.argv[1:] if a.startswith("--")]
+command = sys.argv[1 + len(options):]
+mode = open(f"{root}/inhibit-mode").read() if os.path.exists(f"{root}/inhibit-mode") else ""
+what = next(a for a in options if a.startswith("--what="))
+def note(**more):
+    with open(f"{root}/inhibits.jsonl", "a") as f:
+        f.write(json.dumps({"what": what[7:], "options": options, "pid": os.getpid(), **more}) + "\n")
+if mode == "no-bus":
+    note()
+    sys.exit("Failed to connect to bus: No such file or directory")
+if mode == "none" or mode == "no-sleep" and "sleep" in what:
+    note()
+    sys.exit("Failed to inhibit: Access denied")
+child = subprocess.Popen(command)
+note(child=child.pid)
+sys.exit(child.wait())
+'''
+
+
 def heed_ctrl_c():
     """preexec_fn of a program a test sends SIGINT to: Ctrl-C ends it, as in a terminal. A shell without job control
     starts `python3 tests/run.py &` with SIGINT ignored, and what the tests start inherits that."""
@@ -17744,6 +17768,238 @@ sys.exit(code)
         tid = self.linux_ran()
         self.assertIn('task-hub run: {"machine": "linux", "status": "In review"', self.comments(tid)[-1])
         self.assertNotIn("task-hub run:", self.task("show", tid) + self.task("show", tid, "--json"))
+
+    # --- [runner] keep_awake: this machine does not sleep by itself while a card runs ---
+
+    def awake_config(self, value, extra=""):
+        self.write_config()
+        cfg = self.root / ".config/task-hub/config.ini"
+        cfg.write_text(cfg.read_text().replace("[runner]\n", f"[runner]\nkeep_awake = {value}\n") + extra)
+
+    def fake_inhibit(self, mode=""):
+        """Linux, as far as keep_awake goes, with a fake systemd-inhibit."""
+        f = self.root / "fakebin/systemd-inhibit"
+        f.write_text(FAKE_INHIBIT)
+        f.chmod(0o755)
+        (self.root / "fakebin/inhibit-mode").write_text(mode)
+        self.env["TASK_AWAKE_PLATFORM"] = "linux"
+
+    def inhibits(self):
+        f = self.root / "fakebin/inhibits.jsonl"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def caffeinates(self, pid):
+        """The real caffeinate processes that wait for pid."""
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True).stdout
+        return [int(line.split()[0]) for line in ps.splitlines() if line.split()[1:] == ["caffeinate", "-i", "-w", str(pid)]]
+
+    def run_pid(self, tid):
+        return int(self.run_state(tid)["pid"])
+
+    def release_agents(self, tid):
+        """End a "slow" agent; its run goes on to its report."""
+        os.killpg(int(self.run_state(tid)["agent_pid"]), signal.SIGTERM)
+
+    def awake_told(self):
+        return [n for n in self.notifications() if "may sleep" in " ".join(n)]
+
+    def started_slow(self, title="Add hello"):
+        tid = self.new("slow", title)
+        self.task("start", tid)
+        self.wait_for(lambda: self.run_state(tid).get("agent_pid") and self.agent_calls())
+        return tid
+
+    @unittest.skipUnless(sys.platform == "darwin", "caffeinate is macOS's")
+    def test_a_run_keeps_the_mac_awake_until_it_ends_each_its_own(self):
+        self.awake_config("runs")
+        first, second = self.started_slow("first"), self.started_slow("second")
+        pids = {tid: self.run_pid(tid) for tid in (first, second)}
+        for pid in pids.values():
+            self.wait_for(lambda: len(self.caffeinates(pid)) == 1)
+        self.release_agents(first)
+        self.wait_for(lambda: process_gone(pids[first]) and not self.caffeinates(pids[first]))
+        self.assertEqual(len(self.caffeinates(pids[second])), 1)  # the other card still runs
+        os.kill(pids[second], signal.SIGKILL)  # no time to clean up
+        self.wait_for(lambda: not self.caffeinates(pids[second]))
+        self.assertEqual(self.awake_told(), [])
+        os.killpg(int(self.run_state(second)["agent_pid"]), signal.SIGKILL)
+
+    def test_a_run_keeps_linux_awake_until_it_ends_each_its_own(self):
+        self.awake_config("runs")
+        self.fake_inhibit()
+        first, second = self.started_slow("first"), self.started_slow("second")
+        self.wait_for(lambda: len(self.inhibits()) == 2)
+        one, other = self.inhibits()
+        self.assertEqual(one["options"][0], "--what=sleep:idle")
+        self.assertIn("--mode=block", one["options"])
+        self.release_agents(first)
+        self.wait_for(lambda: process_gone(one["pid"]) and process_gone(one["child"]))
+        self.assertFalse(process_gone(other["pid"]) or process_gone(other["child"]))  # the other card still runs
+        os.kill(self.run_pid(second), signal.SIGKILL)
+        self.wait_for(lambda: process_gone(other["pid"]) and process_gone(other["child"]))
+        self.assertEqual((len(self.inhibits()), self.awake_told()), (2, []))
+        os.killpg(int(self.run_state(second)["agent_pid"]), signal.SIGKILL)
+
+    def nothing_kept_awake(self):
+        self.fake_inhibit()
+        tid = self.new()
+        self.zero_calls()
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.gh()["gh_calls"], ONE_RUN_CALLS)
+        self.assertNotIn("keep_awake", self.task("log", tid, "--full") + self.watch_once())
+        self.assertEqual((self.inhibits(), self.awake_told()), ([], []))
+        self.assertEqual(list((self.root / ".local/state/task-hub").glob("keep-awake*")), [])
+
+    def test_without_keep_awake_nothing_is_started_or_said(self):
+        self.nothing_kept_awake()
+
+    def test_keep_awake_off_starts_nothing_and_says_nothing(self):
+        self.awake_config("off")
+        self.nothing_kept_awake()
+
+    def test_keep_awake_asks_github_nothing(self):
+        self.awake_config("always")
+        self.fake_inhibit()
+        tid = self.new()
+        self.zero_calls()
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.assertEqual(self.gh()["gh_calls"], ONE_RUN_CALLS)
+        self.assertEqual(len(self.inhibits()), 1)  # always: the run has its own too, without a `task watch`
+
+    def goes_on_and_says_once(self, said, value="runs"):
+        """Once in each run's log, and one notification for all the runs with the same reason."""
+        self.awake_config(value)
+        for _ in range(2):
+            tid = self.new("ok")
+            self.task("start", tid)
+            self.assertEqual(self.wait(tid), "In review")
+            self.wait_ended(tid)
+            log = self.task("log", tid, "--full")
+            self.assertEqual(log.count("keep_awake: "), 1, log)
+            self.assertIn(f"== keep_awake: {said}; this machine may sleep by itself while a task runs", log)
+        self.wait_for(self.awake_told)
+        self.assertEqual(len(self.awake_told()), 1)
+        self.assertIn(said, " ".join(self.awake_told()[0]))
+
+    def test_a_run_goes_on_with_a_keep_awake_that_does_not_read(self):
+        self.fake_inhibit()
+        self.goes_on_and_says_once("[runner] keep_awake must be off, runs or always; got 'yes'", "yes")
+        self.assertEqual(self.inhibits(), [])
+
+    @unittest.skipIf(shutil.which("systemd-inhibit"), "this machine has the real one")
+    def test_a_run_goes_on_without_the_command_that_keeps_the_machine_awake(self):
+        self.env["TASK_AWAKE_PLATFORM"] = "linux"
+        self.goes_on_and_says_once("systemd-inhibit cannot be run (No such file or directory)")
+
+    def test_a_run_goes_on_when_the_system_refuses_to_stay_awake(self):
+        self.fake_inhibit("none")
+        self.goes_on_and_says_once("systemd-inhibit ended (Failed to inhibit: Access denied)")
+
+    def test_a_run_goes_on_without_logind(self):
+        self.fake_inhibit("no-bus")
+        self.goes_on_and_says_once("systemd-inhibit ended (Failed to connect to bus: No such file or directory)")
+        self.assertEqual(len(self.inhibits()), 2)  # once per run: no second try, as after a refusal
+
+    def test_a_run_goes_on_on_a_system_keep_awake_does_not_know(self):
+        self.env["TASK_AWAKE_PLATFORM"] = "win32"
+        self.goes_on_and_says_once("keep_awake works on macOS and Linux only")
+
+    def test_a_run_goes_on_when_what_keeps_the_machine_awake_dies(self):
+        self.awake_config("runs")
+        self.fake_inhibit()
+        for n in (1, 2):  # it held in between: the second time is news again
+            tid = self.started_slow()
+            self.wait_for(lambda: len(self.inhibits()) == n)
+            held = self.inhibits()[-1]
+            time.sleep(2.5)  # AWAKE_SETTLED: it holds
+            os.kill(held["pid"], signal.SIGKILL)
+            self.wait_for(lambda: len(self.awake_told()) == n)
+            self.wait_for(lambda: process_gone(held["child"]))
+            self.assertFalse(process_gone(self.run_pid(tid)))
+            self.release_agents(tid)
+            self.wait_ended(tid)
+            self.assertEqual(self.task("log", tid, "--full").count("== keep_awake: systemd-inhibit ended (stopped by signal 9)"), 1)
+            self.assertEqual(len(self.inhibits()), n)  # not started again
+
+    def test_linux_keeps_the_idle_lock_where_the_sleep_lock_is_refused(self):
+        """A service without a logged-in session: logind refuses it `sleep`."""
+        self.awake_config("runs")
+        self.fake_inhibit("no-sleep")
+        tid = self.started_slow()
+        self.wait_for(lambda: "keep_awake: the system allows only the idle lock here" in self.task("log", tid, "--full"))
+        self.assertEqual([i["what"] for i in self.inhibits()], ["sleep:idle", "idle"])
+        held = self.inhibits()[-1]
+        self.assertFalse(process_gone(held["pid"]))
+        self.release_agents(tid)
+        self.wait_for(lambda: process_gone(held["pid"]) and process_gone(held["child"]))
+        self.assertEqual(self.awake_told(), [])
+
+    def test_a_conflict_fix_keeps_the_machine_awake(self):
+        self.write_config(extra="[merge]\nqueue = on\n")
+        tid = self.new("ok FIX=gated")
+        self.task("start", tid)
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+        self.push_to_main("hello.txt", "other\n")
+        self.awake_config("runs", "[merge]\nqueue = on\n")
+        self.fake_inhibit()
+        self.task("merge", tid)
+        self.wait_for(lambda: self.task() and "fixing" in self.task("log", tid, "--full"))
+        self.wait_for(lambda: len(self.inhibits()) == 1)
+        held = self.inhibits()[0]
+        self.assertFalse(process_gone(held["pid"]))
+        Path(self.env["TASK_TEST_AGENT_CALLS"] + ".fix").touch()
+        self.fix_ended(tid)
+        self.wait_for(lambda: process_gone(held["pid"]) and process_gone(held["child"]))
+
+    def test_task_watch_keeps_the_machine_awake_with_always_only(self):
+        self.fake_inhibit()
+        self.awake_config("runs")
+        self.assertIn("watch: checking", self.watch_once())
+        self.assertEqual(self.inhibits(), [])
+        self.awake_config("always")
+        p = subprocess.Popen([str(BIN), "watch"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+        try:
+            self.wait_for(lambda: len(self.inhibits()) == 1)
+            held = self.inhibits()[0]
+            self.assertFalse(process_gone(held["pid"]))
+        finally:
+            p.kill()
+            p.wait(timeout=20)
+        self.wait_for(lambda: process_gone(held["pid"]) and process_gone(held["child"]))
+
+    def test_task_watch_follows_keep_awake_while_it_runs(self):
+        """Each check calls keep_awake with the config read anew."""
+        loader = importlib.machinery.SourceFileLoader("task_awake", str(TASK_HUB))
+        task = importlib.util.module_from_spec(importlib.util.spec_from_loader("task_awake", loader))
+        self.fake_inhibit()
+        said, when = [], ("always",)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            loader.exec_module(task)
+
+            def check(value, last):
+                self.awake_config(value)
+                task.config.cache_clear()
+                return task.keep_awake(when, said.append, last)
+            awake = check("always", None)
+            self.wait_for(lambda: len(self.inhibits()) == 1)
+            self.assertIs(check("always", awake), awake)
+            held, runs = self.inhibits()[0], check("runs", awake)
+            self.wait_for(lambda: process_gone(held["pid"]) and process_gone(held["child"]))
+            self.assertEqual(said, [])  # stopped on purpose
+            bad = check("sometimes", runs)
+            self.assertIs(check("sometimes", bad), bad)
+            self.assertEqual(len(said), 1, said)
+            last = check("always", bad)
+            self.wait_for(lambda: len(self.inhibits()) == 2)
+            check("off", last)
+            self.wait_for(lambda: process_gone(self.inhibits()[1]["pid"]))
+        self.assertEqual((len(said), len(self.inhibits())), (1, 2))
 
     def test_one_machine_asks_github_nothing_about_machines(self):
         """lld.md 9: without [machine], every GitHub call is as before it."""

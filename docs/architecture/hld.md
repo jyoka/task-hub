@@ -258,6 +258,10 @@ replanner の途中で止まっても、その書き換えは記録から戻し�
 カードを Blocked にして段階を残します。時刻を過ぎた最初の同期が、同じ段階から続けます。上限の間は、同じエージェントの
 Ready のカードを始めません(`[runner] limit_resume`、既定 on。決定事項 36、LLD の 4.3)。
 
+`[runner] keep_awake = runs` では、`task _run` と `task _fix` が 1 つずつ、OS の命令(Mac は `caffeinate`、Linux は `systemd-inhibit`)を
+動かし、実行の間だけマシンの自動のスリープを防ぎます。`always` では `task watch` も 1 つ持ちます。命令は親のプロセスが消えると
+自分で終わります。失敗しても実行は続き、1 回だけ知らせます。既定の `off` では何も動かしません(LLD の 2 章)。
+
 ### 4.2 出来事と通知
 
 ```mermaid
