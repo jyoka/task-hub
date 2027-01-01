@@ -318,7 +318,7 @@ task send-back 7 "見出しを大文字にしてください"  # コメントし
 task send-back 7 --file review.md              # 何行もある文はファイルから
 pbpaste | task send-back 7 -                   # 標準入力から(- のとき)
 task send-back 7 --choice 2                    # Blocked の質問の選択肢 2 で答える
-task send-back 7 --choice 2 "ただし新規だけ"     # 補足の文を足す
+task send-back 7 --choice 2 "ただし新規だけ"     # 補足の文を足す(2 台以上では、質問がもう変わっていれば断り、今の質問を出す)
 ```
 
 - どちらも、あなたの `gh` のアカウントで Issue にコメントします。task-hub の印(`<!-- task-hub`)は付けないので、
