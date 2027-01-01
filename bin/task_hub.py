@@ -288,6 +288,7 @@ SILENT_PART = 2 / 3
 # how much memory one card takes, in MB, while fewer than CARD_MIN_RUNS runs of its repo were measured here: a guess, not
 # a measurement. Then: the most of the last CARD_RUNS runs (card_sizes)
 CARD_MB, CARD_MIN_RUNS, CARD_RUNS = 2000, 3, 10
+ROOM_AGAIN_SECONDS = WATCH_SECONDS / 2  # no sooner after a measurement that failed: the next check does (measured_room)
 ROOM_SECONDS = 300  # a run younger than this has not taken its memory yet: card_mb is kept free for it (own_room)
 MEM_SECONDS = float(os.environ.get("TASK_MEM_SECONDS") or 60)  # how often a run's memory is measured (watch_memory)
 AWAY = STATE / "away"  # <id>.json: what this machine took in of each open card (import_results)
@@ -2074,11 +2075,12 @@ def tasks(include_done=False, max_age=0):
                                     ((x, waiting_reason(x, statuses)) for x in t["blockers"]) if why]
                                    + [f"#{n} ({statuses[n]}, only in the body: link it)" for n in unlinked] + own)
     # a Ready card of an agent at its usage limit would only stop at it (note_limit): it waits like one held back
-    held = agent_limits() if any(t["status"] == READY for t in result) and limit_resume() else {}
+    held = held_limits() if any(t["status"] == READY for t in result) and limit_resume() else {}
     for t in result:
         agent = t["agent"] or config()["runner"]["agent"] if t["status"] == READY else ""
-        if agent in held and mine(t):  # another machine has its own limits
-            t["limit_wait"] = f"usage limit of {agent} (until {shown_time(held[agent])})"  # the parent may move it (assign)
+        if held and mine(t) and (limit := limit_on(agent, held)):  # another machine has its own limits
+            until, on = limit
+            t["limit_wait"] = f"{limit_of(agent, on)} (until {shown_time(until)})"  # the parent may move it (assign)
             t["waits_for"] = ", ".join(filter(None, [t["waits_for"], t["limit_wait"]]))
     # the card changed last first, as on the board: what just moved is at the top of its column
     return sorted(result, key=lambda t: (t["updated"], int(t["id"])), reverse=True)
@@ -4073,12 +4075,56 @@ def agent_limits():
     return held
 
 
+def answer_limits(answer):
+    """{agent: until} of the usage limits that still hold, as a machine's answer says; what does not read holds nothing."""
+    held = {}
+    for agent, said in (answer["limits"] if isinstance(answer.get("limits"), dict) else {}).items():
+        with contextlib.suppress(ValueError, TypeError):
+            until = datetime.datetime.fromisoformat(said)
+            if until > clock():
+                held[agent] = until
+    return held
+
+
+def shared_limits(known=None):
+    """{agent: (until, machine)}: for each agent whose account the machines share (the shared setting `shared_limits`),
+    the latest usage limit that holds now on this machine or on another one that answers. {} without [machine] or the
+    setting: then each machine has only its own limits. Nothing is asked of GitHub (known_machines)."""
+    if not machine_config():
+        return {}
+    known = known or known_machines()
+    found, names = {}, known.get("shared_limits") or []
+    own = agent_limits() if names and limit_resume() else {}
+    for name, limits in [(machine_config()["name"], own), *((a["name"], answer_limits(a)) for a in others(known))]:
+        for agent, until in limits.items():
+            agent = agent.lower()
+            if agent in names and (agent not in found or found[agent][0] < until):
+                found[agent] = until, name
+    return found
+
+
+def held_limits():
+    """{agent: (until, machine)} of the usage limits that hold runs back on this machine: its own (machine: ""), and the
+    shared ones (shared_limits), which name the machine that hit them."""
+    shared = shared_limits()
+    return {**{agent: (until, "") for agent, until in agent_limits().items() if agent.lower() not in shared}, **shared}
+
+
+def limit_on(agent, held):
+    """(until, machine) of what holds the agent back in held (held_limits), or None."""
+    return held.get(agent) or (held.get((agent or "").lower()) if machine_config() else None)
+
+
+def limit_of(agent, on=""):
+    return f"usage limit of {agent}" + (f" on {on}" if on else "")
+
+
 def limit_lines():
     """What `task` and `task list` say of the usage limits that hold now."""
     if not limit_resume():
         return []
-    return [f"limit: the usage limit of {agent} holds until {shown_time(until)}; its Ready cards wait, and the runs it "
-            "stopped go on then" for agent, until in sorted(agent_limits().items())]
+    return [f"limit: the {limit_of(agent, on)} holds until {shown_time(until)}; its Ready cards wait, and the runs it "
+            "stopped go on then" for agent, (until, on) in sorted(held_limits().items())]
 
 
 def limit_stop(t, limit, say, record, began):
@@ -4115,12 +4161,12 @@ def limit_stop(t, limit, say, record, began):
 
 def limit_due(t):
     """Whether the run stopped at a usage limit (limit_stop) may go on now: its time has come, and no later limit of
-    that agent holds (another run may have hit one since, a weekly one say)."""
+    that agent holds (another run may have hit one since, a weekly one say, or another machine on the same account)."""
     try:
         due = datetime.datetime.fromisoformat(t["limit_until"]) <= clock()
     except (KeyError, ValueError, TypeError):  # written by hand: now
         due = True
-    return due and (t.get("limit_agent") or t.get("agent")) not in agent_limits()
+    return due and not limit_on(t.get("limit_agent") or t.get("agent"), held_limits())
 
 
 def limit_relaunch(t):
@@ -8893,6 +8939,7 @@ parents = {name}
 paused =
 take_over = ask
 phone =
+shared_limits =
 ```
 
 - `parents`: one machine at a time, the parent, does what is done once per board (merges, triggers, giving cards to \
@@ -8904,6 +8951,9 @@ that is not named here never does. Read at every check (`task machine parent <na
 time, such as `3h`: the parent starts it on another machine after that, once per card. Read at every check.
 - `phone`: the one machine that sends notifications to the phone (`[notify] ntfy`) and listens to it (`task intake`). \
 Empty: the first of `parents` that has `ntfy`. Read at every check.
+- `shared_limits`: the agents that are signed in to the same account on every machine, with commas, such as `claude`. \
+When one machine hits the usage limit of such an agent, no machine starts a card with it until the limit resets. An agent \
+that is not named here counts as another account on each machine. Read at every check.
 
 Each comment below is one machine's answer, which it rewrites itself; one more is what the parent leaves for the next one.
 """
@@ -8913,20 +8963,21 @@ class NotWritten(RuntimeError):
     """This machine's answer could not be written, so the others do not know what it was about to do."""
 
 
-SHARED_LINE = r"(\s*(parents|paused|take_over|phone)\s*=)([^;#]*)([;#].*)?"  # one shared setting in the Issue's body
+# one shared setting in the Issue's body
+SHARED_LINE = r"(\s*(parents|paused|take_over|phone|shared_limits)\s*=)([^;#]*)([;#].*)?"
 
 
 def shared_settings(body):
     """The shared settings of the machines' Issue: {parents: [names], paused: [names], take_over: minutes, 0 for ask,
-    phone: a name or ""}.
+    phone: a name or "", shared_limits: [agents], whether anyone has them or not (read_settings)}.
     ValueError says what does not read. A key this version does not know is a newer one's: left alone."""
-    found = {"parents": [], "paused": [], "take_over": [], "phone": []}
+    found = {"parents": [], "paused": [], "take_over": [], "phone": [], "shared_limits": []}
     for line in body.splitlines():
         if m := re.fullmatch(SHARED_LINE, line):
             found[m[2]].append(m[3].strip())
     if len(found["parents"]) != 1:
         raise ValueError(f"it needs one line `parents = <name>, <name>`, and has {len(found['parents'])}")
-    for key in ("paused", "take_over", "phone"):
+    for key in ("paused", "take_over", "phone", "shared_limits"):
         if len(found[key]) > 1:
             raise ValueError(f"it has {len(found[key])} lines `{key} = ...`")
     names = {}
@@ -8943,7 +8994,8 @@ def shared_settings(body):
     phone = (found["phone"] or [""])[0].lower()
     if phone and not re.fullmatch(MACHINE_NAME, phone):
         raise ValueError(f"phone takes one machine's name; got {phone!r}")
-    return {**names, "take_over": take_over, "phone": phone}
+    shared = [x for x in re.split(r"[,\s]+", (found["shared_limits"] or [""])[0].lower()) if x]
+    return {**names, "take_over": take_over, "phone": phone, "shared_limits": list(dict.fromkeys(shared))}
 
 
 def with_setting(body, key, value):
@@ -9007,8 +9059,8 @@ def was_silent(t):
 
 
 def known_machines():
-    """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, phone, settings_error, phone_said,
-    seen, read_at, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
+    """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, phone, shared_limits, settings_error,
+    phone_said, seen, read_at, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
     adopted, parent_said}. seen: {id: {answer, same, steady}}, each other machine's answer, how many checks in a row it
     stayed the same, and over how many it has gone on answering (note_answers); read_at: when they were read; absent: {name: checks} of the field's names
     nobody answers under.
@@ -9022,7 +9074,8 @@ def known_machines():
     known, repo = read_json(MACHINES), board_config()[2]
     if known.get("repo") != repo:
         known = {"repo": repo}
-    for key, empty in (("parents", list), ("paused", list), ("seen", dict), ("absent", dict), ("told", list),
+    for key, empty in (("parents", list), ("paused", list), ("shared_limits", list), ("seen", dict), ("absent", dict),
+                       ("told", list),
                        ("chosen", dict), ("waiting", dict), ("gone_told", dict), ("taken", list), ("take_over", int),
                        ("phone", str), ("handover", dict), ("decided", dict), ("left", list), ("adopted", dict)):
         if not isinstance(known.get(key), empty):
@@ -9123,18 +9176,22 @@ def read_settings(known, make=True, search=True):
         bad = [n for n in read["parents"] if options and n not in options]
         if len(bad) == len(read["parents"]):  # nobody would be the parent
             raise ValueError(f"parents names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not have")
-        known.update(read, settings_error=f"parents names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not "
-                                          "have; passed over" if bad else "")
+        # kept in the list all the same: it may be the agent of a machine that has not answered yet
+        agents = [list(config()["agents"]), *(x["answer"].get("agents") for x in known["seen"].values())]
+        nobodys = [x for x in read["shared_limits"] if not any(x in names for names in agents if isinstance(names, list))]
+        known.update(read, settings_error="; ".join(
+            [f"parents names {', '.join(bad)}, which the Project's {MACHINE_FIELD} field does not have; passed over"] * bool(bad)
+            + [f"shared_limits names {', '.join(nobodys)}, an agent no machine has; passed over"] * bool(nobodys)))
         return [f"error: machine: the shared settings: {known['settings_error']}"] \
-            if bad and (search or told != known["settings_error"]) else []
+            if known["settings_error"] and (search or told != known["settings_error"]) else []
     except (RuntimeError, ValueError) as e:
         where = f"the shared settings (the body of {known['repo']}#{known.get('issue', '?')}) do not read: {e}"
         if not known["parents"]:
             raise RuntimeError(where) from None
         told, known["settings_error"] = known.get("settings_error"), str(e)
         return [f"error: machine: {where}; going on with parents = {', '.join(known['parents'])}, paused = "
-                f"{', '.join(known['paused'])}, take_over = {period(known['take_over'])}, phone = {known['phone']}"
-                ] if search or told != str(e) else []
+                f"{', '.join(known['paused'])}, take_over = {period(known['take_over'])}, phone = {known['phone']}, "
+                f"shared_limits = {', '.join(known['shared_limits'])}"] if search or told != str(e) else []
 
 
 def period(n):
@@ -9777,25 +9834,56 @@ def free_memory(text, mac):
 
 
 def measured_room():
-    """This machine's room now: {mem_mb: free memory, load: the load of the last 5 minutes per core}; {} where it cannot
-    be measured (Windows). TASK_ROOM ("16000 0.2") sets it, for the tests."""
+    """This machine's room now: {mem_mb: free memory, load: the load of the last 5 minutes per core}; {} where there is
+    no way to measure it (Windows); {failed: why} where there is one, but it did not work just now: memory may be so
+    short that the command hangs or cannot start, so that is no room (no_measure). TASK_ROOM ("16000 0.2", "none 0",
+    "failed 0") sets it, for the tests."""
     if given := os.environ.get("TASK_ROOM"):
         mb, load = given.split()
-        return {"mem_mb": int(mb), "load": float(load)} if mb != "none" else {}
+        return {} if mb == "none" else {"failed": "TASK_ROOM"} if mb == "failed" else {"mem_mb": int(mb), "load": float(load)}
+    if _room_failed and 0 <= time.monotonic() - _room_failed[0] < ROOM_AGAIN_SECONDS:  # else 10 seconds for each Ready card
+        return {"failed": _room_failed[1]}
+    _room_failed.clear()
+    mac, why = sys.platform == "darwin", ""
     try:
-        mac = sys.platform == "darwin"
-        free = free_memory(run("memory_pressure", "-Q", timeout=10).stdout if mac else
-                           Path("/proc/meminfo").read_text(), mac)
-        return {"mem_mb": free, "load": round(os.getloadavg()[1] / (os.cpu_count() or 1), 2)} if free is not None else {}
-    except (OSError, RuntimeError, AttributeError):
+        if mac:
+            r = run("memory_pressure", "-Q", timeout=10)
+            text, why = r.stdout, f"memory_pressure ended with exit code {r.returncode}" if r.returncode else ""
+        else:
+            text = Path("/proc/meminfo").read_text()
+        free = free_memory(text, mac)
+        if free is None and not mac and "MemTotal:" in text:  # a kernel that never says it (WSL 1)
+            return {}
+        if free is None and not why:
+            why = f"{'memory_pressure' if mac else '/proc/meminfo'} says nothing that task-hub can read"
+    except (FileNotFoundError, PermissionError):
         return {}
+    except (OSError, RuntimeError) as e:  # timed out, or no memory left to start it
+        why = clip(str(e), 200)
+    if why:
+        _room_failed[:] = [time.monotonic(), why]
+        return {"failed": why}
+    try:
+        load = os.getloadavg()[1]
+    except (OSError, AttributeError):
+        return {}
+    return {"mem_mb": free, "load": round(load / (os.cpu_count() or 1), 2)}
+
+
+_room_failed = []  # [when, why] of the last measurement in this process that did not work
+
+
+def no_measure(room):
+    """Why the room of a machine's answer (or of this machine) counts as too little without a number: its memory could
+    not be measured just now. "" when it was, and where there is no way to."""
+    return f"its memory could not be measured ({clip(str(room['failed']), 200)})" if room.get("failed") else ""
 
 
 def own_room():
     """measured_room() less what the runs that began just now will still take: their memory does not show yet, and
     several cards that start in one check would each find the same room."""
     room = measured_room()
-    if room:
+    if "mem_mb" in room:
         sizes = card_sizes()
         for r in own_runs():
             saved = load_run(r["id"])
@@ -9845,10 +9933,10 @@ def cannot_take(a, t, known, link=""):
         return f"{repo} is not in its repos"
     if agent not in listed("agents"):
         return f"no agent {agent}"
-    with contextlib.suppress(ValueError, TypeError, AttributeError):
-        until = datetime.datetime.fromisoformat(a["limits"][agent]) if agent in (a.get("limits") or {}) else None
-        if until and until > clock():
-            return f"usage limit of {agent} until {shown_time(until)}"
+    shared, own = shared_limits(known), answer_limits(a)
+    if agent in shared or agent in own:  # on the same account one machine's limit is every machine's
+        until, on = shared.get(agent) or (own[agent], "")
+        return f"{limit_of(agent, on)} until {shown_time(until)}"
     # what any machine prepares for the repo, one that does not answer now too: without it the run fails halfway
     kinds = lambda x: set(((x.get("prepared") if isinstance(x.get("prepared"), dict) else {}).get(repo)) or [])
     seen = [about_machine({}), *(x["answer"] for x in known["seen"].values())]
@@ -9884,7 +9972,9 @@ def too_little(left, load, need):
 
 
 def no_room(a, t, board_):
-    """Why the card has too little room on the machine, or "" when it has enough or nobody can tell."""
+    """Why the card has too little room on the machine, or "" when it has enough or there is no way to measure it there."""
+    if why := no_measure(a["room"] if isinstance(a.get("room"), dict) else {}):
+        return why
     if t["id"] in (a.get("short") if isinstance(a.get("short"), list) else []):
         return "it says it has too little room"
     left = room_after(a, t, board_)
@@ -9997,7 +10087,8 @@ def short_here(t, board_, short):
     there. short: {id: since when} of the last check."""
     a = {**about_machine({}), "name": machine_config()["name"], "room": own_room(), "runs": own_runs()}
     left = a["room"].get("mem_mb")
-    why = "" if left is None else too_little(left, a["room"].get("load"), size_of(t, a["card_mb"]))
+    why = no_measure(a["room"]) or (
+        "" if left is None else too_little(left, a["room"].get("load"), size_of(t, a["card_mb"])))
     if not why or a["runs"] or any(x["status"] == IN_PROGRESS and ours(x) for x in board_):
         return why
     known, since = known_machines(), short.get(t["id"])
@@ -10483,6 +10574,7 @@ def cmd_machine(a):
           ["machines: none has answered yet: start `task watch`"]),
         f"parents: {', '.join(known['parents'])}", f"take_over: {period(known['take_over'])}",
         f"phone: {phone_machine() or 'none has [notify] ntfy'}",
+        *([f"shared_limits: {', '.join(known['shared_limits'])}"] if known["shared_limits"] else []),
         f"settings: https://github.com/{known['repo']}/issues/{known['issue']}", *lines, *parent_lines())
 
 
@@ -10521,6 +10613,8 @@ def machine_state(name, known):
     if a["runs"]:
         said.append(("runs " if there else "it ran ") + " ".join(f"#{r['id']} ({r.get('stage') or 'starting'})" for r in a["runs"]))
     room = a.get("room") if isinstance(a.get("room"), dict) else {}
+    if there and no_measure(room):
+        said.append(no_measure(room))
     if there and "mem_mb" in room:
         said.append(f"{room['mem_mb']} MB free, load {room.get('load', '-')}")
     # one line without control characters, whatever that machine's answer has in it
@@ -11250,6 +11344,32 @@ def asked(tid):
     if not last or last["event"] != BLOCKED or not isinstance(d.get("choices"), list) or len(d["choices"]) < 2:
         return None
     return {"time": last["time"], "question": d.get("reason") or last.get("reason") or "", "choices": d["choices"]}
+
+
+def check_question(t, question):
+    """Before `--choice` answers question (asked(), None for none): stop, with nothing written, unless the card's newest
+    report on GitHub asks the same. EVENTS may be behind when another machine ran the card (import_results), and the
+    number would pick an option of an earlier question. One read, and only with several machines: a single one has
+    written every report itself."""
+    if not several_machines():
+        return
+    words = f'answer in words: task send-back {t["id"]} "text"'
+    try:
+        report = issue(t)["report"]
+        if not report:
+            raise RuntimeError("its Issue has no report")
+    except (RuntimeError, ValueError) as e:
+        fail(f"cannot tell what task {t['id']} asks now: its newest report does not read ({e}); nothing was sent", words)
+    d = digest(report=report)
+    choices = d.get("choices") or []
+    if (question["question"], question["choices"]) == (d.get("reason"), choices) if question else not choices:
+        return
+    if not choices:
+        fail(f"task {t['id']} has no question with choices any more; nothing was sent"
+             + (f"\nblocked: {d['reason']}" if d.get("reason") else ""), words)
+    fail("\n".join([f"task {t['id']} asks something else now than this machine knows; nothing was sent",
+                    f"question: {d.get('reason', '')}", *(f"  {c}" for c in choices)]),
+         f"{words}. Or run `task` first: it takes in what other machines did, and --choice answers this question then")
 
 
 def answer_text(question, choice, extra=""):
@@ -13777,6 +13897,7 @@ def cmd_send_back(a):
             fail(f"task {t['id']} is {t['status']}, not Blocked: --choice answers a Blocked task's question",
                  "send it back with a text instead, or `task show` it")
         question = asked(t["id"])
+        check_question(t, question)
         if not question:
             fail(f"task {t['id']} has no question with choices to answer",
                  "answer in words: task send-back <id> \"text\"")

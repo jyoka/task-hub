@@ -954,7 +954,8 @@ Claude Code などのエージェントは、利用の上限(5 時間の枠な�
    時刻はエージェントの言った時刻の 2 分後を、このマシンのタイムゾーンで出します。出来事 `limit` も書きます
 2. 上限の間は、同じエージェントの Ready のカードを始めません。`task` と `task list` の `waits_for` に
    `usage limit of claude (until 07:42 JST)` と出し、`limit: the usage limit of claude holds until 07:42 JST; ...` の行も出します。
-   上限で待つカードの Status は `Blocked › usage limit, until 07:42 JST` と出ます。ほかのエージェントのカードは始まります
+   上限で待つカードの Status は `Blocked › usage limit, until 07:42 JST` と出ます。ほかのエージェントのカードは始まります。
+   2 台以上で同じアカウントを使うときは、`shared_limits` でほかのマシンの上限でも待たせられます([setup.md](setup.md#どのマシンに割り当たるか))
 3. 時刻を過ぎた最初の確認(`task watch` なら 1 分以内)が、止まった段階から続けます。カードは In progress に戻り、
    出来事 `resumed` を書きます。実装エージェントなら会話の続き(Claude Code の `--resume`)から、reviewer か Goldfish の視点なら
    レビューのやり直しからです。Issue のレポートには `Waited for the usage limit of claude once.` の 1 行が入ります

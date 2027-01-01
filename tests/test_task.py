@@ -279,6 +279,8 @@ elif cmd == ["issue", "comment"]:
                                            "createdAt": __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())})
 elif cmd == ["issue", "view"]:
     db["issue_view_calls"] = db.get("issue_view_calls", 0) + 1
+    if db.get("issue_view_fails"):
+        fail("HTTP 502: Bad Gateway")
     if a[2] not in db["issues"]:
         fail(f"GraphQL: Could not resolve to an issue or pull request with the number of {a[2]}. (repository.issue)")
     i = db["issues"][a[2]]
@@ -863,6 +865,8 @@ if mode in ("blocked", "stuck"):  # stuck = blocked before changing anything
 if mode == "choices":  # a Blocked with a question, options and a recommendation (worker/PROMPT.md)
     report = ("## Blocked\n\nShould an empty name block saving?\n\n1. Block it and show an error\n"
               "2. Save it as \"Untitled\"\n   under the name field\n\nRecommended: 1 (the other fields do)\n\n" + report)
+if mode == "otherchoices":  # what the next run asks
+    report = "## Blocked\n\nWhich color?\n\n1. Red\n2. Blue\n\n" + report
 if mode == "badchoices":  # numbers that skip: not choices, but the text must stay
     report = "## Blocked\n\nShould an empty name block saving?\n\n1. Block it\n3. Save it\n\n" + report
 if mode == "longblocked":  # several lines, no options: the Issue keeps all, the digest only the first
@@ -15785,6 +15789,95 @@ sys.exit(code)
         self.assertEqual(self.wait(first), "In review")
         self.wait_ended(first)
 
+    def test_a_machine_that_could_not_measure_its_memory_just_now_gets_no_card(self):
+        """linux runs a card, and its memory is so short that the command for it hangs: that is no room. Where there is
+        no way to measure it (Windows), the slots alone count, as before."""
+        running = self.linux_runs_one()
+        self.env["TASK_ROOM"], self.linux_room = "failed 0", "failed 0"
+        with self.on_linux():
+            self.was_away()  # its next answer is due
+            self.watch_once()
+            self.assertIn("its memory could not be measured (TASK_ROOM)", self.task("list"))
+        self.assertEqual(self.answers()["linux"]["room"], {"failed": "TASK_ROOM"})
+        given, chosen = self.ready_card(), self.ready_card("--machine", "linux")
+        for _ in range(2):
+            said = self.watch_once()
+            self.assertIn("a machine (mac: its memory could not be measured (TASK_ROOM); linux: its memory could not be "
+                          "measured (TASK_ROOM))", said)
+        self.assertIn("mac: its memory could not be measured", self.task("list"))
+        with self.on_linux():
+            self.assertIn(f"machine: task {chosen} waits: too little room here (its memory could not be measured (TASK_ROOM))",
+                          self.watch_once())
+        self.assertEqual([self.status(t) for t in (running, given, chosen)], ["In progress", "Ready", "Ready"])
+        self.env["TASK_ROOM"] = "none 0"  # no way to measure it: as before
+        self.assertIn("started[1]", self.watch_once())
+        self.assertEqual((self.runs_on(given), self.wait(given)), ("mac", "In review"))
+        self.wait_ended(given)
+        self.go()
+        with self.on_linux():
+            self.assertEqual(self.wait(running), "In review")  # what ran went on
+            self.wait_ended(running)
+
+    def test_one_card_starts_although_no_memory_could_be_measured_when_nothing_runs_anywhere(self):
+        self.two_machines(**{name: self.GATE.format(go=self.root / "go") for name in ("mac", "linux")})
+        self.env["TASK_ROOM"], self.linux_room = "failed 0", "500 0.1"
+        with self.on_linux():
+            self.watch_once()
+        self.env["TASK_SETTLE_SECONDS"] = "0"
+        first, second = self.ready_card(title="first"), self.ready_card(title="second")
+        self.watch_once()
+        with self.on_linux():  # the one with a number, however small, comes first
+            self.assertIn("started[1]", self.watch_once())
+        self.watch_once()
+        self.assertEqual([(self.status(t), self.runs_on(t)) for t in (first, second)], [("In progress", "linux"), ("Ready", "")])
+        self.go()
+        with self.on_linux():
+            self.assertEqual(self.wait(first), "In review")
+            self.wait_ended(first)
+
+    def test_measuring_the_memory_tells_no_way_from_not_just_now(self):
+        bin_ = self.root / "mac-bin"
+        bin_.mkdir()
+        env = {k: v for k, v in self.env.items() if k != "TASK_ROOM"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            hub = self.load_bin()
+            run = hub.run
+
+            def room(script, platform="darwin", meminfo=None):
+                hub._room_failed.clear()
+                (bin_ / "memory_pressure").unlink(missing_ok=True)
+                if script is not None:
+                    (bin_ / "memory_pressure").write_text(f"#!/bin/sh\n{script}\n")
+                    (bin_ / "memory_pressure").chmod(0o755)
+                read = unittest.mock.Mock(side_effect=meminfo if isinstance(meminfo, Exception) else None, return_value=meminfo)
+                with unittest.mock.patch.object(hub.sys, "platform", platform), \
+                        unittest.mock.patch.object(hub, "run", lambda *c, timeout: run(bin_ / c[0], *c[1:], timeout=min(timeout, limit))), \
+                        unittest.mock.patch.object(hub.Path, "read_text", read):
+                    return hub.measured_room()
+            limit = 5
+            says = "echo 'The system has 17179869184 (1048576 pages)'; echo 'System-wide memory free percentage: 40%'"
+            self.assertEqual(room(says)["mem_mb"], 6553)
+            self.assertEqual(room(f"{says}; exit 3"), {"failed": "memory_pressure ended with exit code 3"})
+            self.assertEqual(room("echo odd"), {"failed": "memory_pressure says nothing that task-hub can read"})
+            self.assertEqual(room(None), {})
+            with unittest.mock.patch.object(hub.subprocess, "Popen", side_effect=OSError(12, "Cannot allocate memory")):
+                self.assertIn("Cannot allocate memory", room(says)["failed"])
+            limit = 0.3
+            self.assertRegex(room("exec sleep 30")["failed"], "timed out")
+            self.assertEqual(room(None, "win32", FileNotFoundError()), {})
+            self.assertEqual(room(None, "linux", "MemTotal: 8000000 kB\nMemAvailable: 4096000 kB\n")["mem_mb"], 4000)
+            self.assertEqual(room(None, "linux", "MemTotal: 8000000 kB\n"), {})  # a kernel that never says it
+            self.assertIn("/proc/meminfo says nothing", room(None, "linux", "")["failed"])
+            # measured again by the next check, not for each card of this one
+            with unittest.mock.patch.object(hub.sys, "platform", "darwin"), unittest.mock.patch.object(
+                    hub, "run", side_effect=hub.NetTimeout("timed out")) as tried:
+                hub._room_failed.clear()
+                self.assertEqual([hub.measured_room() for _ in range(3)], [{"failed": "timed out"}] * 3)
+                self.assertEqual(tried.call_count, 1)
+                hub._room_failed[0] -= hub.WATCH_SECONDS
+                hub.measured_room()
+                self.assertEqual(tried.call_count, 2)
+
     def test_a_machine_looks_at_its_room_again_just_before_a_start(self):
         """linux had room when it answered. The parent's card moves on, a person's waits there; none starts."""
         self.linux_runs_one()
@@ -16234,13 +16327,13 @@ sys.exit(code)
         good, seen, slots = config.read_text(), [], []
         with unittest.mock.patch.dict(os.environ, self.env):
             hub = self.load_bin()
-            known = lambda: seen.append({k: hub.known_machines()[k] for k in ("paused", "take_over")} | hub.machine_settings())
+            known = lambda: seen.append({k: hub.known_machines()[k] for k in ("paused", "take_over", "shared_limits")} | hub.machine_settings())
             steps = iter([
                 lambda: (known(), self.share_settings("paused = linux\ntake_over = 3h"), config.write_text(
                     good + "repos = jyoka/app\nno_answer = 1h\ncard_mb = 3000\n")),
                 lambda: (known(), self.share_settings("paused = nobody\ntake_over = 3h")),  # no such machine: the last ones stay
                 lambda: (known(), self.share_settings("take_over = soon")),
-                lambda: (known(), self.share_settings("take_over = 90m")),
+                lambda: (known(), self.share_settings("take_over = 90m\nshared_limits = Claude, codx")),
                 lambda: (known(), config.write_text(good + "no_answer = 3m\n")),  # shorter than an answer takes
                 lambda: (slots.append(self.answers()["mac"]["parallel"]), config.write_text(good + "card_mb = lots\n")),
                 # it goes on answering, but nobody gives it a card meanwhile
@@ -16254,7 +16347,9 @@ sys.exit(code)
         self.assertEqual([(s["paused"], s["take_over"], s["no_answer"], s["card_mb"], s["repos"]) for s in seen], [
             ([], 0, 15, 0, []), (["linux"], 180, 60, 3000, ["jyoka/app"]), (["linux"], 180, 60, 3000, ["jyoka/app"]),
             (["linux"], 180, 60, 3000, ["jyoka/app"]), ([], 90, 60, 3000, ["jyoka/app"]), ([], 90, 15, 0, [])])
+        self.assertEqual([s["shared_limits"] for s in seen], [[]] * 4 + [["claude", "codx"]] * 2)
         for mistake in ("paused names nobody, which the Project's Runs on field does not have", "take_over takes `ask` or a period like 3h",
+                        "shared_limits names codx, an agent no machine has",
                         "[machine] no_answer takes a period like 15m or 1h, 10m or more", "[machine] card_mb takes a whole number"):
             self.assertEqual(text.count(mistake), 1, text)
         self.assertEqual(self.wait(tid), "In review")
@@ -16536,6 +16631,152 @@ sys.exit(code)
             there = next(line for line in self.task("list").splitlines() if "usage limit, until" in line and f'"{tid}"' in line)
         self.assertIn(there, self.task("list"))
         self.assertFalse(self.run_file(tid).exists())
+
+    def linux_hit_its_limit(self, shared="shared_limits = fake"):
+        """06:11 in Tokyo: the agent on linux says that its usage limit holds until 7:40, and mac looked at the board since."""
+        self.told_machines()
+        self.share_settings(shared)
+        self.at_limit_clock("2026-10-27T21:11:00Z")
+        tid = self.linux_ran("limit", "Blocked")
+        with self.on_linux():
+            self.was_away()  # its next answer is due
+            self.watch_once()
+        self.watch_once()
+        return tid
+
+    def test_a_shared_usage_limit_of_one_machine_holds_on_every_machine_until_it_resets(self):
+        self.linux_room = "8000 0.1"  # mac has more: both cards go there in the end
+        stopped = self.linux_hit_its_limit()
+        given, chosen = self.ready_card(title="given"), self.ready_card("--machine", "mac", title="chosen")
+        other = self.ready_card("--agent", "other", "--machine", "mac", title="other agent")
+        said = self.watch_once()
+        self.assertIn("a machine (mac: usage limit of fake on linux until 07:42 JST; linux: usage limit of fake on linux until "
+                      "07:42 JST)", said)
+        for text in (said, self.task("list")):
+            self.assertIn("usage limit of fake on linux (until 07:42 JST)", text)
+            self.assertIn("limit: the usage limit of fake on linux holds until 07:42 JST; its Ready cards wait", text)
+        self.assertEqual([self.status(t) for t in (stopped, given, chosen)], ["Blocked", "Ready", "Ready"])
+        self.assertEqual(self.wait(other), "In review")  # another agent is another account
+        self.wait_ended(other)
+        self.at_limit_clock("2026-10-27T22:43:00Z")
+        self.assertIn("started[2]", self.watch_once())  # by itself, though linux has not answered since
+        for t in (given, chosen):
+            self.assertEqual((self.wait(t), self.runs_on(t)), ("In review", "mac"))
+            self.wait_ended(t)
+
+    def test_a_usage_limit_that_is_not_shared_holds_only_where_it_was_hit(self):
+        """No setting, one that names another agent, or one that is misspelt: each machine has an account of its own."""
+        self.linux_hit_its_limit("shared_limits = other, faek")
+        self.assertNotIn("shared_limits", self.task())  # said already, by the check of the watch
+        tid = self.ready_card()
+        self.assertIn("started[1]", self.watch_once())
+        self.assertEqual((self.wait(tid), self.runs_on(tid)), ("In review", "mac"))
+        self.wait_ended(tid)
+        self.assertNotIn("limit: the usage limit", self.task("list"))
+        self.assertIn("error: machine: the shared settings: shared_limits names faek, an agent no machine has; passed over",
+                      self.task("machine"))
+
+    def test_sharing_a_usage_limit_asks_github_nothing_more(self):
+        self.env["TASK_BEAT_CHANGE_SECONDS"] = "0"
+        self.linux_hit_its_limit("")
+
+        def calls():
+            self.watch_once()  # what changed since is written
+            self.zero_calls()
+            self.watch_once()
+            return self.gh()["gh_calls"]
+        before = calls()
+        self.share_settings("shared_limits = fake")
+        self.assertEqual(calls(), before)
+        tid = self.ready_card()
+        self.assertEqual(calls(), before)
+        self.assertEqual((self.status(tid), self.runs_on(tid)), ("Ready", ""))
+
+    def test_a_shared_usage_limit_of_a_machine_that_is_gone_holds_nobody_back(self):
+        self.linux_is_gone()
+        self.linux_hit_its_limit()
+        for _ in range(4):
+            self.watch_once()
+        tid = self.ready_card()
+        self.assertIn("started[1]", self.watch_once())
+        self.assertEqual((self.wait(tid), self.runs_on(tid)), ("In review", "mac"))
+        self.wait_ended(tid)
+
+    def test_a_run_stopped_at_its_limit_waits_for_a_later_one_of_the_shared_account(self):
+        tid = self.limited_on_mac()
+        self.share_settings("shared_limits = fake")
+        self.was_away()  # its next answer is due
+        self.watch_once()
+        chosen = self.ready_card("--machine", "linux")
+        with self.on_linux():  # no parent: it holds its own cards back all the same
+            self.assertIn("usage limit of fake on mac (until 07:42 JST)", self.watch_once())
+        self.assertEqual(self.status(chosen), "Ready")
+        self.linux_answers(limits={"fake": "2026-10-28T00:00:00+00:00", "other": "odd", "": 3})
+        self.at_limit_clock("2026-10-27T22:42:00Z")  # its own has reset
+        self.assertNotIn("resumed:", self.watch_once())
+        self.assertEqual(self.status(tid), "Blocked")
+        self.at_limit_clock("2026-10-28T00:00:00Z")
+        self.assertIn(f"resumed: task {tid} at agent", self.watch_once())
+        self.assertEqual(self.wait(tid), "In review")
+        self.wait_ended(tid)
+
+    def asked_again_on_linux(self, mode="otherchoices"):
+        """linux asked a question, mac took it in and slept; linux was answered and asks the next one."""
+        self.told_machines()
+        tid = self.linux_ran("choices", "Blocked")
+        self.watch_once()
+        db = self.gh()
+        db["issues"][tid]["body"] = f"Say hello. MODE:{mode}"
+        self.save_db(db)
+        with self.on_linux():
+            self.task("send-back", tid, "--choice", "1")
+            self.assertEqual(self.wait(tid), "Blocked")
+            self.wait_ended(tid)
+        return tid
+
+    def test_choice_never_answers_an_earlier_question_of_another_machines_card(self):
+        """mac still has the first question: 2 there was `Save it as "Untitled"`, and is `Blue` now."""
+        tid = self.asked_again_on_linux()
+        before = self.card_on_github(tid)
+        out = self.task("send-back", tid, "--choice", "2", code=1)
+        self.assertIn(f"error: task {tid} asks something else now than this machine knows; nothing was sent\n"
+                      "question: Which color?\n  1. Red\n  2. Blue\n", out)
+        self.assertNotIn("Untitled", out)
+        self.assertEqual(self.card_on_github(tid), before)
+        self.watch_once()  # takes the question in
+        self.zero_calls()
+        self.assertIn("  answer: 2\n", self.task("send-back", tid, "--choice", "2"))
+        self.assertEqual(sum(c.startswith("issue view") for c in self.gh()["gh_calls"]), 1)
+        self.assertEqual(self.comments(tid)[-1], "Answer: 2. Blue\n\nQuestion: Which color?\n")
+
+    def test_choice_is_refused_when_the_newest_report_asks_nothing_or_cannot_be_read(self):
+        tid = self.asked_again_on_linux("blocked")
+        before = self.card_on_github(tid)
+        words = f'help: answer in words: task send-back {tid} "text"'
+        out = self.task("send-back", tid, "--choice", "1", code=1)
+        self.assertIn(f"error: task {tid} has no question with choices any more; nothing was sent\n"
+                      f"blocked: Need the Stripe test key.\n{words}", out)
+        self.save_db({**self.gh(), "issue_view_fails": True})
+        out = self.task("send-back", tid, "--choice", "1", code=1)
+        self.assertIn(f"error: cannot tell what task {tid} asks now: its newest report does not read (HTTP 502", out)
+        self.assertIn(words, out)
+        self.assertEqual(self.card_on_github(tid), before)
+        self.assertIn("  from: Blocked\n", self.task("send-back", tid, "It is in the vault."))  # words need no question
+        self.assertEqual(self.comments(tid)[-1], "It is in the vault.\n")
+
+    def test_choice_on_a_machine_that_never_heard_of_the_question_shows_it(self):
+        self.told_machines()
+        tid = self.linux_ran("choices", "Blocked")
+        before = self.card_on_github(tid)
+        out = self.task("send-back", tid, "--choice", "1", code=1)
+        self.assertIn("question: Should an empty name block saving?\n  1. Block it and show an error (recommended)\n", out)
+        self.assertEqual(self.card_on_github(tid), before)
+
+    def test_choice_with_one_machine_reads_nothing_more(self):
+        tid = self.blocked_with("choices")
+        self.zero_calls()
+        self.task("send-back", tid, "--choice", "9", code=1)
+        self.assertNotIn("issue view", self.gh()["gh_calls"])
 
     def test_the_phone_is_told_once_by_the_machine_the_shared_settings_name(self):
         url = self.ntfy_server()
