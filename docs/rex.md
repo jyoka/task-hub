@@ -126,7 +126,7 @@ iPad やもう 1 台の Mac からは、Rex で「task-hub が動いている Ma
 | 4 | つなぐ端末の公開鍵を、Mac の `~/.ssh/authorized_keys` に 1 行足す。iPad の鍵は Rex の Settings > Remote Hosts > SSH Key にあります | この行を消せば、その端末をいつでも外せるため |
 | 5 | つなぐ端末の Rex で Add Host を選び、`ssh://<ユーザー名>@<Mac の名前>` を入れる。外出先からは Tailscale などの名前を使う | 家の中の名前は、外からは届かないため |
 | 6 | つないだ端末で `task list` を打つ | `task` に `PATH` が通っているかが分かるため |
-| 7 | Mac を電源につなぎ、眠らない設定にする | Mac が眠ると実行は一時停止し、端末からもつながらない見込みのため |
+| 7 | Mac を電源につなぎ、`config.ini` の `[runner]` に `keep_awake = always` を書いて `task watch` を動かす。ふたは開けておく | Mac が眠ると実行は一時停止し、端末からもつながらない見込みのため。`runs` では、実行のない間に眠る。ふたを閉じたときは防げない([operations.md](operations.md#実行中にマシンを眠らせないkeep_awake)) |
 | 8 | 席を外すときの通知に `[notify] ntfy` を設定する([operations.md](operations.md#スマートフォンに届けるntfy)) | macOS の通知は Mac の画面にしか出ないため |
 
 してはいけないことは 2 つです。

@@ -128,6 +128,7 @@ RE_REVIEWS = ("delta", "full")  # [runner] re_review: what a review after a retr
 # a change since the review that sent the work back past either: the review after the retry reads the whole PR again.
 # The re-reviews jyoka/tasks#404 measured changed 6 to 176 lines in 3 to 5 files (docs/lessons.md)
 RE_REVIEW_LINES, RE_REVIEW_FILES = 300, 10
+KEEP_AWAKE = ("off", "runs", "always")  # [runner] keep_awake: when this machine is kept from sleeping by itself (Awake)
 LIGHT_REVIEWS = ("docs", "off")  # [runner] light_review: whether a change of documents alone gets the light review
 # a document (is_doc): a file of these kinds, unless agents or programs read it as their instructions: by its name, or
 # in a folder of those (any dot folder, such as .claude/, .github/ and .kiro/, too). jyoka/tasks#404 measured the
@@ -147,8 +148,8 @@ NOTIFY_EVENTS = "In review, Blocked, replan, Done, slow, reminder, checks failed
                 "over budget, agent fallback, runs on"
 # told whatever [notify] events says: the merge queue undid a merge that turned the base red, or could not learn
 # whether a merge did, since GitHub had no runner for the base's CI; the new parent cannot read what the last one left,
-# so nothing is merged
-ALWAYS_NOTIFY = {"reverted", "base-unchecked", "handover"}
+# so nothing is merged; [runner] keep_awake does not keep this machine awake (once per reason: awake_told)
+ALWAYS_NOTIFY = {"reverted", "base-unchecked", "handover", "keep awake"}
 # a line of the Goal that keeps [autopilot] off this one card, both its start and its merge (a note, a PRD, a step
 # only a human can do). Also as a list item, in emphasis or code, with a period: a miss would start the card.
 # Patterns like this one are kept as strings for re.search and the like, which compile one the first time it is used
@@ -1102,7 +1103,7 @@ def config():
                             "parallel": str(PARALLEL), "review_retries": str(REVIEW_RETRIES),
                             "review_stop_blocking": str(REVIEW_STOP_BLOCKING), **dict.fromkeys(READINESS_KEYS, ""),
                             "checker": "", "review_mode": "agent", "re_review": "delta",
-                            "light_review": "docs", "limit_resume": "on", "fallback": ""},
+                            "light_review": "docs", "limit_resume": "on", "fallback": "", "keep_awake": "off"},
                  "agents": DEFAULT_AGENTS, "check": {}, "board": {}, "share": {},
                  "merge": {"queue": "off", "prefix": "off", "checks": "all", "ci_minutes": str(CI_MINUTES),
                            "rerun": str(MERGE_RERUNS)},
@@ -2213,6 +2214,8 @@ def notification(e):
         return f"task-hub {e['version']}", e["reason"]
     if e["event"] == "handover":  # the parent machine's, not a task's either
         return "task-hub: nothing is merged", e["reason"]
+    if e["event"] == "keep awake":  # this machine's
+        return f"task-hub: {(machine_config() or {}).get('name') or 'this machine'} may sleep", e["reason"]
     d = {**{k: e[k] for k in ("reason", "decision", "pr") if e.get(k)}, **(e.get("digest") or {})}
     body = [f"{k}: {v}" for k in DIGEST_KEYS if k != "pr" for v in (d.get(k) if isinstance(d.get(k), list) else [d.get(k)])
             if v]
@@ -6518,6 +6521,112 @@ def trial_setup(t, wt, say):
         fail(f"setup failed (exit {proc.returncode}), see {home(LOGS / (t['id'] + '-review-trial.log'))}")
 
 
+# ---------- keeping this machine awake ([runner] keep_awake, docs/operations.md) ----------
+
+AWAKE_TOLD = STATE / "keep-awake.json"  # {why, time}: the last reason a person was told it does not work (awake_told)
+AWAKE_SETTLED = 2  # seconds after which the system's command, still there, counts as holding
+
+
+def awake_commands():
+    """The commands that keep this machine from sleeping by itself, the best first; the next one is for a system that
+    refuses it. None lights the screen (no -d), changes a power setting, or needs sudo. Each ends by itself when this
+    process is gone, even by SIGKILL: caffeinate waits for its pid, and systemd-inhibit for a `cat` of a pipe only this
+    process holds open. [] where there is none (Windows). TASK_AWAKE_PLATFORM stands for sys.platform, for the tests."""
+    system = os.environ.get("TASK_AWAKE_PLATFORM") or sys.platform
+    if system == "darwin":
+        return [["caffeinate", "-i", "-w", str(os.getpid())]]
+    if system.startswith("linux"):
+        # sleep: a desktop that suspends by its own clock does not look at the idle lock. But only a logged-in session
+        # may take it: a service without one is refused, and logind's own IdleAction heeds the idle lock alone too
+        return [["systemd-inhibit", f"--what={what}", "--who=task-hub", "--why=a task is running ([runner] keep_awake)",
+                 "--mode=block", "cat"] for what in ("sleep:idle", "idle")]
+    return []
+
+
+class Awake:
+    """Keeps this machine from sleeping by itself while this process lives, when [runner] keep_awake is one of `when`.
+    Each run has its own (and `task watch`, with always), so one that ends never lets go of another's. It never costs
+    the run anything: what goes wrong is said once, and the run goes on as with off. off starts nothing."""
+
+    def __init__(self, value, when, say):
+        self.value, self.say = value, say
+        self.proc, self.over, self.lock = None, False, threading.Lock()
+        if value not in KEEP_AWAKE:
+            self.tell(f"[runner] keep_awake must be off, runs or always; got {value!r}")
+        elif value in when:
+            threading.Thread(target=self.hold, daemon=True).start()
+
+    def hold(self):
+        why, commands = "keep_awake works on macOS and Linux only", awake_commands()
+        for argv in commands:
+            why, refused = self.attempt(argv, weaker=argv is not commands[0])
+            if self.over:
+                return
+            if not refused:
+                break
+        self.tell(why)
+
+    def attempt(self, argv, weaker):
+        """Run the command until it ends; (why it ended, whether the system refused the lock)."""
+        with self.lock:
+            if self.over:
+                return "", False
+            try:  # in its own session: a Ctrl-C or a closed pane must not end it while the run still stops its agent
+                self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.PIPE, **DETACHED)
+            except OSError as e:
+                return f"{argv[0]} cannot be run ({e.strerror or e})", False
+        try:
+            self.proc.wait(timeout=AWAKE_SETTLED)
+        except subprocess.TimeoutExpired:
+            awake_told("")  # it works: should it fail later, that is news again
+            if weaker:
+                self.say("keep_awake: the system allows only the idle lock here; a desktop may still suspend by itself")
+            self.proc.wait()
+        self.proc.stdin.close()  # the `cat` ends too, so reading what was said does not wait for it
+        said = self.proc.stderr.read().decode(errors="replace").strip()
+        self.proc.stderr.close()
+        code = self.proc.returncode
+        ended = f"stopped by signal {-code}" if code < 0 else f"exit {code}"
+        return f"{argv[0]} ended ({clip(said.splitlines()[-1], 200) if said else ended})", "Failed to inhibit" in said
+
+    def tell(self, why):
+        line = f"{why}; this machine may sleep by itself while a task runs"
+        self.say(f"keep_awake: {line}")
+        if awake_told(why):
+            notify({"event": "keep awake", "reason": f"{line} (docs/operations.md)"})
+
+    def stop(self):
+        with self.lock:
+            self.over = True
+            if self.proc:
+                self.proc.terminate()  # systemd-inhibit takes its `cat` with it
+
+
+def awake_told(why):
+    """Note why the machine is not kept awake ("": it is); whether that is news a person was not told yet. Runs that
+    fail at once for the same reason tell it once between them."""
+    try:
+        with file_lock(AWAKE_TOLD.with_suffix(".lock"), wait=True):
+            if (read_json(AWAKE_TOLD).get("why") or "") == why:
+                return False
+            write_cache(AWAKE_TOLD, json.dumps({"why": why, "time": now()}))
+    except OSError:  # nowhere to note it: say it
+        pass
+    return bool(why)
+
+
+def keep_awake(when, say, last=None):
+    """Follow [runner] keep_awake: the Awake to give back at the next call. While the value stays the same, it is last:
+    one that failed is neither tried nor told again."""
+    value = config()["runner"].get("keep_awake", "").strip().lower() or "off"
+    if last and last.value == value:
+        return last
+    if last:
+        last.stop()
+    return Awake(value, when, say)
+
+
 # ---------- one run (called in the herdr pane or background process) ----------
 
 INTERRUPTS = [s for s in (getattr(signal, "SIGHUP", None), signal.SIGTERM) if s]  # Windows has no SIGHUP
@@ -6564,6 +6673,7 @@ def cmd_run(a):
         signal.signal(s, interrupted)
     watch_memory(t)
     try:
+        keep_awake(("runs", "always"), lambda line: say(f"== {line}"))
         run_task(t, say)
         tell_machines()
     except Interrupted as e:
@@ -8825,6 +8935,7 @@ def cmd_fix(a):
     t["undelivered"] = t["drafts"] = ""  # the last run's: its own comments named them
     set_aside_report(t, "undelivered", say)
     say(f"== task {t['id']}: conflict fix of {t['branch']} with {base} | agent {t['agent']} | {now()}")
+    keep_awake(("runs", "always"), lambda line: say(f"== {line}"))
     start = git_out(wt, "rev-parse", "HEAD")
     try:
         reason, report, conflicted, keep = fix_conflicts(t, wt, base, say)
@@ -12574,10 +12685,12 @@ def watch_loop():
         except RuntimeError as e:
             out(f"error: archiving old Done cards: {e}")
     _watching.update({**mark, "pid": os.getpid(), "alive_at": 0, "wait": 0})
+    awake = None
     while True:
         config.cache_clear()  # pick up edits between checks, while each check uses one configuration
         check, readable = UpdateCheck(), True
         try:
+            awake = keep_awake(("always",), out, awake)
             lines, board_ = sync()
             if handed():
                 lines += check_triggers(board_)  # after the starts: a Ready card made now starts at the next check

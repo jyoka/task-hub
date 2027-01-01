@@ -34,6 +34,7 @@ flowchart TB
     machines["several machines<br/>machine_config、mine、ours、leading、must_lead、trusted、this_machine、machine_options、card_now、<br/>machine_check、settle_parent、read_settings、read_answers、note_answers、write_answer、own_runs、still_on、ask_machines、<br/>claim_run、claim_beside、go_on_held、name_own_run、keep_running_card、let_go、Unowned、take_own_card、<br/>gone_elsewhere、tell_unassigned、cmd_machine、<br/>machines_shown、machine_state、machine_lines、machine_way、call_there、ask_there、answer_for、runs_elsewhere、log_there、stop_there、check_machine、<br/>run_line、read_run_line、read_results、import_card、import_results、with_away、phone_machine、phone_here、phone_tells"]
     assigning["which machine takes a card<br/>machine_settings、shared_settings、own_room、measured_room、no_measure、card_sizes、about_machine、candidates、cannot_take、free_slot、<br/>room_after、no_room、assign、choose_machines、note_choice、forget_choice、keep_answering、short_here、note_short、gone_for、mind_gone、give_way、gone_with、<br/>take_over_from、change_paused、run_memory、watch_memory、branch_pull"]
     readiness["着手前チェック<br/>cmd_check、readiness_check、goldfish、at_once、ReadinessResult、readiness_gate、<br/>set_readiness、latest_readiness、goal_hash"]
+    awake["keeping awake<br/>keep_awake、Awake、awake_commands、awake_told"]
     runone["one run<br/>cmd_run、run_task、run_worker、review_loop、run_review、review_scope、light_scope、review_by、combine_reviews、<br/>run_replan、finish、stage_all、set_review、upsert_pr"]
     start["starting a run<br/>launch、start_run、ensure_clone、ensure_worktree、copy_env_files、write_rules、goal_budget、run_setup、check_balance、signed_in、human_comments、build_prompt、<br/>run_agent_process、Watchdog、as_agent、git_shared、git_config、shared_read、shared_write、Steps、agent_usage、over_budget"]
     display["displays(表示役)<br/>Display、HerdrDisplay、RexDisplay、display_for、close_display、run_place、run_env、<br/>remember_where_asked、read_asked、herdr_json、task_workspace"]
@@ -68,6 +69,10 @@ flowchart TB
     sync --> start
     sync --> boardl
     sync --> runstate
+    runone --> awake
+    mergeq --> awake
+    commands --> awake
+    awake --> boardl
     runone --> start
     runone --> boardl
     runone --> runstate
@@ -237,10 +242,13 @@ flowchart LR
     end
     subgraph children["_run の子"]
         a1["エージェントの CLI<br/>worker、reviewer、replanner を順に、<br/>それぞれ自分のプロセスグループで"]
+        k1["caffeinate / systemd-inhibit<br/>[runner] keep_awake が runs か always のときだけ"]
     end
     watch -- "launch" --> run1
     cmds -- "launch(task、task start)" --> run2
     run1 --> a1
+    run1 -.-> k1
+    watch -. "always のときだけ" .-> k1
 ```
 
 - `launch` は実行の記録を書いてから In progress にし、`task _run` を起動します。表示役(`display_for`)が
@@ -306,6 +314,17 @@ flowchart LR
   `runs/<id>.json` の `stopping` に `yes` を書きます。2 回目の `task stop` はそれを読んで何も送らず、push を途中で切りません。
   次のエージェント(replanner など)か競合の解消(`launch_fix`)が始まると `stopping` は空に戻り、また止められます。`cmd_run` と `cmd_fix` は、始めに SIGINT の
   受け方を既定に戻します。ジョブ制御のないシェルの `task watch &` から始まると、SIGINT を無視する設定を受け継ぐためです
+- `[runner] keep_awake` が `runs` か `always` なら、`cmd_run` と `cmd_fix` が始めに `keep_awake` を呼び、`Awake` を 1 つ持ちます。`always` では
+  `watch_loop` も確認ごとに呼び、値が変わったら止めるか始めます。プロセスごとに別なので、1 つの実行が終わっても、ほかの実行の分は残ります
+  - 命令は `awake_commands` が決めます。Mac は `caffeinate -i -w <自分の pid>`、Linux は `systemd-inhibit --what=sleep:idle ... cat` です。
+    画面を保つ指定(`-d`)は付けません。自分のセッションで動かすので(`DETACHED`)、ペインの Ctrl-C は届きません
+  - 後始末のコードに頼りません。`caffeinate` は pid の終わりを待ち、`cat` は親だけが書き込み側を持つパイプの終わりを待ちます。
+    `kill -9` のあとも残りません
+  - Linux で `sleep` も頼むのは、GNOME が自分で眠るとき、logind の `idle` の防止を見ないためです。セッションのないサービスには logind が `sleep` を
+    断ることがあるので(`Failed to inhibit`)、そのときだけ `idle` で 1 回やり直します
+  - 命令が終わるのを別のスレッドで待ちます。止めていないのに終わったら `Awake.tell` がログに 1 行書き、`awake_told` が前と違う理由と
+    答えたときだけ通知します。`AWAKE_SETTLED`(2 秒)続いたら前の理由を消すので、次に落ちたときはまた知らせます。命令は起動し直しません
+  - 値が違うときは止めず、`off` と同じにして知らせます。`off` ではプロセスもスレッドもファイルも作りません
 - herdr のタブで動かすときは、ランチャーが `HOME`、`PATH`、`TASK_*`、`GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`[runner] pass_env` だけを
   渡します。ペインがもともと持つ環境変数(herdr のサーバーのもの)に足し、`scrub` の名前だけを `unset` で消します
 - 実行(`start_logged`、herdr のランチャー)とエージェント(`agent_process`)の環境からは、全部の表示役の `scrub` の名前
@@ -1209,7 +1228,7 @@ stateDiagram-v2
 - `git revert` が競合したら `revert --abort` し、PR なしで同じようにコメント、`paused`、`reverted`(理由付き)にします
 - `base_green` は `gh run list --branch <base>` の一番新しい実行のコミット(戻したマージのコミットではないもの)の
   `ci_verdict` が `green` ならそのコミットを返します。`resume = green` のとき、止めたリポジトリごとに同期ごとに 1 回呼びます
-- `notify` は `reverted` と `base-unchecked` を `[notify] events` に関係なく出し(`ALWAYS_NOTIFY`)、ntfy の優先度は 5 と 4 にします
+- `notify` は `reverted` と `base-unchecked` を `[notify] events` に関係なく出し(`ALWAYS_NOTIFY`。ほかに `handover` と `keep awake`)、ntfy の優先度は 5 と 4 にします
 ### 4.9 オートパイロット(`autopilot_merge`、`autopilot_ready`、`[autopilot] repos` があるときだけ)
 
 `sync` の最初に `autopilot_config` が `repos`(小文字の owner/name の集合)を返します。書き間違い、`[merge] queue` が
@@ -1376,6 +1395,7 @@ sequenceDiagram
 | `state/triggers.json` | `check_triggers`(`task watch` だけ)、`adopt`(親になったとき) | `check_triggers`、`handover_data` | `{checked_at, seen: {キー: {at, issue}}, default_branch: {repo: [名前, UNIX 時刻]}}` |
 | `state/digest.json` | `daily_digest`(送る前に書く)、`adopt` | `daily_digest`、`handover_data` | `{sent: このマシンの日付, time}` |
 | `state/watch.json` | `task watch` だけ(`watch_mark`: 確認の終わりに毎回、確認の途中は `run()` が 30 秒に 1 回まで)。`forget_watch`(Ctrl-C)とアンインストーラが消す | `watch_lines`(`task list`、`task`) | `{pid, started, checked_at, alive_at, wait}`。時刻は UNIX 秒。`checked_at` は最後に終わった確認(GitHub のエラーで終わったものも)、`alive_at` は最後に進んだ時刻、`wait` はそのとき始めた呼び出しの時間制限(なければ 0)。task-rs は読まない |
+| `state/keep-awake.json` | `awake_told`(`keep_awake` が `off` でないときだけ。読んで書く間 `keep-awake.lock` を持つ) | `awake_told` | `{why, time}`。`keep_awake` が効かないと最後に知らせた理由。効いたら空に戻す |
 | `state/intake.json` | `cmd_intake`(文を 1 つ扱う前に) | `cmd_intake`(つなぎ直すとき、起動したとき) | `{since}`。最後に扱った ntfy の文の id(ntfy の `since=` に渡す) |
 | `state/action.key` | `action_key`(初めて要るとき。0600。一時ファイルから `os.link` で置くので、2 つのプロセスが同時に作っても 1 つ) | `action_token`(`task _run` の通知、`task intake`) | 64 文字の 16 進。ボタンのトークンの HMAC-SHA256 の鍵。どこにも送らない |
 | `state/intake-actions.json` | `action_message`(ボタンを実行したあと) | `action_message` | `{used: {トークン: 時刻}}`。実行したトークン(新しい順に `ACTIONS_USED_MAX` 個) |
@@ -1640,6 +1660,7 @@ clone の設定を書く git は、`git_config` を通します。ロックで�
 | `ps -p <pid> -o etime=`、`ps -A -o pgid=,stat=`(`stop_left_agent`) | 子プロセス。GitHub は 0 | - | `relaunch` のとき、`agent_pid` が残っていれば |
 | `[balance]` のコマンド(Goal に `paid api:` があるときだけ) | 子プロセス(`sh -c`、自分のプロセスグループ。`[sandbox]` では `as_agent`)。60 秒で終わらなければグループごと止める | API 側(確かめ方による) | 最初から始める実行ごと、名前ごとに 1 回 |
 | Rex の CLI(`RexDisplay.rex`): `whoami`、`ls`、`window new`、`session inspect`、`block close`、`client ls`、`block call ... program_status` | 子プロセス。いつも `--autostart=false`(サーバーを自分で起こさない)と `--timeout 5s` を付け、返らなければ 10 秒で切る。`whoami` のほかは `-S` でサーバーを名指しする(`REX_SERVER` の相手がいないと、Rex は黙って既定のサーバーにつなぐため) | - | Rex のペインでの `task new` と、記録のないカードの `task start` で 2 回(`whoami`、`ls`)。Rex で頼んだカードの開始で 2 回(`ls`、`window new`)、タブを閉じるとき(Done、次の開始)に 2 回(`session inspect`、`block close`)。Rex のタブがあるカードの Blocked と In review の通知で 1 回(`client ls`)。アプリがつながっていれば、`program_status` を 0.1 秒おきに 3 秒まで(ふつうは数回)。頼んだ場所の記録がないカードの開始で 4 回(`whoami`、`ls`、`client ls`、`window new`)。`rex` がなければ 0 回、Rex が動いていなければ 1 回。herdr で頼んだカードの開始は 0 回 |
+| `caffeinate`(Mac)、`systemd-inhibit`(Linux)(`Awake`) | 子プロセス(自分のセッション。別のスレッドが終わりを待つ) | - | `[runner] keep_awake` が `runs` か `always` のとき、実行と競合の解消ごとに 1 つ。`always` では `task watch` にも 1 つ。Linux で断られたら、もう 1 回 |
 | 通知(herdr、`osascript`、PowerShell のトースト、`notify-send`) | 切り離した子プロセス(待たない) | - | `notify`、`[notify] events` に入っている出来事ごと。Rex のアプリが同じ通知を出したときは 0 回(`told_in_display`) |
 | ntfy の購読(`task intake`) | `urllib` で `GET <サーバー>/<[intake] topic>/json?since=...` を開いたまま、1 行ずつ読む(トークンは `[notify] ntfy_token`。120 秒何も来なければ切ってつなぎ直す。失敗のあとは 5 秒から倍にして 300 秒まで待つ) | ntfy 側。GitHub は文ごとに `task new` と同じ | 常駐のあいだずっと |
 | ntfy への送信(`[notify] ntfy` があるときだけ) | 切り離した `python -I -c NTFY_POST` が `urllib` で JSON を POST(`ntfy_post` が作る。10 秒で切る)。`finish` が push した In review の出来事には `sha` が付き、`task intake` を設定していれば `review_actions` が `actions`(ntfy のボタン)を足す | ntfy 側(ntfy.sh は無料の範囲で回数の上限あり) | 上と同じ出来事ごと、このマシンの通知に加えて |
@@ -1835,6 +1856,7 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 | Rex の通知が出たか確かめられない(アプリを閉じている、タブがない、3 秒で状態が届かない、返事が読めない) | このマシンの通知を今までどおり出す |
 | 残高が足りない(`[balance]` が 0 以外、60 秒で終わらない) | エージェントを起動せずに Blocked(`blocked_by: balance`)。理由は終了コードと `task log <番号>` だけで、コマンドの出力は手元のログだけに書く(`without_secrets`)。replanner は動かさない |
 | 予算の確認の失敗(`over_budget` の例外) | ログに 1 行出して無視する(実行を止めない) |
+| `keep_awake` の命令がない、断られた、途中で落ちた、値が違う、Windows | 実行は続く。実行のログに 1 行書き、同じ理由なら通知は 1 回だけ。起動し直さず、次の実行でまた試す |
 | 通知、キャッシュ、集計、カードの並べ替えの失敗 | 無視する(実行とコマンドを止めない) |
 | `task intake` の購読の失敗(サーバーが落ちた、トークンが違う、切れた) | 1 行記録して、待ってからつなぎ直す。`since` があるので、その間に来た文も取りこぼさない(ntfy が持っている間) |
 | `task intake` の登録の失敗(GitHub) | 1 行記録し、ntfy に「not registered」を返す。その文はもう試さない(同じカードを 2 枚作らないため) |
@@ -2105,6 +2127,10 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 65. `shared_limits` のエージェントの上限は、どのマシンでも、解ける時刻まで効く。書いていないエージェントの上限は、当たったマシンだけに効く
     (`test_a_shared_usage_limit_of_one_machine_holds_on_every_machine_until_it_resets`、
     `test_a_usage_limit_that_is_not_shared_holds_only_where_it_was_hit`)
+66. `[runner] keep_awake` の防止は、実行ごとに別で、そのプロセスが `kill -9` で消えても残らない。効かなくても実行は続く。`off` と設定なしでは、
+    プロセス、表示、ファイル、GitHub の呼び出しは足す前と同じ
+    (`test_a_run_keeps_the_mac_awake_until_it_ends_each_its_own`、`test_a_run_keeps_linux_awake_until_it_ends_each_its_own`、
+    `test_a_run_goes_on_when_what_keeps_the_machine_awake_dies`、`test_without_keep_awake_nothing_is_started_or_said`)
 
 ## 10. テストの仕組み
 
@@ -2125,6 +2151,8 @@ GitHub と話す呼び出しは `run(..., timeout=)` で時間を区切ります
 - `tests/test_task.py`、`bench.py`、`durable_bench.py`、`live_board.py`、`media.py` は、環境から `REX_*`、`OSC7577_TOKEN`、`HERDR_*` を
   外し、`TASK_HERDR=0` と `TASK_REX=0` を入れます(Rex や herdr の中でテストを動かしても、本物にタブを開かない)。`test_no_test_environment_has_what_rex_or_herdr_set_in_their_panes` が確かめます。
   `tests/test_task_rs.py` も同じで、`OutsideDisplayTest` が確かめます
+- 偽物の `systemd-inhibit`(`FAKE_INHIBIT`、`fake_inhibit`): 受けた引数を残し、渡されたコマンドが終わるまで待ちます。`inhibit-mode` のファイルで、
+  断る、logind がない、をまねます。`TASK_AWAKE_PLATFORM` が `sys.platform` の代わりになり、Mac でも Linux の道を通します
 - 偽物の `rex`(`FAKE_REX`、`use_rex`): セッション、窓、block と、受けた引数を 1 つの JSON に持ちます。本物と同じく `PATH` には
   置かず、`in_rex` が入れるペインの環境変数だけがたどり着きます。`TASK_TEST_REX_DOWN` で終了コード 4、`TASK_TEST_REX_FAIL` で
   `window new` の失敗、読めない返事、返らない返事をまねます。タブのコマンドは記録するだけです。`RexTab`(`view_in_rex`)が

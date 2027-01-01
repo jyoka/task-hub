@@ -75,6 +75,7 @@ light_review = docs     ; 文書だけの PR のレビュー。docs(既定。Goa
 pre_start_check = warn  ; 着手前チェック。Ready のカードを始める前に task check の GO を求めるか。off / warn(既定)/ require。カードの Goal の `Pre-start check:` の行は、これより厳しくするときだけ効く。以前の名前の readiness も効く
 checker =               ; task check の Goldfish のエージェント。空か agent = カードの Agent 欄
 limit_resume = on       ; エージェントが利用の上限で止まったら、戻る時刻に再開する(既定 on。off で今までどおりの Blocked)
+keep_awake = off        ; マシンの自動のスリープを防ぐ。off(既定)/ runs(カードの実行の間)/ always(task watch が動く間も)。docs/operations.md
 
 [env]
 ; テストに要る .env などを、実行のたびに worktree にコピーする(コミットはしない)
