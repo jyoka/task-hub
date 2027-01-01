@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60  # 31 to 39 min on a quick runner; a slow one was cut at 40 with no test failed
     steps:
       - uses: actions/checkout@v4
         with:
