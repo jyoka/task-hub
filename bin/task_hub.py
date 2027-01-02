@@ -2214,7 +2214,7 @@ def canonical(status):
 def get(tid, max_age=0):
     """The card as GitHub has it now, a Done one too. max_age: an open card from BOARD_CACHE will do when it is fresher
     (tasks), for read-only `task show` only; never before a change."""
-    if str(tid).isdigit():
+    if str(tid).isdecimal():
         for read in ([{"max_age": max_age}] if max_age else []) + [{"include_done": True}]:
             for t in tasks(**read, read_only=bool(max_age)):
                 if int(t["id"]) == int(tid):
@@ -11706,7 +11706,7 @@ def parse_schedule(text):
         if day is not None:
             return "weekly", day, clock
     if words[:1] == ["monthly"] and len(words) <= 2:
-        day = int(words[1]) if len(words) == 2 and words[1].isdigit() else 1 if len(words) == 1 else 0
+        day = int(words[1]) if len(words) == 2 and words[1].isdecimal() else 1 if len(words) == 1 else 0
         if 1 <= day <= 31:
             return "monthly", day, clock
     raise ValueError(f"unknown schedule {text!r}: use daily, weekly [mon..sun], or monthly [1-31], "
@@ -13562,7 +13562,7 @@ def cmd_stats(a):
     """What the runs on this machine came to: outcomes, reviews, retries, why cards blocked, replanner decisions,
     and what each agent launch used; and the merge queue's CI reruns, with the tests that failed in them."""
     days = a["flaky_days"] or str(FLAKY_DAYS)
-    if not days.isdigit():
+    if not days.isdecimal():
         fail(f"--flaky-days takes a whole number of days, got {days!r}", f"usage: {COMMANDS['stats'][3]}", 2)
     flaky = flaky_lines(int(days))
     runs = []
@@ -13876,7 +13876,7 @@ def cmd_new(a):
     check_agent(a["agent"])
     machine = named_machine(a["machine"]) if a["machine"] is not None else ""
     blockers = [x.strip().lstrip("#") for x in (a["blocked_by"] or "").split(",") if x.strip()]
-    if not all(x.isdigit() for x in blockers):
+    if not all(x.isdecimal() for x in blockers):
         fail(f"--blocked-by takes task numbers, e.g. 12 or 12,14; got {a['blocked_by']!r}", code=2)
     try:  # a goal written with PowerShell 5.1's `>` is UTF-16
         goal = read_agent_file(Path(a["goal_file"])) if a["goal_file"] else (a["goal"] or "")

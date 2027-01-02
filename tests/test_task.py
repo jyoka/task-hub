@@ -5848,6 +5848,23 @@ wait
                 self.no_traceback()
                 self.assertRegex(out, r"^error: --(max-age|after) takes .* got '²'")
 
+    def test_stats_refuses_flaky_days_that_are_no_number(self):
+        out = self.task("stats", "--flaky-days", "²", code=2)
+        self.no_traceback()
+        self.assertIn("error: --flaky-days takes a whole number of days, got '²'", out)
+
+    def test_show_of_a_digit_that_is_no_number_finds_no_card(self):
+        self.new()  # with a card on the board to compare it with
+        out = self.task("show", "²", code=1)
+        self.no_traceback()
+        self.assertIn("error: task ² not found on the board", out)
+
+    def test_new_refuses_a_blocker_that_is_no_number_and_makes_no_card(self):
+        out = self.task("new", "--title", "x", "--repo", "jyoka/app", "--goal", "g", "--blocked-by", "²", code=2)
+        self.no_traceback()
+        self.assertIn("error: --blocked-by takes task numbers", out)
+        self.assertEqual(self.gh()["items"], {})
+
     def kiro_hook(self, task=None):
         """kiro/task-events-since as Kiro runs it, with `task` on PATH being bin/task or the given script."""
         bindir = self.root / "kiro-bin"
@@ -13944,6 +13961,7 @@ sys.exit(code)
 
     def test_bad_triggers_config_fails_the_watch_at_start(self):
         for triggers, why in [("deps = hourly jyoka/app Bump", "unknown schedule"),
+                              ("deps = monthly ² jyoka/app Bump", "unknown schedule"),
                               ("deps = daily Bump the dependencies", "<schedule> <owner/repo> <goal>"),
                               ("ci = app", "owner/name"), ("issues = jyoka/tasks", "the board's own Issue repo"),
                               ("ci = jyoka/app\nready = ci", "only those can go to Ready"),
