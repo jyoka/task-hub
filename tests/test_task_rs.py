@@ -2403,6 +2403,40 @@ class FramesTest(DecisionViewCase):
         self.assertEqual(self.p.wait(timeout=10), 0)
         self.assertEqual(self.ran(), [])
 
+    def asked_while_stuck(self, *kinds):
+        """The questions and then a new size, all handled while the pipe is full. The lines once it is read again, up to
+        the screen of that size."""
+        self.decide()
+        self.keys("o")
+        self.wait_text("ok: open 5")
+        self.stop_reading(COLS, ROWS)
+        # `o` again changes nothing on the screen; once it ran, the answers and the new screen wait to be written
+        self.tell(*({"type": kind} for kind in kinds), {"type": "size", "cols": COLS - 20, "rows": ROWS}, self.key("o"))
+        self.wait_ran(2)
+        self.assertFalse({"cards", "detail"} & {line["type"] for line in self.lines()})
+        self.reading.set()
+        end = time.time() + 10
+        while (self.lines()[-1]["type"], self.lines()[-1].get("cols")) != ("frame", COLS - 20):
+            self.assertLess(time.time(), end, "the screen of the new size did not come; the last lines: "
+                            + str([(line["type"], line.get("cols")) for line in self.lines()[-5:]]))
+            time.sleep(0.05)
+        return self.lines()
+
+    def test_answers_that_wait_for_a_slow_reader_all_come_in_order(self):
+        kinds = ["cards", "detail"] * 10
+        answers = [line for line in self.asked_while_stuck(*kinds) if line["type"] in ("cards", "detail")]
+        self.assertEqual([line["type"] for line in answers], kinds)
+        for line in answers:
+            if line["type"] == "cards":
+                self.assertEqual([c["id"] for c in line["cards"]], ["5", "6", "7", "8"])
+            else:
+                self.assertEqual((line["id"], line["goal"]), ("5", "GOAL-LINE"))
+
+    def test_a_screen_that_waits_behind_an_answer_comes_too(self):
+        lines = self.asked_while_stuck("cards")
+        answer = [line["type"] for line in lines].index("cards")
+        self.assertEqual((lines[answer + 1]["type"], lines[answer + 1]["cols"]), ("frame", COLS - 20))
+
     def test_clicks_tick_and_fold_and_the_wheel_scrolls(self):
         self.decide()
         self.click_on("☐ second item")
