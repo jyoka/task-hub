@@ -9283,8 +9283,9 @@ def machine_issue(known, search=False, make=True):
             gh("issue", "close", made["number"], "--repo", repo, "--comment", f"Another machine made #{numbers[0]} just before.")
     if not known.get("issue") and not settling(known):
         known["made"] = {"at": time.time()}
-    known["issue"] = numbers[0]
-    return numbers[0]
+    # one it has seen exists, whatever this list leaves out; a deleted one was dropped by its 404 (read_answers)
+    known["issue"] = min(numbers[0], known.get("issue") or numbers[0]) if settling(known) else numbers[0]
+    return known["issue"]
 
 
 def read_settings(known, make=True, search=True):
@@ -9551,8 +9552,8 @@ def settle_parent(me, known, watching, restarted):
         with contextlib.suppress(RuntimeError):  # the one it knows goes on
             machine_issue(known, search=True)
     lines += read_settings(known, search=search)
-    if me.setdefault("issue", known["issue"]) != known["issue"]:  # an older one: its answer goes there
-        me.update(issue=known["issue"], comment=None, published={})
+    if me.get("issue") != known.get("issue"):  # another one, or not known which: its answer goes there
+        me.update(issue=known.get("issue"), comment=None, published={})
     answers = read_answers(known)
     if (answers.get(me["id"]) or {}).get("beat", 0) > int(me.get("beat") or 0):
         # someone else writes this machine's answer: its files were copied to another machine, the id with them. A new
