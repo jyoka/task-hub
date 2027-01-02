@@ -56,7 +56,10 @@ note](#approve-send-back-note)). `g` hands the terminal to Lazygit, which is not
 | o | `task open <id>`: the worktree in your IDE (`[ide] open` in config.ini) |
 | g | Lazygit in the task's worktree, in this terminal. It asks first; `g` or Enter opens it. Quit Lazygit to come back |
 | f | Fetch from GitHub (reads only) |
-| q | Quit |
+| q, or Ctrl-C | Quit, from the reader too. In the comment box, `q` is text and Ctrl-C leaves the box as Esc does. At a question, Ctrl-C leaves it unanswered and quits |
+
+`kill` and a closed session (the signals TERM and HUP) end the TUI too, without asking about a text that was not sent.
+The terminal comes back as with `q`, also while Lazygit is open: task-rs ends Lazygit first.
 
 In a terminal narrower than 110 columns, the details go under the board. In a short one, the events take fewer rows.
 
@@ -202,11 +205,11 @@ Each key runs one `task` command, as you would type it:
   ask first, as `s` and `m` do. After `n` or Esc you are in the box again, with the text and the cursor as they were.
   With an empty box, on a card that cannot be sent back, or while another action runs, the bottom row says why, and you
   stay in the box. Outside the box, the two keys do nothing. (A note is not Ctrl-M: a terminal sends that as Enter.)
-- Esc leaves the box, and the text stays. Then `s` or `m` sends it. Either way it goes to `task`'s standard input.
+- Esc or Ctrl-C leaves the box, and the text stays. Then `s` or `m` sends it. Either way it goes to `task`'s standard input.
 - While you write, the bottom row starts with how to send the text: `Ctrl-S sends the card back, Ctrl-N leaves a note
   (or Esc, then s or m)`. Where a send-back does not apply (a Backlog card, or any card's Issue), it names only Ctrl-N
   and `m`. In a narrow terminal, the keys that move are cut off first.
-- Each card has its own text, in memory only: quitting loses it, so `q` asks for a second `q` while there is one.
+- Each card has its own text, in memory only: quitting loses it, so `q` and Ctrl-C ask for a second press while there is one.
 - The terminal's cursor is where the next character goes, for a Japanese input method to show its text there. Outside the
   box, turn the input method off: the keys may not reach task-rs otherwise.
 
@@ -214,7 +217,7 @@ A yellow frame shows the card's number and title, the command, and the first lin
 `n` or Esc to leave it. No other key is an answer, Enter included. In a terminal too small for the whole title, `y`
 does nothing: make it larger.
 
-- **While it runs**, you can go on reading. A second action and `q` wait until it ends. After 5 minutes task-rs stops
+- **While it runs**, you can go on reading. A second action, `q` and Ctrl-C wait until it ends. After 5 minutes task-rs stops
   it and says so: check the card, since it may have taken effect. If the terminal closes, the command goes on to its end.
 - **When it worked**, a green line says so, the board is fetched again, the sent text leaves the box, and the next card
   that needs a decision opens (In review, Blocked, wait for merge; below this one, then from the top). With none left,

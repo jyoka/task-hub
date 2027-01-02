@@ -4,9 +4,9 @@
 //! board's copy has no Pre-start check field and no labels: bin/task's ITEMS_QUERY, which writes it every minute, does
 //! not ask for them. As in bin/task, the code and that file keep the earlier name, readiness.
 
-use super::{config_values, read_json, state, text, try_board_config, Task};
+use super::{config_values, ini_value, read_json, state, text, try_board_config, Ini, Task};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const READINESS_MODES: [&str; 3] = ["off", "warn", "require"];
 // bin/task's READINESS_KEYS and READINESS_LINES: the name, then the earlier one that still works. In [runner] the first
@@ -180,8 +180,8 @@ impl Gate {
         Gate::new(&config_values(), if same_board { saved["cards"].clone() } else { Value::Null })
     }
 
-    fn new(config: &HashMap<(String, String), String>, cards: Value) -> Gate {
-        let value = |section: &str, key: &str| config.get(&(section.to_string(), key.to_string())).cloned().unwrap_or_default();
+    fn new(config: &Ini, cards: Value) -> Gate {
+        let value = |section: &str, key: &str| ini_value(config, section, key).unwrap_or_default().to_string();
         let mode = |key: &str| value("runner", key).trim().to_lowercase();
         let runner_key = READINESS_KEYS.into_iter().find(|key| !mode(key).is_empty()).unwrap_or(READINESS_KEYS[0]);
         Gate {

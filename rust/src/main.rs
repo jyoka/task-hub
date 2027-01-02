@@ -6,7 +6,7 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::io::{self, Write};
@@ -51,16 +51,29 @@ const ITEMS_RUNS_ON: &str = r#"
 
 // ---------- paths and output ----------
 
-fn home_dir() -> String {
-    env::var("HOME").unwrap_or_default()
+/// The home folder as Python's Path.home() finds it for bin/task: HOME, else what the login's record says. An empty HOME
+/// is "/" there.
+fn home_dir() -> PathBuf {
+    #[allow(deprecated)] // until Rust 1.87, for what it did on Windows
+    let home = env::var_os("HOME").map(PathBuf::from).or_else(env::home_dir).unwrap_or_default();
+    if home.as_os_str().is_empty() { PathBuf::from("/") } else { home }
 }
 
 fn state(name: &str) -> PathBuf {
-    PathBuf::from(home_dir()).join(".local/state/task-hub").join(name)
+    home_dir().join(".local/state/task-hub").join(name)
 }
 
+/// The path as a person writes it: `~` for the home folder it is in.
 fn tilde(p: &PathBuf) -> String {
-    p.display().to_string().replace(&home_dir(), "~")
+    tilde_in(p, &home_dir())
+}
+
+fn tilde_in(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        Err(_) => p.display().to_string(),
+    }
 }
 
 /// A line on stdout. A reader that is gone (`task-rs list --watch | head -1`) ends task-rs quietly with `code`:
@@ -126,10 +139,25 @@ fn board_config() -> (String, String, String) {
     try_board_config().unwrap_or_else(|e| fail(&e, BOARD_HELP, 1))
 }
 
-/// Just enough of configparser, as bin/task's config() sets it up, for what task-rs reads: (section, name) to value.
+/// What config.ini says: (section, name) to value.
+type Ini = HashMap<(String, String), String>;
+
+/// The section whose values stand in for a name that another one does not have.
+const DEFAULT_SECTION: &str = "DEFAULT";
+/// The names task-rs reads that bin/task's config() gives a value of their own, an empty one: [DEFAULT] never stands in
+/// for these.
+const INI_EMPTY: [(&str, &str); 3] = [("runner", "pre_start_check"), ("runner", "readiness"), ("autopilot", "repos")];
+
+/// A value as configparser gives it to bin/task: the section's own, else [DEFAULT]'s.
+fn ini_value<'a>(values: &'a Ini, section: &str, name: &str) -> Option<&'a str> {
+    [section, DEFAULT_SECTION].iter().find_map(|s| values.get(&(s.to_string(), name.to_string()))).map(String::as_str)
+}
+
+/// Just enough of configparser, as bin/task's config() sets it up, for what task-rs reads (with ini_value).
 /// A comment starts a line or has a space before it. A line indented more than its name goes on that name's value.
-fn ini_values(text: &str) -> HashMap<(String, String), String> {
-    let (mut values, mut section, mut last) = (HashMap::new(), String::new(), None::<(String, usize)>);
+fn ini_values(text: &str) -> Ini {
+    let mut values: Ini = INI_EMPTY.iter().map(|(s, n)| ((s.to_string(), n.to_string()), String::new())).collect();
+    let (mut section, mut last) = (String::new(), None::<(String, usize)>);
     for raw in text.trim_start_matches('\u{feff}').lines() {
         let comment = raw.char_indices().find(|(i, c)| (*c == ';' || *c == '#')
             && (*i == 0 || raw[..*i].ends_with(char::is_whitespace))).map_or(raw.len(), |(i, _)| i);
@@ -160,10 +188,10 @@ fn ini_values(text: &str) -> HashMap<(String, String), String> {
 }
 
 fn config_path() -> PathBuf {
-    PathBuf::from(home_dir()).join(".config/task-hub/config.ini")
+    home_dir().join(".config/task-hub/config.ini")
 }
 
-fn config_values() -> HashMap<(String, String), String> {
+fn config_values() -> Ini {
     ini_values(&fs::read_to_string(config_path()).unwrap_or_default())
 }
 
@@ -172,7 +200,7 @@ fn config_values() -> HashMap<(String, String), String> {
 fn try_board_config() -> Result<(String, String, String), String> {
     let path = config_path();
     let values = config_values();
-    let board = |name: &str| values.get(&("board".to_string(), name.to_string())).and_then(|v| v.lines().next()).unwrap_or("").to_string();
+    let board = |name: &str| ini_value(&values, "board", name).and_then(|v| v.lines().next()).unwrap_or("").to_string();
     let (project, issues) = (board("project"), board("issues"));
     let name = |s: &str| !s.is_empty() && s.chars().all(|c| is_word(c) || c == '.' || c == '-');
     let ok_project = project.split_once('/').map_or(false, |(o, n)| name(o) && !n.is_empty()
@@ -672,6 +700,11 @@ fn shown(v: &Value) -> String {
     }
 }
 
+/// events.jsonl as bin/task reads it: a byte that is not UTF-8 is a \u{fffd} in its line, not the end of them all.
+fn events_text() -> String {
+    String::from_utf8_lossy(&fs::read(state("events.jsonl")).unwrap_or_default()).into_owned()
+}
+
 fn event_line(e: &Value) -> String {
     let mut parts = vec![format!("event: #{} {}", shown(&e["id"]), shown(&e["event"])), text(e, "title"), text(e, "repo")];
     for k in ["reason", "decision", "pr"] {
@@ -690,8 +723,7 @@ fn cmd_events(flags: &HashMap<String, String>) {
     }
     let only: HashSet<String> = flags.get("only").map(|o| o.split(',').map(|e| e.trim().to_lowercase())
         .filter(|e| !e.is_empty()).collect()).unwrap_or_default();
-    let path = state("events.jsonl");
-    let text_ = fs::read_to_string(&path).unwrap_or_default();
+    let text_ = events_text();
     let lines: Vec<&str> = text_.lines().collect();
     let recent = &lines[lines.len().saturating_sub(20)..];
     let shown_lines: Vec<String> = recent.iter().filter(|l| l.starts_with('{'))
@@ -699,7 +731,7 @@ fn cmd_events(flags: &HashMap<String, String>) {
         .filter(|e| only.is_empty() || only.contains(&text(e, "event").to_lowercase()))
         .map(|e| event_line(&e)).collect();
     if shown_lines.is_empty() {
-        out(&[format!("events: none yet in {}", tilde(&path))]);
+        out(&[format!("events: none yet in {}", tilde(&state("events.jsonl")))]);
     } else {
         out(&shown_lines);
     }
@@ -753,5 +785,30 @@ fn main() {
         "fetch" | "sync" => cmd_fetch(),
         "tui" => tui::run(flags.contains_key("frames")),
         _ => cmd_events(&flags),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_home_folder_at_the_start_of_a_path_is_a_tilde() {
+        for (path, home, shown) in [("/Users/jo/app", "/Users/jo", "~/app"), ("/Users/jo/app", "/Users/jo/", "~/app"),
+                                    ("/Users/jo", "/Users/jo", "~"), ("/Users/joe/app", "/Users/jo", "/Users/joe/app"),
+                                    ("/mnt/Users/jo/app", "/Users/jo", "/mnt/Users/jo/app"), ("/opt/app", "/", "~/opt/app")] {
+            assert_eq!(tilde_in(Path::new(path), Path::new(home)), shown);
+        }
+    }
+
+    #[test]
+    fn default_stands_in_for_a_name_its_section_does_not_have() {
+        let values = ini_values("[DEFAULT]\nissues = a/b\nproject = a/1\nrepos = a/c\nreadiness = require\n[board]\nproject = a/2\n[default]\nother = x\n");
+        let value = |section: &str, name: &str| ini_value(&values, section, name);
+        assert_eq!((value("board", "project"), value("board", "issues")), (Some("a/2"), Some("a/b")));
+        // names bin/task's config() has a value for
+        assert_eq!((value("autopilot", "repos"), value("runner", "readiness")), (Some(""), Some("")));
+        assert_eq!(value("board", "other"), None);
     }
 }

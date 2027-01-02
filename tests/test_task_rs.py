@@ -14,12 +14,14 @@ Skipped without cargo, and on Windows (no PTY).
 """
 import calendar
 import codecs
+import contextlib
 import hashlib
 import json
 import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -271,11 +273,14 @@ class TuiCase(unittest.TestCase):
                 "TMPDIR": str(self.tmp), "TASK_REX": "0"}
 
     def start(self, then_stty=False, rows=ROWS, cols=COLS):
-        """task-rs tui in a PTY (40x140 unless told); with then_stty, the terminal's mode is noted after it quits."""
+        """task-rs tui in a PTY (40x140 unless told); with then_stty, a shell runs it, and notes its process id
+        and the terminal's mode before it starts and after it ends."""
         env = self.env()
         argv = [str(self.binary), "tui"]
         if then_stty:
-            argv = ["/bin/sh", "-c", f'"$0" tui; echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
+            argv = ["/bin/sh", "-c", f'stty -a > "{self.lg}/before"; '
+                                     f'/bin/sh -c \'echo $$ > "{self.lg}/pid"; exec "$0" tui\' "$0"; '
+                                     f'echo "task-rs exited $?"; stty -a > "{self.lg}/after"; '
                                      f'echo AFTER-STTY', str(self.binary)]
         pid, fd = pty.fork()
         if pid == 0:
@@ -621,6 +626,137 @@ def click(row, col):
 def with_body(it, body):
     it["content"]["body"] = body
     return it
+
+
+LAZYGIT_HOLDS_ON = r"""#!/bin/sh
+# a fake lazygit that has the terminal as the real one does, and never gives it back
+$TRAP
+echo $$ > "$LG/lazygit"
+stty raw -echo
+printf '\033[?1049h\033[?1002h\033[?1004h\033[?25lFAKE-LAZYGIT holds on'
+while :; do sleep 0.1; done
+"""
+
+
+class EndingTest(TuiCase):
+    """A signal from outside (`kill`, a closed session) ends task-rs as `q` does: the shell after it has the terminal
+    as it was."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_file(5, self.worktree(5))
+        self.write_board(item(5, "Alpha", "In progress"))
+
+    def kill(self, sent):
+        self.mark = len(self.out)
+        os.kill(int((self.lg / "pid").read_text()), sent)
+
+    def assert_given_back(self, sent):
+        after = self.expect("AFTER-STTY")
+        self.assertIn(f"task-rs exited {128 + sent}", self.plain(after))  # the shell sees which signal it was
+        flags = (self.lg / "after").read_text().split()
+        for flag in ("icanon", "echo", "isig", "opost"):
+            self.assertIn(flag, flags)
+        self.assertEqual(flags, (self.lg / "before").read_text().split())
+        # the normal screen with its cursor, no reports of the mouse or the focus, and no marks around a paste
+        for off, on in ((LEAVE_ALT, ENTER_ALT), (SHOW_CURSOR, "\x1b[?25l"), ("\x1b[?1000l", "\x1b[?1000h"),
+                        ("\x1b[?1002l", "\x1b[?1002h"), ("\x1b[?2004l", "\x1b[?2004h")):
+            self.assertIn(off, after)
+            self.assertGreater(self.out.rfind(off), self.out.rfind(on), repr(off))
+        self.assertEqual(self.wait_exit(), 0)
+
+    def test_term_and_hup_give_the_terminal_back_from_the_board_and_from_the_reader(self):
+        for sent in (signal.SIGTERM, signal.SIGHUP):
+            for reader in (False, True):
+                with self.subTest(sent=sent, reader=reader):
+                    self.start(then_stty=True)
+                    if reader:
+                        self.press("i")
+                        self.wait_screen("Issue", self.header)
+                    self.kill(sent)
+                    self.assert_given_back(sent)
+                    os.close(self.fd)
+                    self.fd = None
+
+    def test_a_signal_while_lazygit_has_the_terminal_ends_it_and_gives_the_terminal_back(self):
+        for sent, trap in ((signal.SIGTERM, ""), (signal.SIGHUP, ""), (signal.SIGTERM, "trap '' TERM")):
+            with self.subTest(sent=sent, trap=trap):
+                fake = self.bin / "lazygit"
+                fake.write_text(LAZYGIT_HOLDS_ON.replace("$TRAP", trap))
+                fake.chmod(0o755)
+                self.start(then_stty=True)
+                self.press("g")
+                self.wait_screen("Open Lazygit?")
+                self.settle(0.5)
+                self.press("g")
+                self.expect("FAKE-LAZYGIT holds on")
+                lazygit = int((self.lg / "lazygit").read_text())
+                self.addCleanup(self.end_process, lazygit)
+                self.kill(sent)
+                self.assert_given_back(sent)
+                with self.assertRaises(ProcessLookupError):  # nobody is left to read the shell's keys
+                    os.kill(lazygit, 0)
+                os.close(self.fd)
+                self.fd = None
+
+    def test_a_signal_while_the_screen_waits_for_a_command_gives_the_terminal_back(self):
+        fake = self.tmp / "task"  # TASK_RS_TASK: `task open` with no end
+        fake.write_text(f'#!/bin/sh\necho $$ > "{self.lg}/open"\nwhile :; do sleep 0.1; done\n')
+        fake.chmod(0o755)
+        self.start(then_stty=True)
+        self.press("o")
+        end = time.time() + 15
+        while not (self.lg / "open").exists() or not (self.lg / "open").read_text().strip():
+            self.assertLess(time.time(), end, "task open did not start")
+            self.read(0.1)
+        self.addCleanup(self.end_process, int((self.lg / "open").read_text()))
+        self.kill(signal.SIGTERM)
+        self.assert_given_back(signal.SIGTERM)
+
+    def test_a_terminal_that_closes_ends_it_at_once_and_does_not_keep_a_cpu_busy(self):
+        for keys in ("", "i"):
+            with self.subTest(keys=keys):
+                self.start()
+                if keys:
+                    self.press(keys)
+                    self.wait_screen(" Issue ")
+                os.close(self.fd)
+                self.fd, closed = None, time.time()
+                while True:
+                    pid, status, used = os.wait4(self.pid, os.WNOHANG)
+                    if pid:
+                        break
+                    self.assertLess(time.time() - closed, 15, "task-rs outlived its terminal")
+                    time.sleep(0.05)
+                self.pid = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGHUP)
+                # reading from it again and again until task-rs gave up took 3 seconds of CPU
+                self.assertLess(used.ru_utime + used.ru_stime, 1.5)
+
+    def end_process(self, pid):
+        """Ends a fake a failed test left behind: only while the number is still this test's process."""
+        command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+        if str(self.tmp) in command:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+    def test_ctrl_c_ends_it_from_the_board_the_reader_and_the_question_before_lazygit(self):
+        self.install_fake()
+        for keys, shown in (("", " Board "), ("i", " Issue "), ("d", " Diff "), ("l", " Log "), ("g", "Open Lazygit?")):
+            with self.subTest(keys=keys):
+                self.start(then_stty=True)
+                if keys:
+                    self.press(keys)
+                self.wait_screen(shown)
+                self.press(CTRL_C)
+                after = self.expect("AFTER-STTY")
+                self.assertIn("task-rs exited 0", after)
+                self.assertIn(LEAVE_ALT, after)
+                self.assertEqual((self.lg / "after").read_text(), (self.lg / "before").read_text())
+                self.assertEqual(self.wait_exit(), 0)
+                os.close(self.fd)
+                self.fd = None
+        self.assertFalse(self.fake_ran())
 
 
 class ReaderTest(TuiCase):
@@ -1432,7 +1568,7 @@ echo "$*" >> "$T/ended"
 if [ -f "$T/code" ]; then exit "$(cat "$T/code")"; fi
 """
 PASTE = "\x1b[200~{}\x1b[201~"  # a bracketed paste, as a terminal sends it
-CTRL_N, CTRL_S = "\x0e", "\x13"  # the bytes a terminal sends for them
+CTRL_C, CTRL_N, CTRL_S = "\x03", "\x0e", "\x13"  # the bytes a terminal sends for them
 
 
 class ActionsTest(DecisionViewCase):
@@ -1949,6 +2085,35 @@ class ActionsTest(DecisionViewCase):
         self.assertEqual(self.quit(), 0)
         self.assertFalse([f for f in self.tmp.rglob("*") if f.is_file() and f.parent != self.t
                           and "直して".encode() in f.read_bytes()], "the text is on the disk")
+
+    def test_ctrl_c_in_the_box_leaves_it_with_its_text_and_then_asks_before_the_text_is_lost(self):
+        self.open_first()
+        self.press("e")
+        self.wait_screen("write here")
+        self.press("直して")
+        self.wait_screen("│ 直して")
+        self.press(CTRL_C)  # as Esc
+        self.wait_screen("not sent yet: the text stays here while task-rs runs", self.status)
+        self.assertIn("│ 直して", self.body())
+        self.press(CTRL_C)  # as q
+        self.wait_screen("the text on #5 is not sent and would be lost: press q again to quit", self.status)
+        self.press("e")  # it is still there, and goes on
+        self.press("ね")
+        self.wait_screen("│ 直してね")
+        self.press(CTRL_C)
+        self.wait_screen("not sent yet", self.status)
+        self.press(CTRL_C)
+        self.wait_screen("press q again to quit", self.status)
+        self.press(CTRL_C)
+        self.assertEqual(self.wait_exit(), 0)
+        self.assertEqual(self.ran(), [])
+
+    def test_ctrl_c_at_the_question_runs_nothing_and_ends_it(self):
+        self.open_first()
+        self.ask("task merge 5")
+        self.press(CTRL_C)
+        self.assertEqual(self.wait_exit(), 0)
+        self.assertEqual(self.ran(), [])
 
     def test_without_task_it_says_how_to_find_it(self):
         (self.tmp / "task").unlink()
@@ -2611,6 +2776,23 @@ class FramesTest(DecisionViewCase):
         self.assertLess(time.time() - started, 4)
         self.assert_gone(pids)
 
+    def test_ctrl_c_is_the_terminals(self):
+        ctrl_c = self.key("c", ctrl=True)
+        self.decide()
+        self.keys("e", "書きかけ")
+        self.wait_text("│ 書きかけ")
+        self.tell(ctrl_c)
+        self.wait_text("not sent yet: the text stays here while task-rs runs")
+        self.tell(ctrl_c)
+        self.wait_text("press q again to quit")
+        self.tell(ctrl_c)
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+        self.said = []
+        self.frames()
+        self.wait_text(" Board ")
+        self.tell(ctrl_c)
+        self.assertEqual(self.ended(), (0, {"type": "end"}))
+
     def test_an_end_line_and_a_stdout_nobody_reads(self):
         self.decide()
         self.keys("e", "書きかけ")
@@ -2771,6 +2953,91 @@ class ListIsTaskListTest(TuiCase):
         hub.task("list", "--max-age", "0")
         self.assertIn("runs_on", json.loads((state / "board-meta.json").read_text())["board"])
         self.assertEqual([*fetched()["runs_on"].values()], ["linux"])  # ... and from the file bin/task keeps
+
+
+class LocalFilesTest(TuiCase):
+    """task-rs finds and reads config.ini and events.jsonl as bin/task does: both read the same files here."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub = test_task.TaskTest("task")
+        self.hub.setUp()
+        self.addCleanup(self.hub.tearDown)
+
+    def rs(self, *args, env=None):
+        r = subprocess.run([str(self.binary), *args], capture_output=True, text=True, timeout=30, cwd=self.tmp,
+                           env=env or self.hub.env)
+        return r.stdout
+
+    def test_events_with_a_byte_that_is_not_utf_8_are_all_shown(self):
+        events = self.hub.root / ".local/state/task-hub/events.jsonl"
+        events.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"id": str(n), "event": "Done", "title": f"題名 {n}", "repo": "jyoka/app"},
+                            ensure_ascii=False).encode() for n in range(1, 5)]
+        lines[1] = lines[1].replace("題".encode(), b"\xff")  # one byte that is never UTF-8
+        lines[2] = lines[2].replace("題".encode(), "題".encode()[:2])  # a character cut short
+        events.write_bytes(b"\n".join(lines) + b"\n")
+        said = self.hub.task("events")
+        self.assertEqual([line.split(" | ")[1] for line in said.splitlines()], ["題名 1", "\ufffd名 2", "\ufffd名 3", "題名 4"])
+        self.assertEqual(self.rs("events"), said)
+
+        # the TUI too: its events, and the card's last one
+        shutil.copy(events, self.state / "events.jsonl")
+        self.write_board(item(4, "Alpha", "In review"))
+        self.start()
+        self.wait_screen("題名 1")
+        self.assertIn("\ufffd名 2", self.screen.text())
+        self.assertEqual(self.quit(), 0)
+
+    def test_default_in_config_ini_stands_in_where_bin_tasks_config_lets_it(self):
+        hub = self.hub
+        hub.move(hub.new("ok"), "Ready")
+        hub.new("ok", "Waits")  # in Backlog: `list` says its check only when the repo is autopilot's
+        config = hub.root / ".config/task-hub/config.ini"
+        rest = config.read_text().replace("project = jyoka/2\nissues = jyoka/tasks\n", "").replace("readiness = off\n", "")
+        self.assertNotIn("jyoka/tasks", rest)
+        board, no_board = "project = jyoka/2\nissues = jyoka/tasks\n", rest.replace("[board]\n", "")
+        for name, text, configured in (
+                ("both in [DEFAULT]", f"[DEFAULT]\n{board}{rest}", True),
+                ("one in [DEFAULT]", "[DEFAULT]\nissues = jyoka/tasks\n" + rest.replace("[board]\n", "[board]\nproject = jyoka/2\n"), True),
+                ("no [board] at all", f"[DEFAULT]\n{board}{no_board}", True),
+                ("[DEFAULT] at the end", f"{rest}\n[DEFAULT]\n{board}", True),
+                ("the section's own value first", "[DEFAULT]\nissues = jyoka/other\n" + rest.replace("[board]\n", f"[board]\n{board}"), True),
+                ("an empty value is a value", f"[DEFAULT]\n{board}" + rest.replace("[board]\n", "[board]\nissues =\n"), False),
+                ("another case is another section", f"[default]\n{board}{rest}", False),
+                # bin/task gives these names a value itself, so [DEFAULT] never stands in for them
+                ("[runner]'s check", f"[DEFAULT]\n{board}readiness = require\npre_start_check = off\n{rest}", True),
+                ("[autopilot]'s repos", f"[DEFAULT]\n{board}repos = jyoka/app\n{rest}", True)):
+            with self.subTest(name):
+                hub.task("list")  # the local board as the last config left it
+                config.write_text(text)
+                said = hub.task("list", code=0 if configured else 1)
+                self.assertEqual("the board is not configured" in said, not configured, said)
+                self.assertEqual(self.rs("list"), said)
+                hub.write_config()
+
+    def test_without_home_the_home_is_the_logins_as_in_bin_task(self):
+        env = {k: v for k, v in self.env().items() if k != "HOME"}
+        # the home Python finds without HOME. It is the real one: both only read the events there
+        login = subprocess.run([sys.executable, "-c", "from pathlib import Path; print(Path.home())"], env=env,
+                               capture_output=True, text=True, check=True).stdout.strip()
+        with_home = {**env, "HOME": login}
+        before, without, after = self.rs("events", env=with_home), self.rs("events", env=env), self.rs("events", env=with_home)
+        self.assertTrue(without in (before, after), "not what it says with HOME set")  # never prints the events
+        task = subprocess.run([sys.executable, str(ROOT / "bin/task"), "events"], env=env, capture_output=True, text=True,
+                              timeout=30, stdin=subprocess.DEVNULL).stdout
+        for said in (without, task):
+            if "none yet" in said:
+                self.assertEqual(said, "events: none yet in ~/.local/state/task-hub/events.jsonl\n")
+        self.assertEqual("none yet" in without, "none yet" in task)
+
+    def test_the_shown_path_is_whole_whatever_home_is(self):
+        home = str(self.home)
+        for at, shown in (("/", "~/.config/task-hub/config.ini"), ("", "~/.config/task-hub/config.ini"),
+                          (home + "/none", "~/.config/task-hub/config.ini"), (home + "/none/", "~/.config/task-hub/config.ini")):
+            with self.subTest(at):
+                said = self.rs("list", env={**self.env(), "HOME": at})
+                self.assertEqual(said.splitlines()[0], f"error: the board is not configured in {shown}")
 
 
 class NoTerminalCase(TuiCase):
