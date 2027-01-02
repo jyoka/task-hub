@@ -1,18 +1,16 @@
 //! The head of `task-rs list`: the cards that wait for a decision, as bin/task's decide_lines, next_step and
 //! review_findings write them. Only local files: the board and events.jsonl.
 
-use super::{epoch, state, text, Task, STATUSES};
+use super::{epoch, events_text, text, Task, STATUSES};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
 use unicode_width::UnicodeWidthChar;
 
 const DECIDE_CELLS: usize = 150; // one card's row, as bin/task's
 
 /// {task id: its newest Status event on this machine}. A last line still being written is left out.
 pub fn newest_status_events() -> HashMap<String, Value> {
-    let bytes = fs::read(state("events.jsonl")).unwrap_or_default();
-    newest_of(&String::from_utf8_lossy(&bytes))
+    newest_of(&events_text())
 }
 
 fn newest_of(events: &str) -> HashMap<String, Value> {
