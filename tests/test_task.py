@@ -288,6 +288,8 @@ elif cmd == ["issue", "view"]:
 elif cmd == ["label", "create"]:
     db.setdefault("labels", []).append(a[2])
 elif cmd == ["issue", "close"]:
+    if a[2] not in db["issues"]:
+        fail(f"GraphQL: Could not resolve to an issue or pull request with the number of {a[2]}. (repository.issue)")
     db["issues"][a[2]]["state"] = "CLOSED"
     db["issues"][a[2]]["reason"] = "NOT_PLANNED" if opt("--reason") == "not planned" else "COMPLETED"
 elif cmd == ["pr", "list"]:
@@ -365,8 +367,8 @@ elif a[0] == "api" and a[1].startswith(f"repos/{db['issues_repo']}/issues?labels
     label = a[1].split("labels=")[1].split("&")[0]
     out = [{"number": int(n), "user": i.get("user") or {"login": "jyoka"}} for n, i in db["issues"].items()
            if any(x["name"] == label for x in i.get("labels", []))]
-    if db.get("list_late"):  # GitHub lists a new Issue some seconds after it was made
-        out = []
+    late = db.get("list_late")  # GitHub lists a new Issue some seconds after it was made; True: none yet, or [numbers]
+    out = [] if late is True else [i for i in out if i["number"] not in (late or [])]
 elif a[0] == "api" and re.fullmatch(r"repos/%s/issues/\d+" % re.escape(db["issues_repo"]), a[1]):  # REST: one Issue
     if "-X" in a:  # its body rewritten
         db["issues"][a[1].rsplit("/", 1)[1]]["body"] = opt("-f").removeprefix("body=")
@@ -15259,9 +15261,9 @@ sys.exit(code)
             "settings: https://github.com/jyoka/tasks/issues/1"])
 
     def listed_late(self, late):
-        """Whether GitHub's list leaves out the machines' Issues made just now; the first time, there is none yet."""
+        """What GitHub's list leaves out of the machines' Issues made just now: all (True: there is none yet), or [numbers]."""
         db = self.gh()
-        if late:
+        if late is True:
             del db["issues"][db["machines_issue"]]
         self.save_db({**db, "list_late": late})
 
@@ -15295,6 +15297,75 @@ sys.exit(code)
             self.assertIn("the parent is mac", self.watch_once())
         self.assertEqual(self.machines_issues(), {"1": "OPEN", "2": "CLOSED"})
         self.assertEqual(set(self.answers()), {"mac", "linux"})
+
+    def both_make_an_issue(self):
+        """mac makes #1 and linux #2, and GitHub lists neither yet."""
+        self.two_machines()
+        self.listed_late(True)
+        self.watch_once()
+        with self.on_linux():
+            self.watch_once()
+
+    def leading_on(self):
+        """Each machine: whether it is the parent, and the number of the machines' Issue it uses."""
+        linux = self.linux / ".local/state/task-hub"
+        return {n: (json.loads(me.read_text()).get("parent"), json.loads(known.read_text()).get("issue")) for n, me, known in (
+            ("mac", self.state_file("machine.json"), self.state_file("machines.json")),
+            ("linux", linux / "machine.json", linux / "machines.json"))}
+
+    def test_a_machine_goes_on_when_its_later_issue_was_deleted(self):
+        self.both_make_an_issue()
+        db = self.gh()
+        del db["issues"]["2"]
+        self.save_db({**db, "list_late": False})
+        self.assertIn("the parent is mac", self.watch_once())
+        with self.on_linux():
+            self.assertIn("the parent is mac", self.watch_once())
+        self.assertEqual(set(self.answers()), {"mac", "linux"})
+
+    def test_two_machines_end_on_the_older_issue_when_github_lists_the_later_one_first(self):
+        """Neither starts its watch again: each uses what it found first until it looks again."""
+        self.both_make_an_issue()
+        self.listed_late([1])
+        self.task()
+        with self.on_linux():
+            self.task()
+        self.assertEqual({issue for _, issue in self.leading_on().values()}, {2})
+        self.assertLess([parent for parent, _ in self.leading_on().values()].count(True), 2)
+        self.listed_late(False)
+        for _ in range(3):
+            self.task()
+            with self.on_linux():
+                self.task()
+        self.assertEqual(self.leading_on(), {"mac": (True, 1), "linux": (False, 1)})
+        self.assertEqual(self.machines_issues(), {"1": "OPEN", "2": "CLOSED"})
+        self.assertEqual(set(self.answers()), {"mac", "linux"})
+
+    def test_a_machine_that_made_none_moves_to_the_older_issue_too(self):
+        self.two_machines()
+        db = self.gh()
+        db["issues"]["2"] = {**db["issues"]["1"], "comments": []}
+        self.save_db(db)
+        self.listed_late([1])
+        with self.on_linux():
+            self.watch_once()
+        self.assertEqual(len(self.gh()["issues"]["2"]["comments"]), 1)
+        self.listed_late(False)
+        with self.on_linux():
+            self.task()
+        self.assertEqual(set(self.answers()), {"linux"})
+
+    def test_commands_before_the_first_check_make_one_issue(self):
+        self.two_machines()
+        tid = self.new("ok")
+        self.runs_on(tid, "mac")
+        db = self.gh()
+        db["issues"][db["machines_issue"]]["labels"] = []  # not one; deleted, its number would be given out again here
+        self.save_db({**db, "list_late": True})
+        for _ in range(2):
+            self.assertIn("but GitHub does not list it yet", self.task("done", tid, code=1))
+        self.assertIn("but GitHub does not list it yet", self.watch_once())
+        self.assertEqual(len(self.machines_issues()), 1)
 
     def test_an_issue_github_never_lists_is_made_again_after_a_while(self):
         """Someone deleted it, or took its label off, before this machine saw it."""
