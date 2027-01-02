@@ -5620,6 +5620,228 @@ wait
         bad = subprocess.run([str(BIN), "events", "--after", "x"], env=self.env, capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
 
+    # --- a damaged file, a reader that left, a missing ps: no traceback, and the rest is shown ---
+
+    def unread(self, *args):
+        """(exit code, stderr) of `task ... | head -0`: nobody reads its stdout from the start."""
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            r = subprocess.run([str(BIN), *args], env=self.env, stdin=subprocess.DEVNULL, stdout=write,
+                               stderr=subprocess.PIPE, text=True, timeout=30)
+        finally:
+            os.close(write)
+        return r.returncode, r.stderr
+
+    def test_list_and_events_end_quietly_when_nobody_reads_their_output(self):
+        self.add_events(("1", "Backlog", {}))
+        self.new()
+        for args in (["list"], ["list", "--watch"], ["events"], ["events", "--after", "0"], ["help"]):
+            with self.subTest(args):
+                self.assertEqual(self.unread(*args), (0, ""))
+        self.assertEqual(self.unread("events", "--after", "x"), (2, ""))  # an error stays one
+
+    def test_events_follow_ends_quietly_once_its_reader_is_gone(self):
+        follow = subprocess.Popen([str(BIN), "events", "--follow"], env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertIn("events: following", follow.stderr.readline())
+            follow.stdout.close()
+            self.add_events(("1", "Backlog", {}))
+            self.assertEqual(follow.wait(timeout=20), 0)
+            self.assertEqual(follow.stderr.read(), "")
+        finally:
+            follow.kill()
+            follow.wait(timeout=10)
+            follow.stderr.close()
+
+    def test_a_run_record_whose_time_does_not_read_is_no_live_run(self):
+        tid, other = self.new(), self.new(title="Add bye")
+        want = self.task("list")
+        self.run_file(tid).parent.mkdir(parents=True, exist_ok=True)
+        for record in ({"started": "yesterday"}, {"started": 123}, {"started": "yesterday", "resumed_at": 5},
+                       {"started": "2026-01-01T00:00:00Z", "resumed_at": "soon"}):
+            with self.subTest(record):
+                self.run_file(tid).write_text(json.dumps(record))
+                self.assertEqual(self.task("list"), want)
+                self.no_traceback()
+        self.move(tid, "In progress")
+        self.run_file(other).write_text(json.dumps({"started": 123}))
+        self.move(other, "Done")
+        self.task()  # no run is there: Blocked, as for any In progress card without one; and the Done one is cleaned up
+        self.no_traceback()
+        self.assertEqual(self.status(tid), "Blocked")
+        self.assertFalse(self.run_file(other).exists())
+
+    def test_a_live_run_whose_start_does_not_read_still_counts_as_running(self):
+        tid = self.new()
+        self.fake_running(tid)
+        for started in ("yesterday", 123):
+            with self.subTest(started):
+                self.run_file(tid).write_text(json.dumps({**self.run_state(tid), "started": started, "stage": "agent"}))
+                self.assertIn(f'"{tid}",Add hello,In progress › agent', self.task("list"))
+                self.task()
+                self.no_traceback()
+                self.assertEqual(self.status(tid), "In progress")
+
+    def test_a_damaged_card_in_the_board_cache_is_left_out_and_the_others_are_shown(self):
+        self.new(title="damaged"), self.new(title="whole")
+        self.task("list")
+        cache = self.state("board-cache.json")
+        good = json.loads(cache.read_text())
+        bad = next(i for i, item in enumerate(good["items"]) if item["content"]["title"] == "damaged")
+        item = good["items"][bad]
+        content = item["content"]
+        cases = [1, "x", None, [], {**item, "content": 5}, {**item, "id": None}, {**item, "status": "Ready"},
+                 {**item, "updatedAt": 5}, {**item, "content": {k: v for k, v in content.items() if k != "repository"}},
+                 *({**item, "content": {**content, **change}} for change in (
+                     {"number": "x"}, {"number": None}, {"number": "²"}, {"repository": None}, {"repository": {}},
+                     {"title": ["x"]}, {"body": 5}, {"blockedBy": [1]}, {"blockedBy": {"nodes": [{"number": 1}]}}))]
+        for case in cases:
+            with self.subTest(case):
+                items = [case if i == bad else x for i, x in enumerate(good["items"])]
+                cache.write_text(json.dumps({**good, "fetched_at": time.time(), "items": items}))
+                self.zero_calls()
+                out = self.task("list")
+                self.no_traceback()
+                self.assertIn(",whole,Backlog,jyoka/app", out)
+                self.assertNotIn("damaged", out)
+                self.assertIn("counts: Backlog=1,", out)
+                self.assertEqual(self.gh()["graphql_calls"], 0)  # the cache was what it read
+
+    # lines of events.jsonl that no task-hub writes: not JSON, no dict, without an id or an event, of other types
+    DAMAGED_EVENTS = ('{"id": "1", "eve', "[1]", "5", "null", '"x"', "{}", '{"event": "Done", "title": "no id"}',
+                      '{"id": "1"}', '{"id": ["1"], "event": "Done"}', '{"id": "1", "event": 5}',
+                      '{"id": "1", "event": ["Done"]}', '{"id": "1", "event": "Done", "title": 5}',
+                      '{"id": "1", "event": "Done", "repo": ["x"]}')
+
+    def add_damaged_events(self):
+        """A whole event, every damaged line, and another whole one; how many lines there are then."""
+        self.add_events(("1", "Backlog", {}))
+        with self.state("events.jsonl").open("a") as f:
+            f.write("".join(line + "\n" for line in self.DAMAGED_EVENTS))
+        return self.add_events(("2", "Blocked", {"reason": "Need a key."}))
+
+    def test_events_leave_out_a_damaged_line_and_still_count_it(self):
+        n = self.add_damaged_events()
+        first = "event: #1 Backlog | Add hello | jyoka/app"
+        last = "event: #2 Blocked | Add hello | jyoka/app | reason Need a key."
+        none = "  digest: none, run `task show 2 --digest`"
+        self.assertEqual(self.task("events").splitlines(), [first, last])
+        self.assertEqual(self.task("events", "--digest").splitlines(), [first, last, none])
+        self.assertEqual(self.task("events", "--only", "blocked").splitlines(), [last])
+        self.assertEqual(self.events_after("0"), [first, last, f"next: task events --after {n}"])
+        self.assertEqual(self.events_after("0", "--digest"), [first, last, none, f"next: task events --after {n} --digest"])
+        self.assertEqual(self.events_after("1", "--only", "Blocked"), [last, f'next: task events --after {n} --only "Blocked"'])
+        self.assertEqual(self.task("events", "--next", "--after", "1").splitlines(),
+                         [last, f"next: task events --next --after {n}"])
+
+    def test_events_next_and_follow_read_on_after_a_damaged_line(self):
+        self.add_events(("9", "Backlog", {}))
+        following, lines, errs = self.follow_events("--digest")
+        waiting = subprocess.Popen([str(BIN), "events", "--next", "--after", "1", "--only", "Blocked"], env=self.env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            with self.state("events.jsonl").open("a") as f:
+                f.write("".join(line + "\n" for line in self.DAMAGED_EVENTS))
+            time.sleep(1.5)  # both look about once a second: they have read the damaged lines alone
+            self.assertIsNone(waiting.poll())
+            n = self.add_events(("2", "Blocked", {"reason": "Need a key.", "digest": "broken"}),
+                                ("3", "Blocked", {"reason": "Need a key.", "digest": {"verdict": "pass"}}))
+            out, err = waiting.communicate(timeout=20)
+            self.wait_for(lambda: any("#3 Blocked" in line for line in lines))
+            self.wait_for(lambda: any("verdict: pass" in line for line in lines))
+            self.assertIsNone(following.poll())
+        finally:
+            for p in (following, waiting):
+                p.kill()
+                p.wait(timeout=10)
+        self.assertEqual([line.split(" | ")[0] for line in out.splitlines()],
+                         ["event: #2 Blocked", "event: #3 Blocked", f'next: task events --next --after {n} --only "Blocked"'])
+        self.assertEqual(err, "")
+        self.assertEqual([line.split(" | ")[0] for line in lines],
+                         ["event: #2 Blocked", "digest: none, run `task show 2 --digest`", "event: #3 Blocked", "verdict: pass"])
+        self.assertEqual(len(errs), 1, errs)  # only "events: following"
+
+    def test_a_damaged_digest_costs_only_the_digest(self):
+        for digest in ("broken", ["x"], 5):
+            self.add_events(("1", "In review", {"digest": digest}))
+        line = "event: #1 In review | Add hello | jyoka/app"
+        self.assertEqual(self.task("events").splitlines(), [line] * 3)
+        self.assertEqual(self.task("events", "--digest").splitlines(),
+                         [line, "  digest: none, run `task show 1 --digest`"] * 3)
+
+    def test_list_reads_past_damaged_event_lines(self):
+        tid = self.new()
+        self.move(tid, "Blocked")
+        self.add_damaged_events()
+        with self.state("events.jsonl").open("a") as f:
+            f.write(json.dumps({"id": tid, "event": "Blocked", "digest": "broken", "reason": "pick one"}) + "\n")
+        for args in (["list"], []):
+            self.assertEqual(self.task(*args).splitlines()[:2],
+                             ["decide today: 1", f" 1. #{tid} Blocked    pick one; waiting time unknown"])
+            self.no_traceback()
+
+    def without_ps(self):
+        """PATH as it is, but for ps (the fakes, git, python3 and /bin stay)."""
+        bare = self.root / "no-ps"
+        bare.mkdir()
+        for tool in [*Path("/bin").iterdir(), *(Path(shutil.which(n)) for n in ("git", "env", "grep", "sed"))]:
+            if tool.name != "ps" and not (bare / tool.name).exists():
+                (bare / tool.name).symlink_to(tool)
+        if not (bare / "python3").exists():
+            (bare / "python3").symlink_to(sys.executable)
+        self.assertIsNone(shutil.which("ps", path=f"{self.root / 'fakebin'}:{bare}"))
+        return {**self.env, "PATH": f"{self.root / 'fakebin'}:{bare}"}
+
+    def test_without_ps_the_list_is_shown_and_no_card_is_moved_or_started(self):
+        running, again, waits = self.new(title="running"), self.new(title="ready again"), self.new(title="waits")
+        self.fake_running(running), self.fake_running(again)
+        self.move(again, "Ready")  # its last run still goes on
+        records = {tid: self.run_file(tid).read_text() for tid in (running, again)}
+        self.env, whole = self.without_ps(), self.env
+        out = self.task("list")
+        self.no_traceback()
+        self.assertIn(f'"{running}",running,In progress,jyoka/app', out)
+        self.assertIn(f'"{waits}",waits,Backlog,jyoka/app', out)
+        self.assertEqual(self.task("list", "--max-age", "0"), out)
+        self.assertIn("title: running", self.task("show", running))
+        events = self.state("events.jsonl").read_text()
+        for args in ([], ["start", waits], ["start", running], ["done", running], ["stop", running]):
+            with self.subTest(args):
+                if args == ["stop", running]:  # a record without a stage is of a run that is over
+                    self.run_file(running).write_text(json.dumps({**self.run_state(running), "stage": "agent"}))
+                out = self.task(*args, code=1)
+                self.no_traceback()
+                self.assertRegex(out, r"(?m)^error: .*\bps\b.*\nhelp: .*\bps\b")
+        self.run_file(running).write_text(records[running])
+        self.env["TASK_WATCH_ONCE"] = "1"
+        self.assertRegex(self.task("watch"), r"(?m)^error: .*\bps\b")
+        self.no_traceback()
+        self.assertEqual([self.status(t) for t in (running, again, waits)], ["In progress", "Ready", "Backlog"])
+        self.assertEqual(self.state("events.jsonl").read_text(), events)
+        self.assertEqual({tid: self.run_file(tid).read_text() for tid in records}, records)
+        self.assertEqual(self.agent_calls(), [])
+        self.env = whole  # ps is back: the run was there all along
+        self.task()
+        self.assertEqual(self.status(running), "In progress")
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_list_without_ps_still_tells_of_a_watch_that_was_silent_for_long(self):
+        self.new()
+        self.watch_json(checked_at=time.time() - 30 * 86400, alive_at=time.time() - 30 * 86400, pid=os.getpid(), wait=0)
+        self.assertEqual(self.watch_said(), [])  # pid is no watch: forgotten
+        self.env = self.without_ps()
+        self.assertIn("it may have stopped", self.watch_said()[0])  # it cannot tell
+        self.no_traceback()
+
+    def test_a_digit_that_is_no_number_is_refused_as_one(self):
+        for args in (["list", "--max-age", "²"], ["events", "--after", "²"], ["events", "--next", "--after", "²"]):
+            with self.subTest(args):
+                out = self.task(*args, code=2)
+                self.no_traceback()
+                self.assertRegex(out, r"^error: --(max-age|after) takes .* got '²'")
+
     def kiro_hook(self, task=None):
         """kiro/task-events-since as Kiro runs it, with `task` on PATH being bin/task or the given script."""
         bindir = self.root / "kiro-bin"

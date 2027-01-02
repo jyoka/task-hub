@@ -19,6 +19,7 @@ import collections
 import configparser
 import contextlib
 import datetime
+import errno
 from functools import cache
 import json
 import os
@@ -398,8 +399,30 @@ def q(v):
     return s
 
 
+_unread = threading.Event()  # set once nobody reads stdout any more (`task list | head -1`)
+
+
+def printed(text):
+    """Print text; False when nobody reads it, now or at an earlier call."""
+    if _unread.is_set():
+        return False
+    try:
+        print(text, flush=True)
+        return True
+    except OSError as e:  # a write to a pipe without a reader: EINVAL on Windows, which has no SIGPIPE either
+        if not (isinstance(e, BrokenPipeError) or WINDOWS and e.errno == errno.EINVAL):
+            raise
+    _unread.set()
+    null = os.open(os.devnull, os.O_WRONLY)  # for what is still buffered: Python writes it once more as it exits
+    os.dup2(null, sys.stdout.fileno())
+    os.close(null)
+    return False
+
+
 def out(*lines):
-    print("\n".join(lines), flush=True)
+    """Print the lines. The command ends here, quietly, when nobody reads them: that is no failure."""
+    if not printed("\n".join(lines)):
+        sys.exit(0)
 
 
 def table(name, rows, cols):
@@ -409,7 +432,7 @@ def table(name, rows, cols):
 
 
 def fail(msg, help_=None, code=1):
-    out(f"error: {msg}", *([f"help: {help_}"] if help_ else []))
+    printed("\n".join([f"error: {msg}", *([f"help: {help_}"] if help_ else [])]))
     sys.exit(code)
 
 
@@ -1928,13 +1951,38 @@ def read_json(path):
 
 def cached_items(max_age):
     """The raw open items of BOARD_CACHE and when they were read from GitHub, when that was less than max_age seconds
-    ago and after the last board change, else None."""
+    ago and after the last board change, else None. An item tasks() cannot read is left out (readable_item): only here,
+    for what reads, since sync would take a card left out for one that is off the board, and clean up after it."""
     data, stale = read_json(BOARD_CACHE), read_json_number(BOARD_STALE)
     at = data.get("fetched_at")
     if data.get("key") != list(board_config()) or not isinstance(at, (int, float)) or not isinstance(
             data.get("items"), list) or at <= stale or not 0 <= time.time() - at < max_age:
         return None
-    return data["items"], at
+    return list(filter(readable_item, data["items"])), at
+
+
+def readable_item(item):
+    """Whether an item of BOARD_CACHE has the shape tasks() reads. One without a number (a draft card) has: tasks()
+    passes over it."""
+    def texts(d, *keys):
+        return isinstance(d, dict) and all(isinstance(d.get(k) or "", str) for k in keys)
+
+    def issue_of(d):
+        return texts(d, "title", "state", "stateReason") and re.fullmatch(r"[0-9]+", str(d.get("number"))) \
+            and isinstance(d.get("repository"), dict) and isinstance(d["repository"].get("nameWithOwner"), str)
+
+    content = (item.get("content") or {}) if isinstance(item, dict) else None
+    if not isinstance(content, dict):
+        return False
+    if "number" not in content:
+        return True
+    blocked_by = content.get("blockedBy") or {}
+    blockers = (blocked_by.get("nodes") or []) if isinstance(blocked_by, dict) else None
+    return bool(isinstance(item.get("id"), str) and texts(item, "updatedAt") and issue_of(content)
+                and texts(content, "updatedAt", "url", "body")
+                and all(texts(item.get(k) or {}, "name", "text")
+                        for k in ("status", "repo", "agent", "base", "review", "runs_on"))
+                and isinstance(blockers, list) and all(issue_of(n) for n in blockers if n))
 
 
 def read_json_number(path):
@@ -2023,7 +2071,7 @@ def shared_items(max_age):
             BOARD_FETCHING.unlink(missing_ok=True)
 
 
-def tasks(include_done=False, max_age=0):
+def tasks(include_done=False, max_age=0, read_only=False):
     """The Issues from the issues repo that are on the Project, as task dicts, the card changed last first.
 
     Projects are GraphQL-only and GitHub limits GraphQL to 5000 points per hour. `gh project item-list`
@@ -2033,6 +2081,8 @@ def tasks(include_done=False, max_age=0):
     before a change.
     What this machine knows (runs, stages, waits_for) is worked out again each time.
     Each card's "fetched" is when its board snapshot was read from GitHub (UNIX time).
+    read_only: for a caller that neither moves nor starts a card by "running". Without ps that is None then (unknown);
+    for every other caller it is an error (NoPs).
     """
     items, fetched = shared_items(max_age) if max_age and not include_done else fetch_items(include_done)
     issues = board_config()[2]
@@ -2063,7 +2113,12 @@ def tasks(include_done=False, max_age=0):
         result.append({**with_away(load_run(t["id"]), t), **t})
     statuses = {t["id"]: t["status"] for t in result}
     for t in result:
-        t["running"] = alive(t)
+        try:
+            t["running"] = alive(t)
+        except NoPs:
+            if not read_only:
+                raise
+            t["running"] = None
         # its own run is still going whatever the Status says (a replanner after Blocked, a late herdr start):
         # never start a second run in the same worktree
         own = [f"its last run, still running ({t.get('stage') or 'starting'})"] \
@@ -2160,7 +2215,7 @@ def get(tid, max_age=0):
     (tasks), for read-only `task show` only; never before a change."""
     if str(tid).isdigit():
         for read in ([{"max_age": max_age}] if max_age else []) + [{"include_done": True}]:
-            for t in tasks(**read):
+            for t in tasks(**read, read_only=bool(max_age)):
                 if int(t["id"]) == int(tid):
                     return t
     fail(f"task {tid} not found on the board", "run `task` to see the board")
@@ -2581,7 +2636,7 @@ def with_away(run_, t):
     if t.get("runs_on") is None or not machine_config():
         return run_
     away = read_json(AWAY / f"{t['id']}.json")
-    theirs = away.get("ran") and away["ran"] != machine_config()["name"] and away.get("at", "") > (run_.get("started") or "")
+    theirs = away.get("ran") and away["ran"] != machine_config()["name"] and away.get("at", "") > str(run_.get("started") or "")
     found = {"pr": away["pr"]} if away.get("pr") and (theirs or not run_.get("pr")) else {}
     if not mine(t):
         # only while the card is on the machine whose run waits: given to another one, it goes on nowhere (let_go)
@@ -2685,21 +2740,44 @@ def seconds_since(stamp):
     return (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds()
 
 
+def age(stamp):
+    """Seconds since stamp, or None when it is no time as now() writes it (a file edited by hand, or damaged)."""
+    try:
+        return seconds_since(stamp)
+    except (TypeError, ValueError):
+        return None
+
+
+class NoPs(RuntimeError):
+    """ps cannot be run, so nobody can tell whether a process still goes on. Never to be taken for "it ended": a caller
+    would block the card of a live run, or start a second one in its worktree."""
+
+
+def ps_command(pid):
+    """The command line of the process as ps gives it, "" when there is none (POSIX)."""
+    try:
+        r = run("ps", "-p", pid, "-o", "command=")
+    except (FileNotFoundError, PermissionError) as e:
+        raise NoPs(f"cannot tell whether a run still goes on: ps cannot be run ({e.strerror})") from None
+    return r.stdout if r.returncode == 0 else ""
+
+
 def alive(t):
+    """Whether the task's run on this machine goes on. NoPs when that cannot be told."""
     if t.get("held"):
         return False  # not started yet: another machine may still work on the card (claim_run)
     if not t.get("pid"):
         if not t.get("started"):
             return False  # no run of this task on this machine
         # launched (or resumed, relaunch) but `_run` has not recorded itself yet; give it two minutes
-        return seconds_since(t.get("resumed_at") or t["started"]) < 120
+        since = age(t.get("resumed_at") or t["started"])
+        return since is not None and since < 120  # None: a damaged record, of no run that is on its way
     # this task's own run (or its conflict fix, `_fix <id> <base>`): pids are handed out again (soon on Windows; and
     # the run files outlive a restart), to another task's run too, and an agent's prompt can say _run
     own = rf"\s_(run\s+{t['id']}|fix\s+{t['id']}\s+\S+)\s*$"
     if WINDOWS:
         return bool(re.search(own, windows_command_line(int(t["pid"]))))
-    r = run("ps", "-p", t["pid"], "-o", "command=")
-    return r.returncode == 0 and bool(re.search(own, r.stdout))
+    return bool(re.search(own, ps_command(t["pid"])))
 
 
 def windows_command_line(pid):
@@ -2759,17 +2837,24 @@ def event_lines_of(text):
     return text[:text.rfind("\n") + 1].split("\n")[:-1]
 
 
+def read_event(line):
+    """The event on a line of EVENTS, or None for a line that is none: cut short by a crash, or without the id and the
+    name that emit() gives every event. A digest that is no dict is left out of it, and the event counts without."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(e, dict) or not isinstance(e.get("id"), (str, int)) or not isinstance(e.get("event"), str) \
+            or not e["event"]:
+        return None
+    if not isinstance(e.get("digest", {}), dict):
+        del e["digest"]
+    return e
+
+
 def events_named(name):
     """The events called `name` in EVENTS, oldest first."""
-    events = []
-    for line in (event_lines_of(EVENTS.read_text(errors="replace")) if EVENTS.exists() else []):
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if e.get("event") == name:
-            events.append(e)
-    return events
+    return [e for e in all_events() if e["event"] == name]
 
 
 def doing(t):
@@ -2799,10 +2884,10 @@ def check_slow(t):
     What was told is read from EVENTS, never written to RUNS: the run's own `_run` process writes that file.
     Returns the event's lines when it emitted one.
     """
-    if not t.get("started"):
+    elapsed = age(t.get("started"))
+    if elapsed is None:
         return ""
     agent = load_run(t["id"]).get("agent") or t.get("agent") or config()["runner"]["agent"]
-    elapsed = seconds_since(t["started"])
     limit, usual = slow_threshold(agent)
     if elapsed < limit:
         return ""
@@ -2823,10 +2908,7 @@ def check_slow(t):
 
 def event_age(e):
     """Seconds since the event, or None when its time does not read (a line edited by hand)."""
-    try:
-        return seconds_since(e["time"])
-    except (KeyError, TypeError, ValueError):
-        return None
+    return age(e.get("time"))
 
 
 def event_digest(e):
@@ -6882,8 +6964,9 @@ def watch_memory(t):
 
 
 def take_card(t):
-    """The card's item and Status, from the one board read the run makes anyway: the run file has neither."""
-    item = next((x for x in tasks() if x["id"] == t["id"]), None)
+    """The card's item and Status, from the one board read the run makes anyway: the run file has neither.
+    read_only: who runs is not asked here, and a missing ps must not block the card of a run that did its work."""
+    item = next((x for x in tasks(read_only=True) if x["id"] == t["id"]), None)
     t["item"] = item["item"] if item else ""
     if item:
         t["status"], t["runs_on"] = item["status"], item["runs_on"]
@@ -6898,7 +6981,7 @@ def take_own_card(t, say):
     take_card(t)
     silent = machine_config() is not None and was_silent(t)
     if silent and not t["item"]:
-        done = next((x for x in tasks(include_done=True) if x["id"] == t["id"]), None)
+        done = next((x for x in tasks(include_done=True, read_only=True) if x["id"] == t["id"]), None)
         if done and done["runs_on"] and not mine(done):
             t.update(item=done["item"], status=done["status"], runs_on=done["runs_on"])
     if not t["item"] or mine(t) or not t["runs_on"] and not (silent and t["status"] != IN_PROGRESS):
@@ -9683,7 +9766,7 @@ def cached_statuses():
     data = read_json(BOARD_CACHE)
     items = data.get("items") if data.get("key") == list(board_config()) and isinstance(data.get("items"), list) else []
     return {str(i["content"]["number"]): canonical((i.get("status") or {}).get("name") or "") for i in items
-            if (i.get("content") or {}).get("number")}
+            if readable_item(i) and (i.get("content") or {}).get("number")}
 
 
 def autopilot_decided():
@@ -10899,7 +10982,8 @@ def runs_elsewhere(tid, what):
     known = known_machines()
     found = says_so(others(known))
     try:  # what another task-hub read lately will do for a log, not for a stop: the card may have just started
-        t = next((t for t in tasks(max_age=LIST_MAX_AGE if what == "log" else 0) if t["id"] == tid), {})
+        t = next((t for t in tasks(max_age=LIST_MAX_AGE if what == "log" else 0, read_only=what == "log")
+                  if t["id"] == tid), {})
     except RuntimeError as e:
         if found or what == "log" and run_.get("log"):
             return found
@@ -11178,7 +11262,8 @@ def sync(started_here=False):
             # set_status wrote the event. Once per run, as check_slow does: `task done` or the merge watch may have
             # written it already
             if card and card["status"] == DONE and not any(
-                    e.get("id") == t["id"] and e.get("time", "") >= t.get("started", "") for e in events_named(DONE)):
+                    e.get("id") == t["id"] and e.get("time", "") >= str(t.get("started") or "")
+                    for e in events_named(DONE)):
                 here = leading() or mine(card)  # GitHub is told by the parent and the machine that ran it
                 if here:
                     move_to_top(card)
@@ -11440,10 +11525,8 @@ def all_events():
     """Every event in EVENTS, oldest first, from one read; a line that is not an event is left out."""
     events = []
     for line in (event_lines_of(EVENTS.read_text(errors="replace")) if EVENTS.exists() else []):
-        with contextlib.suppress(ValueError):
-            e = json.loads(line)
-            if isinstance(e, dict) and e.get("event"):
-                events.append(e)
+        if e := read_event(line):
+            events.append(e)
     return events
 
 
@@ -11979,10 +12062,13 @@ def forget_watch():
 
 
 def watch_runs(pid):
-    """Whether pid is still a `task watch`."""
+    """Whether pid is still a `task watch`; without ps it may be."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 31:
         return False
-    command = windows_command_line(pid) if WINDOWS else run("ps", "-p", pid, "-o", "command=").stdout
+    try:
+        command = windows_command_line(pid) if WINDOWS else ps_command(pid)
+    except NoPs:
+        return True
     return bool(re.search(r"\swatch\s*$", command))
 
 
@@ -12356,7 +12442,7 @@ def cmd_home(_):
 def cmd_list(a):
     """The open cards, read only: unlike `task`, it starts nothing and changes nothing (for the /chief agent)."""
     max_age = a["max_age"] if a["max_age"] is not None else str(LIST_MAX_AGE)
-    if not max_age.isdigit():
+    if not max_age.isdecimal():  # isdigit() takes "²" too, int() does not
         fail(f"--max-age takes a number of seconds, got {max_age!r}", f"usage: {COMMANDS['list'][3]}", 2)
     max_age = int(max_age)
     if not max_age:  # also the Project's ids: after renaming a field or an option on the board
@@ -12365,7 +12451,7 @@ def cmd_list(a):
         return list_watch(max_age)
     check = UpdateCheck()  # asks origin while GitHub is read
     with watch_lines_on_error():
-        board_ = listed(tasks(max_age=max_age))
+        board_ = listed(tasks(max_age=max_age, read_only=True))
         lines = [*decide_lines(board_), *list_lines(board_)]
     newest = check.newer()
     out(*lines, *watch_lines(), *([update_line(newest)] if newest else []))
@@ -12394,7 +12480,7 @@ def review_findings(board_):
     newest = newest_status_events()
     for t in board_:
         d = (newest.get(t["id"]) or {}).get("digest") or {}
-        if t.get("review") and d.get("findings") and d.get("verdict") == t["review"]:
+        if t.get("review") and isinstance(d.get("findings"), str) and d["findings"] and d.get("verdict") == t["review"]:
             t["review"] += f" ({d['findings'].split(' (')[0]})"
 
 
@@ -12405,9 +12491,9 @@ def newest_status_events(events=None):
 
 def long_line(t):
     """`task list`'s line for a live run that `slow` was told of or is about to be, else ""."""
-    if t["status"] != IN_PROGRESS or not t.get("running") or not t.get("started"):
+    elapsed = age(t.get("started"))
+    if t["status"] != IN_PROGRESS or not t.get("running") or elapsed is None:
         return ""
-    elapsed = seconds_since(t["started"])
     if elapsed < slow_threshold(load_run(t["id"]).get("agent") or t.get("agent") or config()["runner"]["agent"])[0]:
         return ""
     at = doing(t)
@@ -12528,7 +12614,7 @@ def list_watch(max_age):
     try:
         while True:
             try:
-                board_ = listed(tasks(max_age=max_age))
+                board_ = listed(tasks(max_age=max_age, read_only=True))
                 lines = list_lines(board_)
                 for i, t in enumerate(board_, 2):
                     if terminal and last is not None and last.get(t["id"]) != shown_status(t):
@@ -12576,17 +12662,18 @@ def cmd_events(a):
     must return at once (kiro/task-events-since).
     """
     only = {e.strip().lower() for e in (a["only"] or "").split(",") if e.strip()}
-    wanted = lambda e: not only or e.get("event", "").lower() in only
+
+    def wanted(line):
+        """The event on the line when it is to be printed, else None: also when its title or repo is no text."""
+        e = read_event(line)
+        return e if e and all(isinstance(e.get(k, ""), str) for k in ("title", "repo")) \
+            and (not only or e["event"].lower() in only) else None
+
     if a["next"] or (a["after"] is not None and not a["follow"]):  # --follow keeps ignoring --after
         return events_next(a, wanted)
     if not a["follow"]:
         recent = event_lines_of(EVENTS.read_text(errors="replace"))[-20:] if EVENTS.exists() else []
-        events = []
-        for line in recent:
-            with contextlib.suppress(ValueError):  # a line a crash cut short
-                e = json.loads(line)
-                if isinstance(e, dict) and wanted(e):
-                    events.append(e)
+        events = filter(None, map(wanted, recent))
         out(*([line for e in events for line in event_lines(e, a["digest"])] or [f"events: none yet in {home(EVENTS)}"]))
         return
     pos = EVENTS.stat().st_size if EVENTS.exists() else 0  # only what happens from now on
@@ -12601,12 +12688,9 @@ def cmd_events(a):
                 whole = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written waits for the next look
                 pos += len(whole)
                 for line in event_lines_of(whole.decode(errors="replace")):
-                    try:
-                        e = json.loads(line)
-                        if wanted(e):  # one print: a monitor must see the event and its digest together
-                            print("\n".join(event_lines(e, a["digest"])), flush=True)
-                    except (ValueError, KeyError):
-                        continue
+                    with contextlib.suppress(UnicodeEncodeError):  # half an emoji, say: no terminal takes it
+                        if e := wanted(line):  # one print: a monitor must see the event and its digest together
+                            out(*event_lines(e, a["digest"]))
             time.sleep(1)
     except KeyboardInterrupt:
         return
@@ -12616,7 +12700,7 @@ def events_next(a, wanted):
     def whole_lines():  # a line still being written is not counted until it is complete
         return event_lines_of(EVENTS.read_text(errors="replace")) if EVENTS.exists() else []
 
-    if a["after"] is not None and not a["after"].isdigit():
+    if a["after"] is not None and not a["after"].isdecimal():
         fail(f"--after takes the number printed on the last `next:` line, got {a['after']!r}", code=2)
     cursor = int(a["after"]) if a["after"] is not None else len(whole_lines())  # none given: from now on
     try:
@@ -12624,11 +12708,7 @@ def events_next(a, wanted):
             lines = whole_lines()
             found = []
             for line in lines[cursor:]:
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if wanted(e):
+                if e := wanted(line):
                     found += event_lines(e, a["digest"])
             if found or not a["next"]:  # --after alone: what is there now, even nothing
                 only = f' --only "{a["only"]}"' if a["only"] else ""
@@ -14438,7 +14518,10 @@ def main(argv):
 
 
 def hint(e):
-    """The help line for a GitHub failure, when there is a known next step."""
+    """The help line for a failure, when there is a known next step."""
+    if isinstance(e, NoPs):
+        return "put ps on PATH (/bin on macOS; on Linux the package procps) and run it again; until then no card is " \
+               "moved or started"
     if "gh not found (" in str(e):  # also inside "cannot read GitHub Project ...": not a permissions problem
         return "install GitHub CLI (https://cli.github.com, docs/setup.md), then run `gh auth login`"
     if "rate limit" in str(e).lower():  # not a permissions problem: waiting fixes it
