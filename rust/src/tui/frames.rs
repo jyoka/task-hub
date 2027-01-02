@@ -277,8 +277,10 @@ impl Output {
             let _done: Sender<()> = done;
             let (mut shown, mut after) = (String::new(), None);
             while let Some(mut line) = after.take().or_else(|| next.recv().ok()) {
-                // only the newest screen, when several were drawn while the last one was being written
-                while let (Line::Frame(..), Ok(newer)) = (&line, next.try_recv()) {
+                // only the newest screen, when several were drawn while the last one was being written. The next line is
+                // taken only while this one is a screen: behind another line, it would be lost
+                while let Line::Frame(..) = &line {
+                    let Ok(newer) = next.try_recv() else { break };
                     if let Line::Other(_) = newer {
                         after = Some(newer);
                         break;
