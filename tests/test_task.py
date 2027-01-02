@@ -365,6 +365,8 @@ elif a[0] == "api" and a[1].startswith(f"repos/{db['issues_repo']}/issues?labels
     label = a[1].split("labels=")[1].split("&")[0]
     out = [{"number": int(n), "user": i.get("user") or {"login": "jyoka"}} for n, i in db["issues"].items()
            if any(x["name"] == label for x in i.get("labels", []))]
+    if db.get("list_late"):  # GitHub lists a new Issue some seconds after it was made
+        out = []
 elif a[0] == "api" and re.fullmatch(r"repos/%s/issues/\d+" % re.escape(db["issues_repo"]), a[1]):  # REST: one Issue
     if "-X" in a:  # its body rewritten
         db["issues"][a[1].rsplit("/", 1)[1]]["body"] = opt("-f").removeprefix("body=")
@@ -15255,6 +15257,55 @@ sys.exit(code)
             "machines[2]{name,answers,parent,runs,paused,room_mb,load,version}:", f'  linux,yes,no,-,no,16000,"0.1",{version}',
             f'  mac (this one),yes,yes,-,no,16000,"0.1",{version}', "parents: mac", "take_over: ask", "phone: none has [notify] ntfy",
             "settings: https://github.com/jyoka/tasks/issues/1"])
+
+    def listed_late(self, late):
+        """Whether GitHub's list leaves out the machines' Issues made just now; the first time, there is none yet."""
+        db = self.gh()
+        if late:
+            del db["issues"][db["machines_issue"]]
+        self.save_db({**db, "list_late": late})
+
+    def machines_issues(self):
+        """The state of every machines' Issue, by number."""
+        return {n: i["state"] for n, i in self.gh()["issues"].items() if i["labels"] == [{"name": "task-hub-machines"}]}
+
+    def test_a_machine_makes_one_issue_while_github_does_not_list_it_yet(self):
+        """The bug: each check until GitHub listed it made one more (2027-01-02: four, by two machines)."""
+        self.two_machines()
+        self.listed_late(True)
+        for _ in range(3):
+            self.assertIn("made the machines' Issue https://github.com/jyoka/tasks/issues/1, but GitHub does not list it yet", self.watch_once())
+        self.assertIn("issues/1, but GitHub does not list it yet", self.task("machine", code=1))
+        self.assertEqual(self.machines_issues(), {"1": "OPEN"})
+        self.listed_late(False)
+        self.assertIn("the parent is mac", self.watch_once())
+        self.assertEqual(self.machines_issues(), {"1": "OPEN"})
+
+    def test_of_two_issues_made_while_github_lists_neither_the_later_is_closed(self):
+        self.two_machines()
+        self.listed_late(True)
+        for _ in range(2):
+            self.watch_once()
+            with self.on_linux():
+                self.assertIn("made the machines' Issue https://github.com/jyoka/tasks/issues/2, but", self.watch_once())
+        self.assertEqual(self.machines_issues(), {"1": "OPEN", "2": "OPEN"})
+        self.listed_late(False)
+        self.assertIn("the parent is mac", self.watch_once())
+        with self.on_linux():
+            self.assertIn("the parent is mac", self.watch_once())
+        self.assertEqual(self.machines_issues(), {"1": "OPEN", "2": "CLOSED"})
+        self.assertEqual(set(self.answers()), {"mac", "linux"})
+
+    def test_an_issue_github_never_lists_is_made_again_after_a_while(self):
+        """Someone deleted it, or took its label off, before this machine saw it."""
+        self.two_machines()
+        self.listed_late(True)
+        self.watch_once()
+        f = self.state_file("machines.json")
+        known = json.loads(f.read_text())
+        f.write_text(json.dumps({**known, "made": {**known["made"], "at": time.time() - 601}}))
+        self.assertIn("no machine has made the machines' Issue", self.task("machine", code=1))
+        self.assertIn("made the machines' Issue https://github.com/jyoka/tasks/issues/2, but", self.watch_once())
 
     def other(self, **seen):
         """What this machine noted of the other one: same (it stopped answering that many checks ago), steady (it has gone

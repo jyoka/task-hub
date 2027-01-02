@@ -115,6 +115,7 @@ MACHINE_NAME = r"(?!any$)[a-z0-9][a-z0-9-]*"  # [machine] name; `--machine any` 
 MACHINE_MARK = "<!-- task-hub machine -->"  # a machine's answer: its one comment on the machines' Issue (write_beat)
 HANDOVER_MARK = "<!-- task-hub handover -->"  # what the parent leaves for the next one, a comment there too (write_handover)
 MACHINE_LABEL = "task-hub-machines"  # the label of that Issue, whose body has the shared settings (shared_settings)
+LISTED_WITHIN = 600  # seconds GitHub may take to list that Issue once made, before another one is made (machine_issue)
 # how machines read each other's cards and answers; raised only when that changes, not with a release. 2: an answer says
 # how long its machine may be silent (no_answer); one that does not read that would take its cards over too early. 3: the
 # parent changes by itself; an earlier version would become it without what the last one left (take_handover)
@@ -9172,7 +9173,7 @@ def was_silent(t):
 def known_machines():
     """What this machine last read (MACHINES): {repo, issue, parents, paused, take_over, phone, shared_limits, settings_error,
     phone_said, seen, read_at, absent, counted_at, told, chosen, waiting, gone_told, taken, handover, decided, left,
-    adopted, parent_said}. seen: {id: {answer, same, steady}}, each other machine's answer, how many checks in a row it
+    adopted, parent_said, made}. seen: {id: {answer, same, steady}}, each other machine's answer, how many checks in a row it
     stayed the same, and over how many it has gone on answering (note_answers); read_at: when they were read; absent: {name: checks} of the field's names
     nobody answers under.
     told: the cards that name no machine and that the person was told of. The parent's: chosen: {id: names} it gave
@@ -9181,14 +9182,16 @@ def known_machines():
     gone_told: {id: machine} the person was told is gone; taken: the cards it took over once (take_over).
     handover: {comment, data, error}, what the parent leaves for the next one, as last read or written; decided and left:
     what this machine took over of it (handover_data); adopted: chosen as it was then (adopt); parent_said:
-    what was said last of why nobody is the parent."""
+    what was said last of why nobody is the parent; made: {number, url, at}, the machines' Issue this machine made,
+    until GitHub lists it (machine_issue)."""
     known, repo = read_json(MACHINES), board_config()[2]
     if known.get("repo") != repo:
         known = {"repo": repo}
     for key, empty in (("parents", list), ("paused", list), ("shared_limits", list), ("seen", dict), ("absent", dict),
                        ("told", list),
                        ("chosen", dict), ("waiting", dict), ("gone_told", dict), ("taken", list), ("take_over", int),
-                       ("phone", str), ("handover", dict), ("decided", dict), ("left", list), ("adopted", dict)):
+                       ("phone", str), ("handover", dict), ("decided", dict), ("left", list), ("adopted", dict),
+                       ("made", dict)):
         if not isinstance(known.get(key), empty):
             known[key] = empty()
     known["chosen"] = {i: names for i, names in known["chosen"].items() if isinstance(names, list) and names}
@@ -9237,7 +9240,8 @@ def gone_for(name, known):
 
 def machine_issue(known, search=False, make=True):
     """The number of the machines' Issue, made by the first machine that looks for it. Of two made at the same moment
-    the older one counts, for both machines."""
+    the older one counts, for both machines. GitHub lists a new Issue some seconds late: the one this machine made is
+    kept in known["made"] until then, so that the next check makes no other."""
     if known.get("issue") and not search:
         return known["issue"]
     repo = known["repo"]
@@ -9246,10 +9250,10 @@ def machine_issue(known, search=False, make=True):
         return sorted(i["number"] for i in gh_json(
             "api", f"repos/{repo}/issues?labels={MACHINE_LABEL}&state=all&per_page=100")
             if "pull_request" not in i and trusted((i.get("user") or {}).get("login")))
-    numbers = found()
-    if not numbers and not make:
-        raise RuntimeError(f"no machine has made the machines' Issue in {repo} yet; the first `task watch` does")
-    if not numbers:
+    numbers, made = found(), known["made"]
+    if not numbers and time.time() - made.get("at", 0) > LISTED_WITHIN:
+        if not make:
+            raise RuntimeError(f"no machine has made the machines' Issue in {repo} yet; the first `task watch` does")
         gh("label", "create", MACHINE_LABEL, "--repo", repo, "--force", "--description",
            "task-hub: the machines that share the board", "--color", "BFD4F2")
         f = DATA / f"new-issue-{os.getpid()}.md"
@@ -9260,13 +9264,14 @@ def machine_issue(known, search=False, make=True):
                      "--body-file", f, "--label", MACHINE_LABEL).strip().splitlines()[-1]
         finally:
             f.unlink(missing_ok=True)
-        made, numbers = int(url.rstrip("/").rsplit("/", 1)[-1]), found()
-        if not numbers:
-            raise RuntimeError(f"made the machines' Issue {url}, but GitHub does not list it yet")
-        if made != numbers[0]:
-            gh("issue", "close", made, "--repo", repo, "--comment", f"Another machine made #{numbers[0]} just before.")
-    known["issue"] = numbers[0]
-    return numbers[0]
+        made = known["made"] = {"number": int(url.rstrip("/").rsplit("/", 1)[-1]), "url": url, "at": time.time()}
+        numbers = found()
+    if not numbers:
+        raise RuntimeError(f"made the machines' Issue {made['url']}, but GitHub does not list it yet")
+    if made and made["number"] > numbers[0]:
+        gh("issue", "close", made["number"], "--repo", repo, "--comment", f"Another machine made #{numbers[0]} just before.")
+    known["issue"], known["made"] = min(numbers[0], made.get("number", numbers[0])), {}
+    return known["issue"]
 
 
 def read_settings(known, make=True, search=True):
