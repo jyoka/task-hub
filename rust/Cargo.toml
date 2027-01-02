@@ -11,6 +11,9 @@ unicode-segmentation = "1" # characters as a person sees them, for the comment b
 serde_json = "1"
 pulldown-cmark = { version = "0.13.6", default-features = false } # as in gpui/: the same reading of Markdown
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3" # TERM and HUP give the terminal back (crossterm brings it already)
+
 [profile.release]
 opt-level = 3
 lto = true

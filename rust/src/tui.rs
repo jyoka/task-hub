@@ -11,12 +11,14 @@ use super::decision::{decides, opens_decision, Decide};
 use super::gate::Gate;
 use super::markdown::{heading_line, in_table, link_span, markdown_lines, url_of, QUOTE};
 use super::text_box::TextBox;
-use super::{alive, ago, board_config, children, config_path, epoch, fail, fetch, fetch_comments, fetched_line, load_local, now, read_json,
-            saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
+use super::{alive, ago, board_config, children, config_path, epoch, events_text, fail, fetch, fetch_comments, fetched_line,
+            load_local, note, now, read_json, saved_comments, shown_status, state, tasks, text, tilde, try_board_config, Task};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
                                 EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
                                 MouseButton, MouseEvent, MouseEventKind};
-use ratatui::crossterm::terminal::{enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen};
+use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen,
+                                   LeaveAlternateScreen};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -29,7 +31,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,12 +39,14 @@ use std::{env, fs, thread};
 use unicode_width::UnicodeWidthStr;
 
 mod frames;
+mod signals;
 
 /// Columns in the order a person acts on them: what needs you first.
 const ORDER: [&str; 7] = ["In review", "Blocked", "In progress", "Ready", "wait for merge", "Backlog", "Done"];
 const KEYS: &str = "↑↓ jk task  ⏎ issue  d diff  l log  PgUp/PgDn details  b browser  o open  g lazygit  f fetch  q quit";
 const LOG_TAIL: u64 = 1 << 20; // the log's last 1 MB, when the reader opens it and while it follows new output
 const LOG_MAX: u64 = 4 << 20; // the most it grows to while the reader stays on older output
+const LAZYGIT_GRACE: Duration = Duration::from_millis(500); // to end by itself when task-rs has to
 const EXCERPT: usize = 4; // the most rows of the text the question shows
 const WHEEL: isize = 3; // rows per notch of the mouse wheel
 const SIDEWAYS: usize = 8; // columns per ← or → in the diff
@@ -1367,7 +1371,7 @@ impl App {
         let board = &self.board;
         self.decided.retain(|id, status| board.iter().any(|t| t.id == *id && t.status == *status));
         self.gate = Gate::load();
-        let text_ = fs::read_to_string(state("events.jsonl")).unwrap_or_default();
+        let text_ = events_text();
         let lines: Vec<&str> = text_.lines().collect();
         self.events = lines[lines.len().saturating_sub(300)..].iter()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
@@ -1697,9 +1701,11 @@ impl App {
     }
 
     /// A key as the terminal sends it. With Ctrl or Alt it is not the letter (Ctrl-D is not d) and does nothing, but for
-    /// the comment box's own: Ctrl-S and Ctrl-N send its text. A note has no Ctrl-M: a terminal sends that as Enter.
+    /// the comment box's own, Ctrl-S and Ctrl-N, which send its text, and Ctrl-C. A note has no Ctrl-M: a terminal sends
+    /// that as Enter.
     fn press(&mut self, k: KeyEvent, more: bool) {
         match k.code {
+            KeyCode::Char('c') if k.modifiers == KeyModifiers::CONTROL => self.interrupt(more),
             KeyCode::Char('s') if self.writing && k.modifiers == KeyModifiers::CONTROL => self.act_on(Action::SendBack),
             KeyCode::Char('n') if self.writing && k.modifiers == KeyModifiers::CONTROL => self.act_on(Action::Note),
             // a line break in a paste the terminal does not mark can come as Ctrl-J
@@ -1707,6 +1713,16 @@ impl App {
             code if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => self.key(code, more),
             _ => {}
         }
+    }
+
+    /// Ctrl-C: out of the comment box as Esc, so that the text stays. Elsewhere it quits as `q` does, also from a
+    /// question, which it leaves unanswered.
+    fn interrupt(&mut self, more: bool) {
+        if self.writing {
+            return self.key(KeyCode::Esc, more);
+        }
+        (self.ask, self.confirm) = (None, None);
+        self.key(KeyCode::Char('q'), more);
     }
 
     /// `more`: another key came with this one, as in a paste the terminal does not mark.
@@ -2171,6 +2187,29 @@ fn stty(args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Waits for Lazygit. A signal to end task-rs (signals.rs) ends Lazygit first: two programs would read the shell's keys.
+fn wait_for(lazygit: &mut Child) -> std::io::Result<ExitStatus> {
+    let mut told = None::<Instant>;
+    loop {
+        if let Some(status) = lazygit.try_wait()? {
+            return Ok(status);
+        }
+        match told {
+            None if signals::caught() => {
+                // not waited for yet, so the number is still its own
+                let _ = Command::new("/bin/kill").args(["-TERM", &lazygit.id().to_string()]).stdin(Stdio::null())
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                told = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() >= LAZYGIT_GRACE => {
+                lazygit.kill()?;
+                return lazygit.wait();
+            }
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// Lends the terminal to Lazygit in the task's worktree, waits for it, then takes the terminal back and reloads.
 /// Checks the worktree again first: the run may have ended, or task watch removed it, since the confirmation.
 /// Opening and quitting Lazygit change nothing: no task status, run file, fetch or Git command of task-rs.
@@ -2193,13 +2232,17 @@ fn lazygit(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> std::io::
     ratatui::try_restore()?; // the normal screen, in cooked mode: Lazygit sets up the terminal its own way
     let mode = stty(&["-g"]); // that mode, put back even if Lazygit dies in raw mode
     println!("task-rs: Lazygit in #{id}, {wt}. Quit Lazygit to return to the board.");
-    let result = Command::new(&program).current_dir(&t.worktree).status(); // inherits stdin, stdout and stderr
+    let result = Command::new(&program).current_dir(&t.worktree).spawn() // inherits stdin, stdout and stderr
+        .and_then(|mut lazygit| wait_for(&mut lazygit));
     // take the terminal back even when Lazygit failed or left it in another state
     match mode.filter(|m| !m.is_empty()) {
         Some(mode) => stty(&[&mode]),
         None => stty(&["sane"]),
     };
     execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste, DisableFocusChange)?;
+    if signals::caught() {
+        return Ok(()); // main_loop ends, and run() leaves the screen Lazygit may have left open
+    }
     if matches!(&result, Ok(s) if !s.success()) {
         // keep what Lazygit printed (a config error, say) on the screen until it is read
         print!("task-rs: Lazygit did not end normally (see above). Press Enter to return to the board.");
@@ -2251,7 +2294,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     let mut mouse = false;
     // a paste comes as one event, marked by the terminal: its letters are not keys
     execute!(std::io::stdout(), EnableBracketedPaste)?;
-    while !app.quit {
+    while !app.quit && !signals::caught() {
         if mouse != app.reader.is_some() {
             mouse = !mouse;
             if mouse {
@@ -2274,6 +2317,13 @@ fn main_loop(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The terminal as it was before the TUI: its mode, the normal screen, no reports of the mouse, no marks around a paste,
+/// and the cursor. Without a word when it fails: the terminal may be gone, and a panic then would leave a core dump.
+fn give_back() {
+    let _ = disable_raw_mode();
+    let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste, Show);
+}
+
 /// `frames`: for another program, without a terminal.
 pub fn run(frames: bool) {
     if frames {
@@ -2291,15 +2341,16 @@ pub fn run(frames: bool) {
         let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         hook(info);
     }));
+    signals::watch(give_back);
     let mut terminal = ratatui::try_init().unwrap_or_else(|e| {
         ratatui::restore(); // raw mode may be on already
         fail(&format!("could not set up the terminal: {e}"), "run `task-rs tui` in a terminal, or `task-rs list` for plain output", 1)
     });
     let result = main_loop(&mut terminal);
-    ratatui::restore();
-    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste); // ratatui does not turn them off
+    give_back();
+    signals::die_if_caught();
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        note(&format!("error: {e}"));
         std::process::exit(1);
     }
 }
@@ -3098,17 +3149,42 @@ mod tests {
             app.press(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT), false);
             app.press(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT), false);
         };
-        all(&mut app, ""); // the decision view
+        all(&mut app, "c"); // the decision view
         assert!(app.ask.is_none() && !app.writing && !app.quit && app.reader.is_some());
         app.key(KeyCode::Char('e'), false);
-        all(&mut app, "jns");
+        all(&mut app, "cjns");
         assert!(app.writing && app.ask.is_none() && app.drafts["5"].text() == "text");
         ctrl(&mut app, 'j');
         assert_eq!(app.drafts["5"].text(), "text\n");
         app.key(KeyCode::Esc, false);
         app.close();
-        all(&mut app, ""); // the board
+        all(&mut app, "c"); // the board
         assert!(app.ask.is_none() && app.reader.is_none() && !app.quit);
+    }
+
+    #[test]
+    fn ctrl_c_is_esc_in_the_box_and_q_elsewhere_also_from_a_question() {
+        let mut app = deciding(vec![card(5, "In review")]);
+        app.press(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), false);
+        assert!(!app.quit);
+        app.key(KeyCode::Char('e'), false);
+        type_in(&mut app, "text");
+        ctrl(&mut app, 's');
+        assert!(app.ask.is_some());
+        ctrl(&mut app, 'c'); // the question is about a text that would be lost
+        assert!(app.ask.is_none() && app.running.is_none() && !app.quit && app.status.contains("would be lost"), "{}", app.status);
+        app.key(KeyCode::Char('e'), false);
+        ctrl(&mut app, 'c');
+        assert!(!app.writing && !app.quit && app.drafts["5"].text() == "text" && app.status.starts_with("not sent yet"));
+        ctrl(&mut app, 'c');
+        assert!(!app.quit && app.status.contains("would be lost"), "{}", app.status);
+        ctrl(&mut app, 'c');
+        assert!(app.quit);
+        let mut app = deciding(vec![card(8, "Backlog")]);
+        app.key(KeyCode::Char('a'), false);
+        assert!(app.ask.is_some());
+        ctrl(&mut app, 'c');
+        assert!(app.quit && app.ask.is_none() && app.running.is_none());
     }
 
     #[test]
